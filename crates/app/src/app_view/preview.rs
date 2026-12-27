@@ -76,6 +76,7 @@ impl AioApp {
         self.preview_load_seq = self.preview_load_seq.wrapping_add(1);
         let seq = self.preview_load_seq;
 
+        self.close_other_right_splits(super::RightSplitSlot::Inspector, cx);
         self.inspector_open = true;
         self.inspector_tab = InspectorTab::Preview;
         self.preview_raw = false;

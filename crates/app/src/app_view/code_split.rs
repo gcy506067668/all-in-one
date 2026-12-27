@@ -54,11 +54,8 @@ impl AioApp {
     }
 
     fn open_code_agent_split_exclusive(&mut self, cx: &mut Context<Self>) {
+        self.close_other_right_splits(super::RightSplitSlot::CodeAiSplit, cx);
         self.code_agent_split_open = true;
-        // Single right auxiliary slot: opening Agent Split closes Build/Maven.
-        self.code.update(cx, |view, cx| {
-            view.close_build_panel(cx);
-        });
     }
 
     pub fn toggle_code_agent_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {

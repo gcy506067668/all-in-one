@@ -129,9 +129,7 @@ impl AioApp {
     pub fn toggle_todo_drawer(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.todo_drawer.open = !self.todo_drawer.open;
         if self.todo_drawer.open {
-            if self.bot_dock_open {
-                self.close_bot_dock(cx);
-            }
+            self.close_other_right_splits(crate::app_view::RightSplitSlot::TodoDrawer, cx);
             if let TodoDrawerScope::Project(pid) = &self.todo_drawer.scope
                 && self.service.get_project(pid).is_none()
             {

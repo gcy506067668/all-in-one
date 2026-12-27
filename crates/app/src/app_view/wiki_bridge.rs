@@ -60,6 +60,9 @@ impl AioApp {
 
     pub fn set_wiki_ai_open(&mut self, open: bool, cx: &mut Context<Self>) {
         if self.wiki_ai_open != open {
+            if open {
+                self.close_other_right_splits(super::RightSplitSlot::WikiAiSplit, cx);
+            }
             self.wiki_ai_open = open;
             self.save_ui_prefs();
             cx.notify();
@@ -187,6 +190,7 @@ impl AioApp {
         cx: &mut Context<Self>,
     ) {
         if !self.wiki_ai_open {
+            self.close_other_right_splits(super::RightSplitSlot::WikiAiSplit, cx);
             self.wiki_ai_open = true;
             self.save_ui_prefs();
         }

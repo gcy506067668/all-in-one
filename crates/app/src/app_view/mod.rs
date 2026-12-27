@@ -174,6 +174,20 @@ impl ConversationSlotState {
     }
 }
 
+/// Exclusive right-side split slot used to enforce the 2-column workspace invariant
+/// (main stage + at most ONE right-side pane/drawer at a time).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RightSplitSlot {
+    BotDock,
+    TodoDrawer,
+    Inspector,
+    TerminalRightDock,
+    CodeAiSplit,
+    CodeBuildPanel,
+    TerminalAiSplit,
+    WikiAiSplit,
+}
+
 pub struct AioApp {
     pub service: Arc<WorkbenchService>,
     pub domain: DomainTab,
@@ -353,10 +367,8 @@ impl AioApp {
                     this.toggle_code_agent_split(window, cx);
                 }
                 CodeWorkbenchEvent::CloseAgentSplit => {
-                    if this.code_agent_split_open {
-                        this.code_agent_split_open = false;
-                        cx.notify();
-                    }
+                    this.close_other_right_splits(RightSplitSlot::CodeBuildPanel, cx);
+                    cx.notify();
                 }
                 CodeWorkbenchEvent::QuoteCodeToSession {
                     snippet,
@@ -2606,10 +2618,58 @@ impl AioApp {
 
     /// Single source of truth for toggling Terminal's right-side AI split and syncing its toolbar state.
     pub(crate) fn set_terminal_ai_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if open {
+            self.close_other_right_splits(RightSplitSlot::TerminalAiSplit, cx);
+        }
         self.terminal_ai_open = open;
         self.terminal.update(cx, |view, cx| {
             view.set_ai_split_open(open, cx);
         });
+    }
+
+    /// Enforces the 2-column workspace invariant: keeps at most ONE right-side split pane or
+    /// drawer open alongside the main stage so the active workspace is never crushed into 3+ columns.
+    pub(crate) fn close_other_right_splits(&mut self, keep: RightSplitSlot, cx: &mut Context<Self>) {
+        if keep != RightSplitSlot::BotDock && self.bot_dock_open {
+            self.close_bot_dock(cx);
+        }
+        if keep != RightSplitSlot::TodoDrawer && self.todo_drawer.open {
+            self.close_todo_drawer(cx);
+        }
+        if keep != RightSplitSlot::Inspector && self.inspector_open {
+            self.inspector_open = false;
+            self.inspector_seam_hovered = false;
+        }
+        if keep != RightSplitSlot::TerminalRightDock
+            && self.dock_open
+            && self.dock_side == TerminalDockSide::Right
+        {
+            self.close_terminal_dock(cx);
+        }
+        if keep != RightSplitSlot::CodeAiSplit && self.code_agent_split_open {
+            self.code_agent_split_open = false;
+        }
+        if keep != RightSplitSlot::CodeBuildPanel {
+            self.code.update(cx, |view, cx| {
+                view.close_build_panel(cx);
+            });
+        }
+        if keep != RightSplitSlot::TerminalAiSplit && self.terminal_ai_open {
+            self.terminal_ai_open = false;
+            self.terminal.update(cx, |view, cx| {
+                view.set_ai_split_open(false, cx);
+            });
+        }
+        if keep != RightSplitSlot::WikiAiSplit && self.wiki_ai_open {
+            self.wiki_ai_open = false;
+        }
+        if matches!(keep, RightSplitSlot::BotDock | RightSplitSlot::TodoDrawer)
+            && self.domain == DomainTab::Ssh
+        {
+            self.hosts.update(cx, |view, cx| {
+                view.close_details(cx);
+            });
+        }
     }
 
     /// Single source of truth for updating the active session ID and keeping child views synchronized.
@@ -2684,6 +2744,7 @@ impl AioApp {
     }
 
     pub fn open_inspector_tab(&mut self, tab: InspectorTab, cx: &mut Context<Self>) {
+        self.close_other_right_splits(RightSplitSlot::Inspector, cx);
         self.inspector_open = true;
         self.inspector_tab = tab;
         if tab == InspectorTab::Changes {

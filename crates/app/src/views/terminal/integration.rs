@@ -43,6 +43,11 @@ impl AioApp {
             self.invalidate_at_mentions();
         }
         self.domain = domain;
+        if self.bot_dock_open {
+            self.close_other_right_splits(crate::app_view::RightSplitSlot::BotDock, cx);
+        } else if self.todo_drawer.open {
+            self.close_other_right_splits(crate::app_view::RightSplitSlot::TodoDrawer, cx);
+        }
         if domain == DomainTab::Vault && prev_domain != DomainTab::Vault {
             self.enter_wiki_domain(cx);
         }
@@ -109,6 +114,9 @@ impl AioApp {
             aio_workbench::TerminalDockSide::Right => aio_workbench::TerminalDockSide::Bottom,
         };
         let side = self.dock_side;
+        if self.dock_open && side == aio_workbench::TerminalDockSide::Right {
+            self.close_other_right_splits(crate::app_view::RightSplitSlot::TerminalRightDock, cx);
+        }
         self.dock_maximized = false;
         self.terminal.update(cx, |view, cx| {
             view.dock_side = side;
@@ -153,6 +161,9 @@ impl AioApp {
             self.show_toast("当前项目环境没有可用的 Shell", cx);
             return;
         };
+        if self.dock_side == aio_workbench::TerminalDockSide::Right {
+            self.close_other_right_splits(crate::app_view::RightSplitSlot::TerminalRightDock, cx);
+        }
         self.dock_open = true;
         let viewport = window.viewport_size();
         let win_w = f32::from(viewport.width);
