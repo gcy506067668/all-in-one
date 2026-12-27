@@ -25,22 +25,22 @@ use aio_agent::{AgentKind, AgentReport, NativeSessionSummary};
 use aio_platform::ExecutionEnv;
 use aio_platform::worktree::{ChangedFile, RepoKind};
 use aio_workbench::{
-    BOT_PROJECT_ID, PreviewContent, SessionStatus, SessionViewSnapshot, UiPrefs, VaultEntry,
-    WIKI_PROJECT_ID, WikiAiTaskKind, WorkbenchEvent, WorkbenchService,
+    BOT_PROJECT_ID, PreviewContent, SessionStatus, SessionViewSnapshot, TerminalDockSide, UiPrefs,
+    VaultEntry, WIKI_PROJECT_ID, WikiAiTaskKind, WorkbenchEvent, WorkbenchService,
 };
 use gpui::{
-    AppContext, ClipboardEntry, ClipboardItem, Context, Entity, FollowMode, InteractiveElement,
-    IntoElement, KeyDownEvent, ListAlignment, ListState, MouseButton, MouseMoveEvent,
-    ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Window, div,
-    prelude::FluentBuilder as _, px,
+    AppContext, ClipboardEntry, ClipboardItem, Context, Entity, Focusable as _, FollowMode,
+    InteractiveElement, IntoElement, KeyDownEvent, ListAlignment, ListState, MouseButton,
+    MouseMoveEvent, ParentElement, Render, StatefulInteractiveElement, Styled, Subscription,
+    Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_base::input::LineDecorationCollection;
 use gpui_component::input::{EditorState, InputEvent, InputState, TextareaState};
 use gpui_component::{window_corner_radii, window_paddings};
 
 use crate::theme::{
-    ACCENT_BLUE, BG_CARD, BG_HOVER, BORDER_STRONG, IconName, RAIL_WIDTH, RightPaneSize,
-    SIDEBAR_MIN_WIDTH, TEXT_PRIMARY, c, icon, tip,
+    ACCENT_BLUE, BG_CARD, BG_HOVER, BORDER_STRONG, IconName, RightPaneSize, TEXT_PRIMARY, c, icon,
+    tip,
 };
 use crate::views::agent_stage::PendingContextRef;
 use crate::views::code::{
@@ -70,7 +70,7 @@ pub(crate) struct ConversationSlotState {
     pub timeline_list_state: ListState,
     pub timeline_list_sync: std::cell::RefCell<TimelineListSync>,
     pub timeline_text_views:
-        std::rc::Rc<std::cell::RefCell<HashMap<usize, CachedTimelineTextView>>>,
+        std::rc::Rc<std::cell::RefCell<HashMap<usize, Vec<CachedTimelineTextView>>>>,
 }
 
 impl ConversationSlotState {
@@ -121,7 +121,7 @@ impl ConversationSlotState {
         );
 
         let timeline_text_views: std::rc::Rc<
-            std::cell::RefCell<HashMap<usize, CachedTimelineTextView>>,
+            std::cell::RefCell<HashMap<usize, Vec<CachedTimelineTextView>>>,
         > = std::rc::Rc::new(std::cell::RefCell::new(HashMap::new()));
         // Use `ListAlignment::Top` + `FollowMode::Tail` (matching GPUI's follow-tail contract):
         // short conversations start naturally at the top, long conversations follow the tail
@@ -134,7 +134,7 @@ impl ConversationSlotState {
             tv_ready
                 .borrow()
                 .get(&block_ix)
-                .is_none_or(|entry| !entry.state.read(cx).is_parsing())
+                .is_none_or(|entries| entries.iter().all(|e| !e.state.read(cx).is_parsing()))
         });
         if track_scroll_to_bottom {
             let weak_app = cx.entity().downgrade();
@@ -181,13 +181,17 @@ pub struct AioApp {
     pub vault: Entity<VaultView>,
     pub hosts: Entity<HostsView>,
     pub terminal: Entity<TerminalView>,
+    pub(crate) terminal_external_resizing: Arc<std::sync::atomic::AtomicBool>,
     pub terminal_prefs: aio_terminal::TerminalSettings,
     pub theme_mode: aio_workbench::UiThemeMode,
     pub ui_font_size: Option<u8>,
-    pub last_auto_ui_font_size: Option<u8>,
+    pub last_applied_rem_size: Option<u8>,
     pub settings_section: SettingsSection,
     pub dock_open: bool,
+    pub dock_maximized: bool,
+    pub dock_side: TerminalDockSide,
     pub dock_height: f32,
+    pub dock_width: f32,
     pub selected_project_id: Option<String>,
     pub selected_session_id: Option<String>,
     pub expanded_projects: HashSet<String>,
@@ -200,6 +204,7 @@ pub struct AioApp {
     pub worktree_branch_input: Entity<InputState>,
     pub worktree_base_ref_input: Entity<InputState>,
     pub search_input: Entity<InputState>,
+    pub sidebar_filter_input: Entity<InputState>,
     pub shortcuts_search_input: Entity<InputState>,
     pub shortcuts_category: ShortcutCategory,
     pub rename_input: Entity<InputState>,
@@ -216,6 +221,9 @@ pub struct AioApp {
     pub right_panes: RightPanes,
     pub show_archived_sessions: bool,
     pub sidebar_context_menu: Option<crate::views::sidebar::SidebarContextMenu>,
+    pub machine_popover: crate::views::machine_popover::MachineLoadPopoverState,
+    pub palette: crate::views::modals::PaletteState,
+    pub usage_activity_cache: crate::views::modals::UsageActivityCache,
     pub active_modal: Option<ActiveModal>,
     pub modal_error: Option<ModalError>,
     pub new_project_env: ExecutionEnv,
@@ -272,7 +280,7 @@ pub struct AioApp {
     pub timeline_show_scroll_to_bottom: bool,
     /// Memoizes existence checks for inline image paths referenced inside Markdown replies
     /// so `render()` does not repeat `stat` syscalls on every paint frame.
-    pub inline_image_exists: std::cell::RefCell<HashMap<String, bool>>,
+    pub inline_image_exists: std::cell::RefCell<HashMap<String, Option<bool>>>,
     /// Memoizes parsed shell blocks and inline image paths per `(message_id, text_len)`
     /// so streaming `MessageDelta` updates avoid re-scanning historical replies.
     pub assistant_reply_cache:
@@ -306,8 +314,12 @@ impl AioApp {
         let projects = service.list_projects();
         let prefs = service.load_ui_prefs();
         let sidebars = Sidebars::from_prefs(&prefs);
+        let terminal_external_resizing = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let terminal = cx.new(|cx| {
-            TerminalView::new(prefs.terminal.clone(), service.clone(), window, cx)
+            let mut view = TerminalView::new(prefs.terminal.clone(), service.clone(), window, cx);
+            view.dock_side = prefs.terminal_dock_side;
+            view.external_resizing = Arc::clone(&terminal_external_resizing);
+            view
         });
         let hosts = cx.new(|cx| HostsView::new(service.clone(), window, cx));
         let code_db = service.database().clone();
@@ -510,7 +522,11 @@ impl AioApp {
             InputState::new(window, cx).placeholder("搜索或输入自定义分支 / Tag...")
         });
         let search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("搜索会话或快速操作...")
+            InputState::new(window, cx)
+                .placeholder("搜索操作、页面、会话、主机、数据或知识库… (支持 > @ # / 前缀)")
+        });
+        let sidebar_filter_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("筛选工作区或会话...")
         });
         let shortcuts_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("搜索快捷键名称、说明或按键...")
@@ -554,8 +570,21 @@ impl AioApp {
         let sub_search = cx.subscribe_in(
             &search_input,
             window,
-            |_this, _state, event: &InputEvent, _window, cx| {
+            |this, _state, event: &InputEvent, _window, cx| {
                 if matches!(event, InputEvent::Change) {
+                    this.palette.on_query_changed();
+                    cx.notify();
+                }
+            },
+        );
+        let sub_sidebar_filter = cx.subscribe_in(
+            &sidebar_filter_input,
+            window,
+            |_this, _state, event: &InputEvent, _window, cx| {
+                if matches!(
+                    event,
+                    InputEvent::Change | InputEvent::Focus | InputEvent::Blur
+                ) {
                     cx.notify();
                 }
             },
@@ -598,11 +627,15 @@ impl AioApp {
             }
         });
 
-        // Discover WSL distros asynchronously for the Add Workspace modal, and on a fresh
-        // workspace check whether any Agent CLI (agy / codex) is installed so we only show
-        // the first-run onboarding guide when neither is present.
+        // Discover WSL distros asynchronously for the Add Workspace modal. On the user's
+        // very first visit (`!onboarding_completed && projects.is_empty()`), show the
+        // onboarding view immediately on frame 1 and probe all environments so we either
+        // confirm already-installed Agents (ready for "下一步，进入工作台") or guide installation.
+        let show_first_run_onboarding = aio_workbench::should_auto_show_onboarding(
+            prefs.onboarding_completed,
+            !projects.is_empty(),
+        );
         let svc_wsl = Arc::clone(&service);
-        let needs_onboarding_check = !prefs.onboarding_completed && projects.is_empty();
         cx.spawn(async move |this, cx| {
             let rt = svc_wsl.runtime().clone();
             let distros = rt
@@ -626,7 +659,7 @@ impl AioApp {
                 });
             }
 
-            if needs_onboarding_check {
+            if show_first_run_onboarding {
                 let mut envs_to_probe = vec![ExecutionEnv::Local];
                 for distro in &distros {
                     envs_to_probe.push(ExecutionEnv::Wsl {
@@ -649,41 +682,49 @@ impl AioApp {
                         results.push(item);
                     }
                 }
-                let any_installed = results.iter().any(|(_, probe)| probe.installed);
                 let _ = this.update(cx, |app, cx| {
-                    if aio_workbench::should_auto_show_onboarding(
-                        app.onboarding_completed,
-                        !app.service.list_projects().is_empty(),
-                        any_installed,
-                    ) {
-                        for (env, probe) in results {
-                            if env == ExecutionEnv::Local {
-                                app.onboarding.apply_quick_probe(&env, probe);
-                            }
-                        }
-                        app.onboarding.env = ExecutionEnv::Local;
-                        app.onboarding.visible = true;
-                        cx.notify();
-                    } else if any_installed {
-                        // Existing CLI detected: skip onboarding silently and ensure a detected
-                        // CLI is enabled if the default Agy binary is absent.
-                        let agy_installed = results
-                            .iter()
-                            .any(|(_, p)| p.kind == AgentKind::Agy && p.installed);
-                        if !agy_installed
-                            && let Some((_, first_ok)) = results.iter().find(|(_, p)| p.installed)
-                        {
-                            let mut s = app.service.agent_settings();
-                            if let Some(cfg) = s.agents.get_mut(&first_ok.kind) {
-                                cfg.enabled = true;
-                            }
-                            s.default = first_ok.kind;
-                            let _ = app.service.save_agent_settings(s);
-                        }
-                        app.onboarding_completed = true;
-                        app.save_ui_prefs();
-                        cx.notify();
+                    if !app.onboarding.visible {
+                        return;
                     }
+                    // Prefer Local; if Local has no CLI installed but a WSL distro does, switch
+                    // onboarding to that distro so the detected Agent is shown immediately.
+                    let local_has_any = results
+                        .iter()
+                        .any(|(env, probe)| *env == ExecutionEnv::Local && probe.installed);
+                    let target_env = if local_has_any {
+                        ExecutionEnv::Local
+                    } else {
+                        results
+                            .iter()
+                            .find(|(_, probe)| probe.installed)
+                            .map(|(env, _)| env.clone())
+                            .unwrap_or(ExecutionEnv::Local)
+                    };
+                    app.onboarding.probing = false;
+                    app.onboarding.env = target_env.clone();
+                    let mut needs_auth_check = Vec::new();
+                    for (env, probe) in results {
+                        if env == target_env {
+                            let kind = probe.kind;
+                            let installed = probe.installed;
+                            app.onboarding.apply_quick_probe(&env, probe);
+                            if installed {
+                                let cached_signed_in = app
+                                    .service
+                                    .agent_report_for_env(kind, &env)
+                                    .health
+                                    .signed_in;
+                                app.onboarding.card_mut(kind).signed_in = cached_signed_in;
+                                if cached_signed_in.is_none() {
+                                    needs_auth_check.push(kind);
+                                }
+                            }
+                        }
+                    }
+                    for kind in needs_auth_check {
+                        app.check_onboarding_agent_auth(kind, target_env.clone(), true, cx);
+                    }
+                    cx.notify();
                 });
             }
         })
@@ -765,6 +806,16 @@ impl AioApp {
                     if vault_changed || sessions_changed {
                         app.at_mentions_revision = app.at_mentions_revision.wrapping_add(1);
                     }
+                    if matches!(app.active_modal, Some(ActiveModal::CommandPalette))
+                        && (sessions_changed || vault_changed || !updated_sessions.is_empty())
+                    {
+                        app.palette.invalidate();
+                    }
+                    if matches!(app.active_modal, Some(ActiveModal::Usage { .. }))
+                        && (sessions_changed || !updated_sessions.is_empty())
+                    {
+                        app.usage_activity_cache.invalidate();
+                    }
                     if vault_changed {
                         app.vault.update(cx, |v, cx| v.reload(cx));
                     }
@@ -807,6 +858,11 @@ impl AioApp {
                             .and_then(|sid| app.service.session_status(sid))
                             == Some(SessionStatus::Idle)
                         {
+                            // Clear negative image-exists entries when a turn settles so files
+                            // written during the turn are discovered without stale misses.
+                            app.inline_image_exists
+                                .borrow_mut()
+                                .retain(|_, v| !matches!(v, Some(false)));
                             app.refresh_changed_files(cx);
                             app.code.update(cx, |view, cx| {
                                 view.sync_open_buffers_from_disk(window, cx);
@@ -860,9 +916,14 @@ impl AioApp {
         let initial_agent_project_id = selected_project_id.clone();
         let initial_agent_session_id = selected_session_id.clone();
         let session_agent = service.agent_settings().default;
+        let mut initial_onboarding = crate::views::onboarding::OnboardingState::default();
+        if show_first_run_onboarding {
+            initial_onboarding.visible = true;
+            initial_onboarding.probing = true;
+        }
         let mut app = Self {
             editor: crate::views::settings::AgentEditor::new(session_agent, window, cx),
-            onboarding: crate::views::onboarding::OnboardingState::default(),
+            onboarding: initial_onboarding,
             onboarding_completed: prefs.onboarding_completed,
             session_agent,
             creating_session: false,
@@ -873,14 +934,21 @@ impl AioApp {
             sql,
             vault,
             terminal,
+            terminal_external_resizing,
             hosts,
             terminal_prefs: prefs.terminal,
             theme_mode: prefs.theme_mode,
             ui_font_size: prefs.ui_font_size,
-            last_auto_ui_font_size: None,
+            last_applied_rem_size: None,
             settings_section: SettingsSection::Agent,
             dock_open: false,
-            dock_height: 278.,
+            dock_maximized: false,
+            dock_side: prefs.terminal_dock_side,
+            dock_height: prefs.terminal_dock_height.unwrap_or(278.).max(162.),
+            dock_width: prefs
+                .terminal_dock_width
+                .unwrap_or(RightPaneSize::Preview.default_width())
+                .max(280.),
             selected_project_id,
             selected_session_id,
             expanded_projects,
@@ -892,6 +960,7 @@ impl AioApp {
             worktree_branch_input,
             worktree_base_ref_input,
             search_input,
+            sidebar_filter_input,
             shortcuts_search_input,
             shortcuts_category: ShortcutCategory::All,
             rename_input,
@@ -918,6 +987,7 @@ impl AioApp {
                 sub_project_name,
                 sub_worktree_base_ref,
                 sub_search,
+                sub_sidebar_filter,
                 sub_shortcuts_search,
                 sub_rename,
                 sub_bot_dock_input,
@@ -927,6 +997,9 @@ impl AioApp {
             right_panes,
             show_archived_sessions: false,
             sidebar_context_menu: None,
+            machine_popover: crate::views::machine_popover::MachineLoadPopoverState::default(),
+            palette: crate::views::modals::PaletteState::default(),
+            usage_activity_cache: crate::views::modals::UsageActivityCache::default(),
             active_modal: None,
             modal_error: None,
             new_project_env: ExecutionEnv::Local,
@@ -1039,10 +1112,14 @@ impl AioApp {
         &self.slot(slot).timeline_list_sync
     }
 
+    pub(crate) fn invalidate_at_mentions(&mut self) {
+        self.at_mentions_revision = self.at_mentions_revision.wrapping_add(1);
+    }
+
     pub(crate) fn timeline_text_views_for(
         &self,
         slot: crate::views::agent_stage::TimelineSlot,
-    ) -> &std::rc::Rc<std::cell::RefCell<HashMap<usize, CachedTimelineTextView>>> {
+    ) -> &std::rc::Rc<std::cell::RefCell<HashMap<usize, Vec<CachedTimelineTextView>>>> {
         &self.slot(slot).timeline_text_views
     }
 
@@ -1241,10 +1318,17 @@ impl AioApp {
     }
 
     pub fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.active_modal, Some(ActiveModal::CommandPalette)) {
+            self.close_modal(cx);
+            return;
+        }
+        self.close_machine_load_popover(cx);
         self.modal_error = None;
+        self.palette.reset();
         self.active_modal = Some(ActiveModal::CommandPalette);
         self.search_input.update(cx, |st, cx| {
             st.set_value("", window, cx);
+            st.focus(window, cx);
         });
         cx.notify();
     }
@@ -1273,15 +1357,18 @@ impl AioApp {
         slot: crate::views::agent_stage::TimelineSlot,
         cx: &mut Context<Self>,
     ) {
-        let (kind, project_id) = self.scope_for(slot);
+        self.close_machine_load_popover(cx);
+        self.usage_activity_cache.invalidate();
+        let (active_kind, project_id) = self.scope_for(slot);
         self.service
-            .refresh_quota_for_scope(kind, project_id.as_deref(), false);
+            .refresh_quota_for_scope(active_kind, project_id.as_deref(), false);
         self.modal_error = None;
         self.active_modal = Some(ActiveModal::Usage { slot });
         cx.notify();
     }
 
     pub fn open_mcp_modal(&mut self, cx: &mut Context<Self>) {
+        self.close_machine_load_popover(cx);
         self.modal_error = None;
         self.refresh_current_agent(true);
         self.active_modal = Some(ActiveModal::Mcp);
@@ -1327,10 +1414,6 @@ impl AioApp {
 
     /// Resolves a stored image/attachment path to a host `PathBuf` without filesystem syscalls,
     /// safe to call during every render frame.
-    pub fn resolve_attachment_host_path(&self, raw_path: &str) -> PathBuf {
-        resolve_attachment_host_path_for_env(&self.current_project_env(), raw_path)
-    }
-
     pub(crate) fn resolve_attachment_host_path_for(
         &self,
         slot: crate::views::agent_stage::TimelineSlot,
@@ -1339,8 +1422,14 @@ impl AioApp {
         resolve_attachment_host_path_for_env(&self.env_for(slot), raw_path)
     }
 
-    pub fn open_image_preview(&mut self, path: String, cx: &mut Context<Self>) {
-        let host_path = self.resolve_attachment_host_path(&path);
+    pub fn open_image_preview_for(
+        &mut self,
+        slot: crate::views::agent_stage::TimelineSlot,
+        path: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_machine_load_popover(cx);
+        let host_path = self.resolve_attachment_host_path_for(slot, &path);
         let title = host_path
             .file_name()
             .and_then(|n| n.to_str())
@@ -2217,10 +2306,13 @@ impl AioApp {
                         app.active_modal = None;
                         app.modal_error = None;
                         if !app.is_agent_split_open_in_current_domain() {
+                            if app.domain == DomainTab::Ssh {
+                                app.hosts.update(cx, |v, _| v.on_leave_domain());
+                            }
                             app.domain = DomainTab::Agent;
                         }
                         app.selected_project_id = Some(project_id);
-                        app.dock_open = false;
+                        app.close_terminal_dock(cx);
                         app.set_selected_session_id(Some(rec.id), cx);
                         app.code_split_awaiting_session = false;
                         app.refresh_current_agent(false);
@@ -2266,6 +2358,9 @@ impl AioApp {
                 self.active_modal = None;
                 self.modal_error = None;
                 if !self.is_agent_split_open_in_current_domain() {
+                    if self.domain == DomainTab::Ssh {
+                        self.hosts.update(cx, |v, _| v.on_leave_domain());
+                    }
                     self.domain = DomainTab::Agent;
                 }
                 self.selected_project_id = Some(project_id.to_string());
@@ -2288,7 +2383,7 @@ impl AioApp {
         } else {
             self.expanded_projects.remove(&project_id);
             if self.selected_project_id.as_deref() == Some(&project_id) {
-                self.dock_open = false;
+                self.close_terminal_dock(cx);
                 self.selected_project_id = self
                     .service
                     .list_projects()
@@ -2322,6 +2417,9 @@ impl AioApp {
         };
         self.service.spawn_save_ui_prefs(UiPrefs {
             terminal: self.terminal_prefs.clone(),
+            terminal_dock_side: self.dock_side,
+            terminal_dock_height: Some(self.dock_height),
+            terminal_dock_width: Some(self.dock_width),
             side_parents: self.side_parents.clone(),
             sidebar_open: Some(self.sidebars.agent_open),
             settings_sidebar_open: Some(self.sidebars.settings_open),
@@ -2337,7 +2435,7 @@ impl AioApp {
             right_compact_width: Some(self.right_panes.compact),
             right_conversation_width: Some(self.right_panes.conversation),
             right_preview_width: Some(self.right_panes.preview),
-            bot_dock_width: Some(self.right_panes.bot_dock),
+            bot_dock_width: Some(self.right_panes.conversation),
             theme_mode: self.theme_mode,
             ui_font_size: self.ui_font_size,
             selected_project_id: saved_project_id,
@@ -2352,7 +2450,7 @@ impl AioApp {
         }
         self.theme_mode = mode;
         crate::theme::apply_theme_mode(mode, cx);
-        let applied = self.effective_ui_font_size(cx);
+        let applied = self.effective_ui_font_size();
         crate::theme::apply_ui_font_size(applied, cx);
         self.save_ui_prefs();
         self.code.update(cx, |view, cx| {
@@ -2375,39 +2473,31 @@ impl AioApp {
         self.set_theme_mode(next, cx);
     }
 
-    pub fn effective_ui_font_size(&self, cx: &gpui::App) -> u8 {
+    pub fn effective_ui_font_size(&self) -> u8 {
         self.ui_font_size
             .map(|v| v.clamp(crate::theme::UI_FONT_SIZE_MIN, crate::theme::UI_FONT_SIZE_MAX))
-            .or(self.last_auto_ui_font_size)
-            .unwrap_or_else(|| {
-                cx.primary_display()
-                    .map(|d| {
-                        crate::theme::recommended_ui_font_size(f32::from(d.bounds().size.width))
-                    })
-                    .unwrap_or(crate::theme::UI_FONT_SIZE_DEFAULT)
-            })
+            .unwrap_or(crate::theme::UI_FONT_SIZE_DEFAULT)
     }
 
     pub fn set_ui_font_size(&mut self, size: Option<u8>, cx: &mut Context<Self>) {
         self.ui_font_size = size
-            .map(|v| v.clamp(crate::theme::UI_FONT_SIZE_MIN, crate::theme::UI_FONT_SIZE_MAX));
-        if self.ui_font_size.is_none() {
-            self.last_auto_ui_font_size = None;
-        }
-        let applied = self.effective_ui_font_size(cx);
+            .map(|v| v.clamp(crate::theme::UI_FONT_SIZE_MIN, crate::theme::UI_FONT_SIZE_MAX))
+            .filter(|&v| v != crate::theme::UI_FONT_SIZE_DEFAULT);
+        let applied = self.effective_ui_font_size();
         crate::theme::apply_ui_font_size(applied, cx);
+        self.last_applied_rem_size = None;
         self.save_ui_prefs();
         let pct = ((f32::from(applied) / f32::from(crate::theme::UI_FONT_SIZE_DEFAULT)) * 100.0)
             .round() as u32;
         if self.ui_font_size.is_none() {
-            self.show_toast(format!("已恢复分辨率自适应字号 · {applied}px ({pct}%)"), cx);
+            self.show_toast(format!("已恢复标准字号 · {applied}px ({pct}%)"), cx);
         } else {
             self.show_toast(format!("界面字号 · {applied}px ({pct}%)"), cx);
         }
     }
 
     pub fn step_ui_font_size(&mut self, delta: i8, cx: &mut Context<Self>) {
-        let cur = self.effective_ui_font_size(cx) as i16;
+        let cur = self.effective_ui_font_size() as i16;
         let next = (cur + i16::from(delta)).clamp(
             i16::from(crate::theme::UI_FONT_SIZE_MIN),
             i16::from(crate::theme::UI_FONT_SIZE_MAX),
@@ -2459,7 +2549,9 @@ impl AioApp {
     pub fn select_session(&mut self, sid: String, cx: &mut Context<Self>) {
         let changed = self.selected_session_id.as_ref() != Some(&sid);
         if changed {
-            self.dock_open = false;
+            self.close_terminal_dock(cx);
+        } else {
+            self.set_terminal_dock_maximized(false, cx);
         }
         self.set_selected_session_id(Some(sid.clone()), cx);
         self.code_split_awaiting_session = false;
@@ -2535,7 +2627,7 @@ impl AioApp {
     pub fn delete_session(&mut self, sid: String, has_wt: bool, cx: &mut Context<Self>) {
         let svc = Arc::clone(&self.service);
         if self.selected_session_id.as_deref() == Some(&sid) {
-            self.dock_open = false;
+            self.close_terminal_dock(cx);
             self.set_selected_session_id(None, cx);
         }
         cx.spawn(async move |this, cx| {
@@ -2551,24 +2643,16 @@ impl AioApp {
 
 impl Render for AioApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.ui_font_size.is_none() {
-            let viewport_w = f32::from(window.viewport_size().width);
-            let ref_w = if viewport_w > 100.0 {
-                viewport_w
-            } else {
-                window
-                    .display(cx)
-                    .or_else(|| cx.primary_display())
-                    .map(|d| f32::from(d.bounds().size.width))
-                    .unwrap_or(1440.0)
-            };
-            let auto_size = crate::theme::recommended_ui_font_size(ref_w);
-            if self.last_auto_ui_font_size != Some(auto_size) {
-                self.last_auto_ui_font_size = Some(auto_size);
-                crate::theme::apply_ui_font_size(auto_size, cx);
-                window.set_rem_size(px(f32::from(auto_size)));
-            }
+        // Sync GPUI's window rem baseline strictly to the fixed logical root (or explicit user
+        // preference) — never rescale fonts automatically by screen resolution or window width.
+        let effective_rem = self.effective_ui_font_size();
+        if self.last_applied_rem_size != Some(effective_rem) {
+            self.last_applied_rem_size = Some(effective_rem);
+            crate::theme::apply_ui_font_size(effective_rem, cx);
+            window.set_rem_size(px(f32::from(effective_rem)));
         }
+        self.terminal_external_resizing
+            .store(self.resizing.is_some(), std::sync::atomic::Ordering::Relaxed);
         let radii = window_corner_radii(window, cx);
         // Note: `gpui_component::Root` already wraps the window in `window_border()`
         // outside `TextSelectionLayer`. Adding a second `window_border()` inside `AioApp`
@@ -2582,7 +2666,7 @@ impl Render for AioApp {
             .rounded_tr(radii.top_right)
             .rounded_bl(radii.bottom_left)
             .rounded_br(radii.bottom_right)
-            .bg(c(crate::theme::BG_CHROME))
+            .bg(crate::theme::shell_background())
             .text_color(c(TEXT_PRIMARY))
             .flex()
             .flex_col()
@@ -2592,6 +2676,9 @@ impl Render for AioApp {
                 };
                 if ev.pressed_button != Some(MouseButton::Left) {
                     this.resizing = None;
+                    this.terminal_external_resizing
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                    this.terminal.update(cx, |_, cx| cx.notify());
                     this.save_ui_prefs();
                     cx.notify();
                     return;
@@ -2600,11 +2687,11 @@ impl Render for AioApp {
                 let left_pad = f32::from(paddings.left);
                 let right_pad = f32::from(paddings.right);
                 let win_w = f32::from(window.viewport_size().width);
-                let full_workspace_width = win_w - left_pad - right_pad - RAIL_WIDTH;
+                let full_workspace_width = win_w - left_pad - right_pad;
                 let bot_dock_reserved = if this.bot_dock_open {
                     let (b_min, b_max) =
                         RightPaneSize::Conversation.bounds_for_stage(full_workspace_width);
-                    this.right_panes.bot_dock.clamp(b_min, b_max)
+                    this.right_panes.conversation.clamp(b_min, b_max) + 12.0
                 } else {
                     0.0
                 };
@@ -2612,36 +2699,64 @@ impl Render for AioApp {
                 let domain_right_edge = win_w - right_pad - bot_dock_reserved;
                 let mx = f32::from(ev.position.x);
                 match target {
-                    ResizeTarget::Terminal => {
-                        let height = f32::from(window.viewport_size().height);
-                        this.dock_height = (height - f32::from(ev.position.y) - 8.0)
-                            .clamp(162., (height - 290.).max(162.));
-                    }
+                    ResizeTarget::Terminal => match this.dock_side {
+                        TerminalDockSide::Bottom => {
+                            let height = f32::from(window.viewport_size().height);
+                            this.dock_height = (height - f32::from(ev.position.y) - 16.0)
+                                .clamp(162., (height - 290.).max(162.));
+                        }
+                        TerminalDockSide::Right => {
+                            let sidebar = this.sidebar_layout(workspace_width);
+                            let stage_width = workspace_width - sidebar.map_or(0., |s| s.width);
+                            let (min_w, max_w) = Self::terminal_dock_width_bounds(stage_width);
+                            this.dock_width = (domain_right_edge - mx - 12.0)
+                                .round()
+                                .clamp(min_w, max_w);
+                        }
+                    },
                     ResizeTarget::Sidebar => {
-                        this.sidebars.width = (mx - left_pad - RAIL_WIDTH)
-                            .round()
-                            .clamp(SIDEBAR_MIN_WIDTH, Sidebars::max_width(workspace_width));
+                        this.sidebars.set_width(mx - left_pad, workspace_width);
                     }
                     ResizeTarget::Inspector => {
                         let sidebar = this.sidebar_layout(workspace_width);
                         let stage_width = workspace_width - sidebar.map_or(0., |s| s.width);
+                        let right_terminal_reserved = if this.domain == DomainTab::Agent
+                            && this.dock_open
+                            && this.dock_side == TerminalDockSide::Right
+                        {
+                            let (t_min, t_max) = Self::terminal_dock_width_bounds(stage_width);
+                            this.dock_width.clamp(t_min, t_max) + 8.0
+                        } else {
+                            0.0
+                        };
+                        let effective_stage = (stage_width - right_terminal_reserved).max(320.0);
                         let tier = RightPanes::tier_for_domain(this.domain);
-                        let (min_w, max_w) = tier.bounds_for_stage(stage_width);
-                        this.right_panes
-                            .set_width(tier, (domain_right_edge - mx).round().clamp(min_w, max_w));
+                        let (min_w, max_w) = tier.bounds_for_stage(effective_stage);
+                        this.right_panes.set_width(
+                            tier,
+                            (domain_right_edge - right_terminal_reserved - mx - 16.0)
+                                .round()
+                                .clamp(min_w, max_w),
+                        );
                     }
                     ResizeTarget::CodeAgentSplit => {
                         let (min_w, max_w) = code_agent_split_bounds(workspace_width);
-                        this.right_panes.conversation = (domain_right_edge - mx)
-                            .round()
-                            .clamp(min_w, max_w);
+                        this.right_panes.set_width(
+                            RightPaneSize::Conversation,
+                            (domain_right_edge - 12.0 - mx - 4.0)
+                                .round()
+                                .clamp(min_w, max_w),
+                        );
                     }
                     ResizeTarget::BotDock => {
                         let (min_w, max_w) =
                             RightPaneSize::Conversation.bounds_for_stage(full_workspace_width);
-                        this.right_panes.bot_dock = (win_w - right_pad - mx)
-                            .round()
-                            .clamp(min_w, max_w);
+                        this.right_panes.set_width(
+                            RightPaneSize::Conversation,
+                            (win_w - right_pad - 12.0 - mx - 6.0)
+                                .round()
+                                .clamp(min_w, max_w),
+                        );
                     }
                 }
                 cx.notify();
@@ -2651,6 +2766,9 @@ impl Render for AioApp {
                 cx.listener(|this, _, _, cx| {
                     if this.resizing.is_some() {
                         this.resizing = None;
+                        this.terminal_external_resizing
+                            .store(false, std::sync::atomic::Ordering::Relaxed);
+                        this.terminal.update(cx, |_, cx| cx.notify());
                         this.save_ui_prefs();
                         cx.notify();
                     }
@@ -2679,6 +2797,20 @@ impl Render for AioApp {
                     this.close_modal(cx);
                 } else if ev.keystroke.key == "escape"
                     && this
+                        .sidebar_filter_input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window)
+                {
+                    if !this.sidebar_filter_input.read(cx).value().is_empty() {
+                        this.sidebar_filter_input.update(cx, |st, cx| {
+                            st.set_value("", window, cx);
+                        });
+                    }
+                    window.blur(cx);
+                    cx.notify();
+                } else if ev.keystroke.key == "escape"
+                    && this
                         .main_slot
                         .input
                         .read(cx)
@@ -2702,12 +2834,12 @@ impl Render for AioApp {
                         let paddings = window_paddings(window);
                         let full_workspace_width = f32::from(
                             window.viewport_size().width - paddings.left - paddings.right,
-                        ) - RAIL_WIDTH;
+                        );
                         let (bot_min, bot_max) =
                             RightPaneSize::Conversation.bounds_for_stage(full_workspace_width);
-                        let bot_dock_w = self.right_panes.bot_dock.clamp(bot_min, bot_max);
+                        let bot_dock_w = self.right_panes.conversation.clamp(bot_min, bot_max);
                         let workspace_width = if self.bot_dock_open {
-                            (full_workspace_width - bot_dock_w).max(320.0)
+                            (full_workspace_width - (bot_dock_w + 12.0)).max(320.0)
                         } else {
                             full_workspace_width
                         };
@@ -2717,39 +2849,52 @@ impl Render for AioApp {
                             .right_panes
                             .conversation
                             .clamp(code_split_min, code_split_max);
-                        let sidebar_workspace_width =
-                            if self.domain == DomainTab::Code && self.code_agent_split_open {
-                                (workspace_width - code_split_w - 4.0).max(320.0)
-                            } else {
-                                workspace_width
-                            };
+                        let sidebar_workspace_width = if (self.domain == DomainTab::Code
+                            && self.code_agent_split_open)
+                            || (self.domain == DomainTab::Vault && self.wiki_ai_open)
+                        {
+                            (workspace_width - code_split_w - 8.0).max(320.0)
+                        } else {
+                            workspace_width
+                        };
                         let sidebar = self.sidebar_layout(sidebar_workspace_width);
                         let stage_width = workspace_width - sidebar.map_or(0., |s| s.width);
+                        let right_terminal_reserved = if self.domain == DomainTab::Agent
+                            && self.dock_open
+                            && self.dock_side == TerminalDockSide::Right
+                        {
+                            let (t_min, t_max) = Self::terminal_dock_width_bounds(stage_width);
+                            self.dock_width.clamp(t_min, t_max) + 8.0
+                        } else {
+                            0.0
+                        };
+                        let inspector_stage_width =
+                            (stage_width - right_terminal_reserved).max(320.0);
                         let inspector_tier = RightPanes::tier_for_domain(self.domain);
                         let inspector = InspectorLayout::new(
                             inspector_tier,
-                            stage_width,
+                            inspector_stage_width,
                             self.right_panes.width(inspector_tier),
                             self.resizing == Some(ResizeTarget::Inspector),
                         );
                         let show_right_seam = !inspector.overlay && match self.domain {
-                            DomainTab::Agent => self.inspector_open,
+                            DomainTab::Agent => {
+                                self.inspector_open && !(self.dock_open && self.dock_maximized)
+                            }
                             DomainTab::Ssh => self.hosts.read(cx).can_resize_details(cx),
-                            DomainTab::Vault => self.wiki_ai_open,
                             _ => false,
                         };
-                        let show_vault_right_expand = self.domain == DomainTab::Vault
-                            && self.active_modal.is_none()
-                            && self.resizing.is_none()
-                            && !self.wiki_ai_open;
-                        let right_seam_r = inspector.width - seam_w / 2.0;
+                        let right_seam_r =
+                            inspector.width + right_terminal_reserved + 16.0 - seam_w / 2.0;
                         let show_right_btn =
                             self.inspector_seam_hovered && self.resizing.is_none();
+                        let resizing_inspector = self.resizing == Some(ResizeTarget::Inspector);
 
                         div()
                             .flex_1()
                             .min_h_0()
                             .w_full()
+                            .pt_2()
                             .overflow_hidden()
                             .flex()
                             .child(
@@ -2760,7 +2905,6 @@ impl Render for AioApp {
                                     .h_full()
                                     .overflow_hidden()
                                     .flex()
-                                    .child(self.render_activity_rail(cx))
                             .child(
                                 div()
                                     .flex_1()
@@ -2769,25 +2913,29 @@ impl Render for AioApp {
                                     .overflow_hidden()
                                     .flex()
                                     .child(match self.domain {
-                                        DomainTab::Agent => div()
-                                            .relative()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .h_full()
-                                            .pb_2()
-                                            .flex()
-                                            .when_some(sidebar, |d, layout| {
-                                                d.child(self.render_sidebar(layout, cx))
-                                            })
-                                            .child(
-                                                crate::ui::island_surface()
-                                                    .flex_row()
-                                                    .child(self.agent_with_terminal(window, cx))
-                                                    .when(self.inspector_open, |d| {
-                                                        d.child(self.render_inspector(inspector, cx))
-                                                    }),
-                                            )
-                                            .into_any_element(),
+                                        DomainTab::Agent => {
+                                            let inspector_el = self.inspector_open.then(|| {
+                                                self.render_inspector(inspector, cx)
+                                                    .into_any_element()
+                                            });
+                                            div()
+                                                .relative()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .h_full()
+                                                .flex()
+                                                .when_some(sidebar, |d, layout| {
+                                                    d.child(self.render_sidebar(layout, window, cx))
+                                                })
+                                                .child(self.agent_with_terminal(
+                                                    inspector_el,
+                                                    sidebar.is_some(),
+                                                    stage_width,
+                                                    window,
+                                                    cx,
+                                                ))
+                                                .into_any_element()
+                                        }
                                         DomainTab::Code => {
                                             let agent_split_open = self.code_agent_split_open;
                                             let agent_running = self.is_active_session_running();
@@ -2809,12 +2957,18 @@ impl Render for AioApp {
                                                     .h_full()
                                                     .flex_shrink_0()
                                                     .flex()
-                                                    .overflow_hidden()
+                                                    .flex_row()
                                                     .child(self.render_code_agent_split_handle(cx))
-                                                    .child(self.render_code_agent_split_pane(
-                                                        code_split_w,
-                                                        cx,
-                                                    ))
+                                                    .child(
+                                                        crate::ui::island_frame(
+                                                            crate::theme::BG_CANVAS,
+                                                        )
+                                                        .flex_shrink_0()
+                                                        .child(self.render_code_agent_split_pane(
+                                                            code_split_w,
+                                                            cx,
+                                                        )),
+                                                    )
                                                     .into_any_element()
                                             });
                                             self.code.update(cx, |view, cx| {
@@ -2836,41 +2990,33 @@ impl Render for AioApp {
                                         DomainTab::Terminal => div()
                                             .flex_1()
                                             .min_w_0()
-                                            .h_full()
-                                            .pb_2()
+                                            .min_h_0()
+                                            .mx_3()
+                                            .mb_3()
                                             .flex()
+                                            .flex_row()
                                             .child(
-                                                crate::ui::island_surface()
-                                                    .flex_row()
-                                                    .child(
-                                                        div()
-                                                            .flex_1()
-                                                            .min_w_0()
-                                                            .h_full()
-                                                            .overflow_hidden()
-                                                            .child(self.terminal.clone()),
-                                                    )
-                                                    .when(self.terminal_ai_open, |d| {
-                                                        d.child(
-                                                            div()
-                                                                .h_full()
-                                                                .flex_shrink_0()
-                                                                .flex()
-                                                                .overflow_hidden()
-                                                                .child(
-                                                                    self.render_code_agent_split_handle(
-                                                                        cx,
-                                                                    ),
-                                                                )
-                                                                .child(
-                                                                    self.render_terminal_agent_split_pane(
-                                                                        code_split_w,
-                                                                        cx,
-                                                                    ),
-                                                                ),
-                                                        )
-                                                    }),
+                                                crate::ui::island_frame(crate::theme::BG_CANVAS)
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .min_h_0()
+                                                    .child(self.terminal.clone()),
                                             )
+                                            .when(self.terminal_ai_open, |d| {
+                                                d.child(self.render_code_agent_split_handle(cx))
+                                                    .child(
+                                                        crate::ui::island_frame(
+                                                            crate::theme::BG_CANVAS,
+                                                        )
+                                                        .flex_shrink_0()
+                                                        .child(
+                                                            self.render_terminal_agent_split_pane(
+                                                                code_split_w,
+                                                                cx,
+                                                            ),
+                                                        ),
+                                                    )
+                                            })
                                             .into_any_element(),
                                         DomainTab::Ssh => self.hosts.update(cx, |view, cx| {
                                             view.render_library(sidebar, inspector, workspace_width, window, cx)
@@ -2882,7 +3028,22 @@ impl Render for AioApp {
                                         }),
                                         DomainTab::Vault => {
                                             let ai_split_pane = self.wiki_ai_open.then(|| {
-                                                self.render_wiki_agent_split_pane(inspector, cx)
+                                                div()
+                                                    .h_full()
+                                                    .flex_shrink_0()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .child(self.render_code_agent_split_handle(cx))
+                                                    .child(
+                                                        crate::ui::island_frame(
+                                                            crate::theme::BG_CANVAS,
+                                                        )
+                                                        .flex_shrink_0()
+                                                        .child(self.render_wiki_agent_split_pane(
+                                                            code_split_w,
+                                                            cx,
+                                                        )),
+                                                    )
                                                     .into_any_element()
                                             });
                                             self.vault.update(cx, |view, cx| {
@@ -2899,15 +3060,15 @@ impl Render for AioApp {
                                             .flex_1()
                                             .min_w_0()
                                             .h_full()
-                                            .pb_2()
                                             .flex()
                                             .child(self.render_settings_view(sidebar, cx))
                                             .into_any_element(),
                                     }),
                             )
-                            .when(self.can_toggle_sidebar(cx), |d| {
-                                d.child(self.render_sidebar_seam(sidebar, cx))
-                            })
+                            .when_some(
+                                sidebar.filter(|_| self.can_toggle_sidebar(cx)),
+                                |d, layout| d.child(self.render_sidebar_seam(layout, cx)),
+                            )
                             .when(show_right_seam, |d| {
                                 d.child(
                                     // Unified right seam centered on the inspector's left divider line
@@ -2915,10 +3076,17 @@ impl Render for AioApp {
                                         .id("inspector-seam-trigger")
                                         .absolute()
                                         .top_0()
-                                        .bottom(px(if self.domain == DomainTab::Ssh {
-                                            crate::theme::STATUSBAR_HEIGHT
+                                        .bottom(px(if self.domain == DomainTab::Agent
+                                            && self.dock_open
+                                            && self.dock_side == TerminalDockSide::Bottom
+                                        {
+                                            let dock_h = self.dock_height.min(
+                                                (f32::from(window.viewport_size().height) - 290.)
+                                                    .max(162.),
+                                            );
+                                            dock_h + 20.0
                                         } else {
-                                            0.
+                                            12.0
                                         }))
                                         .right(px(right_seam_r))
                                         .w(px(seam_w))
@@ -2940,6 +3108,15 @@ impl Render for AioApp {
                                                 cx.notify();
                                             }
                                         }))
+                                        .when(resizing_inspector, |inner| {
+                                            inner.child(
+                                                div()
+                                                    .w(px(3.0))
+                                                    .h(px(40.0))
+                                                    .rounded_full()
+                                                    .bg(c(ACCENT_BLUE)),
+                                            )
+                                        })
                                         .when(show_right_btn, |inner| {
                                             inner.child(
                                                 div()
@@ -2973,9 +3150,6 @@ impl Render for AioApp {
                                                                     view.close_details(cx)
                                                                 });
                                                             }
-                                                            DomainTab::Vault => {
-                                                                this.set_wiki_ai_open(false, cx);
-                                                            }
                                                             _ => {
                                                                 this.inspector_open = false;
                                                             }
@@ -2991,83 +3165,30 @@ impl Render for AioApp {
                                         }),
                                 )
                             })
-                            .when(show_vault_right_expand, |d| {
-                                d.child(
-                                    div()
-                                        .id("vault-right-seam-expand")
-                                        .absolute()
-                                        .top_0()
-                                        .bottom_0()
-                                        .right_0()
-                                        .w(px(22.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(
-                                            div()
-                                                .id("vault-right-seam-expand-btn")
-                                                .flex_shrink_0()
-                                                .w(px(18.0))
-                                                .h(px(36.0))
-                                                .rounded_md()
-                                                .bg(c(BG_CARD))
-                                                .border_1()
-                                                .border_color(c(BORDER_STRONG))
-                                                .hover(|s| {
-                                                    s.bg(c(BG_HOVER))
-                                                        .border_color(c(ACCENT_BLUE))
-                                                })
-                                                .cursor_pointer()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .tooltip(tip("展开 AI 知识库管理员"))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.set_wiki_ai_open(true, cx);
-                                                }))
-                                                .child(
-                                                    icon(IconName::ChevronLeft, 13.0)
-                                                        .text_color(c(TEXT_PRIMARY)),
-                                                ),
-                                        ),
-                                )
-                            })
                             )
                             .when(self.bot_dock_open, |d| {
                                 d.child(self.render_bot_dock(bot_dock_w, cx))
                             })
                     })
             .when_some(self.toast_message.clone(), |d, msg| {
-                d.child(
-                    div()
-                        .absolute()
-                        .bottom(px(18.0))
-                        .left_0()
-                        .right_0()
-                        .flex()
-                        .justify_center()
-                        .child(
-                            div()
-                                .max_w(px(460.0))
-                                .px_3()
-                                .py_1p5()
-                                .rounded(px(crate::theme::RADIUS_LG))
-                                .bg(c(BG_CARD))
-                                .border_1()
-                                .border_color(c(BORDER_STRONG))
-                                .shadow(crate::ui::popover_shadow())
-                                .text_size(crate::theme::text_caption())
-                                .text_color(c(TEXT_PRIMARY))
-                                .truncate()
-                                .child(msg),
-                        ),
-                )
+                d.child(crate::ui::floating_toast_slot(
+                    crate::theme::TITLEBAR_HEIGHT + 12.0,
+                    crate::ui::floating_toast_card("app-floating-toast", msg, false).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.toast_message = None;
+                            cx.notify();
+                        }),
+                    ),
+                ))
             })
             .when_some(self.sidebar_context_menu.clone(), |d, menu| {
                 d.child(self.render_sidebar_context_menu(menu, cx))
             })
+            .when(self.machine_popover.is_open(), |d| {
+                d.child(self.render_machine_load_popover(window, cx))
+            })
             .when(self.active_modal.is_some(), |d| {
-                d.child(self.render_active_modal(cx))
+                d.child(self.render_active_modal(window, cx))
             })
             })
     }

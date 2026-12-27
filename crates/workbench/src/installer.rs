@@ -41,6 +41,16 @@ pub enum AgentInstallEvent {
     Finished(AgentInstallOutcome),
 }
 
+/// Streamed events emitted by [`run_agent_login`] while completing browser OAuth login
+/// in the background without exposing an interactive terminal drawer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentLoginEvent {
+    /// Optional `https://` sign-in URL printed by the CLI (useful as a browser/copy fallback).
+    AuthUrl(String),
+    /// Terminal event indicating the login command exited (`Ok(())` on zero exit status).
+    Finished(Result<(), String>),
+}
+
 /// Result of a one-click Agent installation attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentInstallOutcome {
@@ -84,7 +94,7 @@ pub fn install_spec_for_platform(kind: AgentKind, is_windows_local: bool) -> Age
                     "-ExecutionPolicy".to_owned(),
                     "Bypass".to_owned(),
                     "-Command".to_owned(),
-                    ps_cmd.to_owned(),
+                    format!("$ErrorActionPreference = 'Stop'; {ps_cmd}"),
                 ],
                 login_command: "agy login".to_owned(),
                 docs_url: "https://antigravity.google/docs/getting-started",
@@ -97,7 +107,9 @@ pub fn install_spec_for_platform(kind: AgentKind, is_windows_local: bool) -> Age
                 tagline: "Google Antigravity CLI · Gemini 系列模型",
                 display_command: sh_cmd.to_owned(),
                 program: "bash".to_owned(),
-                args: vec!["-lc".to_owned(), sh_cmd.to_owned()],
+                // Enable `pipefail` so a failed `curl` (e.g. exit 28 timeout) never gets masked
+                // by `bash`/`sh` reading empty stdin and returning exit code 0.
+                args: vec!["-lc".to_owned(), format!("set -o pipefail; {sh_cmd}")],
                 login_command: "agy login".to_owned(),
                 docs_url: "https://antigravity.google/docs/getting-started",
             }
@@ -114,7 +126,7 @@ pub fn install_spec_for_platform(kind: AgentKind, is_windows_local: bool) -> Age
                     "-ExecutionPolicy".to_owned(),
                     "Bypass".to_owned(),
                     "-Command".to_owned(),
-                    ps_cmd.to_owned(),
+                    format!("$ErrorActionPreference = 'Stop'; {ps_cmd}"),
                 ],
                 login_command: "codex login".to_owned(),
                 docs_url: "https://chatgpt.com/codex",
@@ -127,7 +139,7 @@ pub fn install_spec_for_platform(kind: AgentKind, is_windows_local: bool) -> Age
                 tagline: "OpenAI Codex CLI · GPT / o 系列模型",
                 display_command: sh_cmd.to_owned(),
                 program: "bash".to_owned(),
-                args: vec!["-lc".to_owned(), sh_cmd.to_owned()],
+                args: vec!["-lc".to_owned(), format!("set -o pipefail; {sh_cmd}")],
                 login_command: "codex login".to_owned(),
                 docs_url: "https://chatgpt.com/codex",
             }
@@ -161,14 +173,15 @@ pub fn format_login_command(
 }
 
 /// Decides whether the first-run onboarding screen should automatically appear.
-/// Only shown on a fresh workspace when the user has not completed/skipped onboarding yet
-/// AND no supported Agent CLI is detected in the probed environments.
+/// Shown exclusively on a user's first visit (`!onboarding_completed && !has_existing_projects`),
+/// regardless of whether an Agent CLI is already installed — when installed, onboarding confirms
+/// detected Agents before proceeding into the workbench; when missing, it guides installation.
+/// Subsequent CLI installation and management happen in Settings.
 pub fn should_auto_show_onboarding(
     onboarding_completed: bool,
     has_existing_projects: bool,
-    any_agent_installed: bool,
 ) -> bool {
-    !onboarding_completed && !has_existing_projects && !any_agent_installed
+    !onboarding_completed && !has_existing_projects
 }
 
 /// Strips ANSI CSI/OSC escape sequences and trailing carriage returns from installer output
@@ -383,6 +396,117 @@ pub async fn run_agent_install(
     }
 }
 
+/// Extracts the first `https://` URL from a sanitized CLI output line (stripping trailing
+/// punctuation or enclosing quotes/brackets).
+pub fn extract_first_https_url(raw: &str) -> Option<String> {
+    let cleaned = sanitize_install_log_line(raw);
+    let start = cleaned.find("https://")?;
+    let rest = &cleaned[start..];
+    let token = rest.split_whitespace().next()?;
+    let trimmed = token.trim_end_matches(|c: char| {
+        matches!(c, '.' | ',' | ';' | ')' | ']' | '>' | '"' | '\'' | '`')
+    });
+    (trimmed.len() > "https://".len()).then(|| trimmed.to_owned())
+}
+
+/// Runs `<binary> login` in the background (triggering the CLI's native browser OAuth flow)
+/// without opening a visible terminal drawer. Any `https://` auth URL emitted by the CLI is
+/// forwarded over `tx` as a fallback link.
+pub async fn run_agent_login(
+    kind: AgentKind,
+    env: ExecutionEnv,
+    resolved_binary: Option<String>,
+    tx: mpsc::UnboundedSender<AgentLoginEvent>,
+) {
+    let binary = match resolved_binary.filter(|s| !s.trim().is_empty()) {
+        Some(bin) => bin,
+        None => match env.resolve_binary(kind.id()).await {
+            Ok(bin) => bin,
+            Err(err) => {
+                let _ = tx.send(AgentLoginEvent::Finished(Err(format!(
+                    "未找到 {} 可执行文件：{err}",
+                    kind.name()
+                ))));
+                return;
+            }
+        },
+    };
+
+    let mut handle = match env.spawn_piped(&binary, &["login"], None) {
+        Ok(h) => h,
+        Err(err) => {
+            let _ = tx.send(AgentLoginEvent::Finished(Err(format!(
+                "无法启动 {} 登录进程：{err}",
+                kind.name()
+            ))));
+            return;
+        }
+    };
+
+    let stdout_task = handle.child.stdout.take().map(|stdout| {
+        let tx_out = tx.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let Some(url) = extract_first_https_url(&line) {
+                    let _ = tx_out.send(AgentLoginEvent::AuthUrl(url));
+                }
+            }
+        })
+    });
+
+    let stderr_task = handle.child.stderr.take().map(|stderr| {
+        let tx_err = tx.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let Some(url) = extract_first_https_url(&line) {
+                    let _ = tx_err.send(AgentLoginEvent::AuthUrl(url));
+                }
+            }
+        })
+    });
+
+    let wait_res = tokio::time::timeout(INSTALL_TIMEOUT, handle.child.wait()).await;
+
+    if let Some(t) = stdout_task {
+        let _ = t.await;
+    }
+    if let Some(t) = stderr_task {
+        let _ = t.await;
+    }
+
+    match wait_res {
+        Ok(Ok(status)) if status.success() => {
+            let _ = tx.send(AgentLoginEvent::Finished(Ok(())));
+        }
+        Ok(Ok(status)) => {
+            let code = status
+                .code()
+                .map(|c| format!("退出码 {c}"))
+                .unwrap_or_else(|| "进程已中断".to_owned());
+            let _ = tx.send(AgentLoginEvent::Finished(Err(format!(
+                "{} 登录未完成（{code}），请重试或检查网络连接",
+                kind.name()
+            ))));
+        }
+        Ok(Err(err)) => {
+            let _ = tx.send(AgentLoginEvent::Finished(Err(format!(
+                "{} 登录进程异常中断：{err}",
+                kind.name()
+            ))));
+        }
+        Err(_) => {
+            let _ = handle.child.kill().await;
+            let _ = handle.child.wait().await;
+            let _ = tx.send(AgentLoginEvent::Finished(Err(format!(
+                "{} 登录等待超时，请重试",
+                kind.name()
+            ))));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -392,20 +516,36 @@ mod tests {
         let agy_win = install_spec_for_platform(AgentKind::Agy, true);
         assert_eq!(agy_win.program, "powershell.exe");
         assert!(agy_win.display_command.contains("antigravity.google/cli/install.ps1"));
+        assert!(agy_win.args.iter().any(|a| a.contains("$ErrorActionPreference = 'Stop'")));
         assert_eq!(agy_win.login_command, "agy login");
 
         let agy_posix = install_spec_for_platform(AgentKind::Agy, false);
         assert_eq!(agy_posix.program, "bash");
         assert!(agy_posix.display_command.contains("antigravity.google/cli/install.sh"));
+        assert!(agy_posix.args.iter().any(|a| a.starts_with("set -o pipefail; ")));
 
         let codex_win = install_spec_for_platform(AgentKind::Codex, true);
         assert_eq!(codex_win.program, "powershell.exe");
         assert!(codex_win.display_command.contains("chatgpt.com/codex/install.ps1"));
+        assert!(codex_win.args.iter().any(|a| a.contains("$ErrorActionPreference = 'Stop'")));
         assert_eq!(codex_win.login_command, "codex login");
 
         let codex_posix = install_spec_for_platform(AgentKind::Codex, false);
         assert_eq!(codex_posix.program, "bash");
         assert!(codex_posix.display_command.contains("chatgpt.com/codex/install.sh"));
+        assert!(codex_posix.args.iter().any(|a| a.starts_with("set -o pipefail; ")));
+    }
+
+    #[test]
+    fn extract_first_https_url_strips_ansi_and_trailing_punctuation() {
+        assert_eq!(
+            extract_first_https_url(
+                "\x1b[36mOpen https://auth.example.com/login?code=123).\x1b[0m"
+            )
+            .as_deref(),
+            Some("https://auth.example.com/login?code=123")
+        );
+        assert_eq!(extract_first_https_url("Waiting for browser callback..."), None);
     }
 
     #[test]
@@ -421,11 +561,11 @@ mod tests {
     }
 
     #[test]
-    fn onboarding_trigger_only_fires_for_fresh_uninstalled_users() {
-        assert!(should_auto_show_onboarding(false, false, false));
-        assert!(!should_auto_show_onboarding(true, false, false));
-        assert!(!should_auto_show_onboarding(false, true, false));
-        assert!(!should_auto_show_onboarding(false, false, true));
+    fn onboarding_trigger_only_fires_on_first_visit() {
+        assert!(should_auto_show_onboarding(false, false));
+        assert!(!should_auto_show_onboarding(true, false));
+        assert!(!should_auto_show_onboarding(false, true));
+        assert!(!should_auto_show_onboarding(true, true));
     }
 
     #[test]

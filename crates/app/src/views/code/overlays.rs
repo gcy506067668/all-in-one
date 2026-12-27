@@ -25,9 +25,9 @@ use super::{
 };
 use crate::theme::{
     ACCENT_AMBER, ACCENT_BLUE, ACCENT_BLUE_BG, ACCENT_RED, ACCENT_RED_BG, BG_ACTIVE, BG_CANVAS,
-    BG_CARD, BG_CHROME, BG_HOVER, BG_PANEL, BORDER_STRONG, BORDER_SUBTLE, IconName, ModalSize,
-    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TREE_FILE_JVM, TREE_ROW_HOVER_BG,
-    TREE_ROW_SELECTED_BG, action_button, c, fs, icon, tip,
+    BG_CARD, BG_CHROME, BG_HOVER, BG_PANEL, BORDER_STRONG, BORDER_SUBTLE, CTA_FG, IconName,
+    ModalSize, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TREE_FILE_JVM, TREE_ROW_HOVER_BG,
+    TREE_ROW_SELECTED_BG, action_button, c, icon, tip,
 };
 use crate::views::modals::{form_input, modal_backdrop, modal_shadow};
 
@@ -35,21 +35,23 @@ impl CodeWorkbenchView {
     pub(super) fn render_overlay(
         &self,
         overlay: CodeOverlay,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        // IDEA New UI Project Switcher anchored right beneath `[F] project ⌄`
+        // Project Switcher anchored right beneath the titlebar project pill
         if matches!(overlay, CodeOverlay::WorkspaceSwitcher) {
-            let switcher_left =
-                (self.topbar_origin_x.get() - self.workbench_origin_x.get()).max(0.0) + 12.0;
+            let measured = self.topbar_origin_x.get() - self.workbench_origin_x.get();
+            let switcher_left = if measured > 4.0 { measured } else { 280.0 };
             return div()
                 .id("code-ws-switcher-backdrop")
                 .absolute()
                 .inset_0()
+                .occlude()
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .flex()
                 .items_start()
                 .justify_start()
-                .pt(px(42.0))
+                .pt(px(4.0))
                 .pl(px(switcher_left))
                 .on_mouse_down(
                     MouseButton::Left,
@@ -65,23 +67,24 @@ impl CodeWorkbenchView {
                 .into_any_element();
         }
 
-        // IDEA New UI Git Branches widget opens anchored directly below the branch trigger's
-        // measured left edge (keeps popover spacious even though the top-bar pill is compact).
+        // Git Branches 3-column cascading widget anchored right beneath the titlebar branch pill
         if matches!(overlay, CodeOverlay::GitBranches) {
             let measured = self.branch_pill_origin_x.get() - self.workbench_origin_x.get();
-            let branch_left = if measured > 10.0 {
-                measured
-            } else {
-                (self.topbar_origin_x.get() - self.workbench_origin_x.get()).max(0.0) + 190.0
-            };
+            let raw_left = if measured > 4.0 { measured } else { 360.0 };
+            let viewport_w = f32::from(window.viewport_size().width);
+            let cascade_w = self.git_branches_cascade_width();
+            let max_left = (viewport_w - cascade_w - 16.0).max(12.0);
+            let branch_left = raw_left.min(max_left);
             return div()
                 .id("code-git-branches-backdrop")
                 .absolute()
                 .inset_0()
+                .occlude()
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .flex()
                 .items_start()
                 .justify_start()
-                .pt(px(42.0))
+                .pt(px(4.0))
                 .pl(px(branch_left))
                 .on_mouse_down(
                     MouseButton::Left,
@@ -89,14 +92,11 @@ impl CodeWorkbenchView {
                         this.close_overlay(window, cx);
                     }),
                 )
-                .child(
-                    div()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(self.render_git_branches_modal(cx)),
-                )
+                .child(self.render_git_branches_modal(cx))
                 .into_any_element();
         }
 
+        let is_build_settings = matches!(overlay, CodeOverlay::BuildSettings);
         let dialog = match overlay {
             CodeOverlay::WorkspaceSwitcher | CodeOverlay::GitBranches => unreachable!(),
             CodeOverlay::AddWorkspace => self.render_add_workspace_modal(cx).into_any_element(),
@@ -105,10 +105,22 @@ impl CodeWorkbenchView {
             }
             CodeOverlay::RecentFiles => self.render_recent_files_modal(cx).into_any_element(),
             CodeOverlay::GoToLine => self.render_goto_line_modal(cx).into_any_element(),
+            CodeOverlay::CreateBranch => self.render_create_branch_modal(cx).into_any_element(),
+            CodeOverlay::CreateStash => self.render_create_stash_modal(cx).into_any_element(),
             CodeOverlay::BuildSettings => self.render_build_settings_modal(cx).into_any_element(),
+            CodeOverlay::RunMavenGoal => self.render_run_maven_goal_modal(cx).into_any_element(),
             CodeOverlay::Locations { title, items } => self
                 .render_locations_modal(title, items, cx)
                 .into_any_element(),
+        };
+
+        let build_path_picker_modal = if is_build_settings {
+            self.build
+                .path_picker
+                .as_ref()
+                .map(|picker| self.render_build_path_picker_modal(picker, cx).into_any_element())
+        } else {
+            None
         };
 
         modal_backdrop("code-overlay-backdrop")
@@ -123,6 +135,19 @@ impl CodeWorkbenchView {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(dialog),
             )
+            .when_some(build_path_picker_modal, |backdrop, picker_dialog| {
+                backdrop.child(
+                    modal_backdrop("code-build-picker-backdrop")
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.close_build_path_picker(cx);
+                            }),
+                        )
+                        .child(picker_dialog),
+                )
+            })
             .into_any_element()
     }
 
@@ -146,7 +171,7 @@ impl CodeWorkbenchView {
                 div()
                     .px_3()
                     .py_1()
-                    .text_size(fs(11.0))
+                    .text_size(crate::theme::text_caption())
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(c(TEXT_MUTED))
                     .child("已打开的工作空间"),
@@ -202,9 +227,9 @@ impl CodeWorkbenchView {
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .text_size(fs(11.0))
+                                            .text_size(crate::theme::text_caption())
                                             .font_weight(gpui::FontWeight::BOLD)
-                                            .text_color(c(0x1E1F22))
+                                            .text_color(c(CTA_FG))
                                             .child(initial),
                                     )
                                     .child(
@@ -216,7 +241,7 @@ impl CodeWorkbenchView {
                                             .child(
                                                 div()
                                                     .truncate()
-                                                    .text_size(fs(12.0))
+                                                    .text_size(crate::theme::text_caption())
                                                     .font_weight(if is_active {
                                                         gpui::FontWeight::SEMIBOLD
                                                     } else {
@@ -228,7 +253,7 @@ impl CodeWorkbenchView {
                                             .child(
                                                 div()
                                                     .truncate()
-                                                    .text_size(fs(10.5))
+                                                    .text_size(crate::theme::text_micro())
                                                     .text_color(c(TEXT_MUTED))
                                                     .child(format_workspace_display_path(
                                                         &ws.root_path,
@@ -287,7 +312,7 @@ impl CodeWorkbenchView {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .text_size(fs(12.0))
+                    .text_size(crate::theme::text_caption())
                     .text_color(c(TEXT_PRIMARY))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.open_add_workspace_modal(window, cx);
@@ -319,7 +344,7 @@ impl CodeWorkbenchView {
                     .justify_between()
                     .child(
                         div()
-                            .text_sm()
+                            .text_size(crate::theme::text_ui()).line_height(crate::theme::lh_ui())
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(c(TEXT_PRIMARY))
                             .child("打开工作区"),
@@ -356,7 +381,7 @@ impl CodeWorkbenchView {
                                 .gap_1()
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_size(crate::theme::text_caption()).line_height(crate::theme::lh_caption())
                                         .text_color(c(TEXT_SECONDARY))
                                         .child("执行环境"),
                                 )
@@ -388,7 +413,7 @@ impl CodeWorkbenchView {
                                                 .flex()
                                                 .items_center()
                                                 .gap_1p5()
-                                                .text_xs()
+                                                .text_size(crate::theme::text_caption()).line_height(crate::theme::lh_caption())
                                                 .text_color(if is_local {
                                                     c(TEXT_PRIMARY)
                                                 } else {
@@ -434,7 +459,7 @@ impl CodeWorkbenchView {
                                                 .flex()
                                                 .items_center()
                                                 .gap_1p5()
-                                                .text_xs()
+                                                .text_size(crate::theme::text_caption()).line_height(crate::theme::lh_caption())
                                                 .text_color(if active {
                                                     c(TEXT_PRIMARY)
                                                 } else {
@@ -470,7 +495,7 @@ impl CodeWorkbenchView {
                                     .justify_between()
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_size(crate::theme::text_caption()).line_height(crate::theme::lh_caption())
                                             .text_color(c(TEXT_SECONDARY))
                                             .child("工作空间目录路径（支持单仓库或多仓库目录）"),
                                     )
@@ -568,7 +593,7 @@ impl CodeWorkbenchView {
                             .when_some(self.overlay_error.as_ref(), |d, err| {
                                 d.child(
                                     div()
-                                        .text_xs()
+                                        .text_size(crate::theme::text_caption()).line_height(crate::theme::lh_caption())
                                         .text_color(c(ACCENT_RED))
                                         .child(err.clone()),
                                 )
@@ -599,7 +624,7 @@ impl CodeWorkbenchView {
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
-                                                .text_xs()
+                                                .text_size(crate::theme::text_caption()).line_height(crate::theme::lh_caption())
                                                 .text_color(c(TEXT_MUTED))
                                                 .child(if self.browse_loading {
                                                     "正在读取目录…"
@@ -624,7 +649,7 @@ impl CodeWorkbenchView {
                                                 .flex()
                                                 .items_center()
                                                 .justify_between()
-                                                .text_xs()
+                                                .text_size(crate::theme::text_caption()).line_height(crate::theme::lh_caption())
                                                 .on_click(cx.listener(move |this, _, window, cx| {
                                                     this.browse_into(
                                                         path_enter.clone(),
@@ -665,7 +690,7 @@ impl CodeWorkbenchView {
                                                             .py(px(1.0))
                                                             .rounded_sm()
                                                             .bg(c(ACCENT_BLUE_BG))
-                                                            .text_size(crate::theme::fs(10.0))
+                                                            .text_size(crate::theme::text_micro())
                                                             .text_color(c(ACCENT_BLUE))
                                                             .child("Git"),
                                                     )
@@ -755,7 +780,7 @@ impl CodeWorkbenchView {
                                     .flex()
                                     .items_center()
                                     .gap_1p5()
-                                    .text_xs()
+                                    .text_size(crate::theme::text_caption()).line_height(crate::theme::lh_caption())
                                     .font_weight(if is_cur {
                                         gpui::FontWeight::SEMIBOLD
                                     } else {
@@ -800,7 +825,7 @@ impl CodeWorkbenchView {
                             div()
                                 .py_6()
                                 .text_center()
-                                .text_xs()
+                                .text_size(crate::theme::text_caption()).line_height(crate::theme::lh_caption())
                                 .text_color(c(TEXT_MUTED))
                                 .child("搜索中..."),
                         )
@@ -810,7 +835,7 @@ impl CodeWorkbenchView {
                             div()
                                 .py_8()
                                 .text_center()
-                                .text_xs()
+                                .text_size(crate::theme::text_caption()).line_height(crate::theme::lh_caption())
                                 .text_color(c(TEXT_MUTED))
                                 .child(if query_empty {
                                     match active_tab {
@@ -873,7 +898,7 @@ impl CodeWorkbenchView {
                                 .items_center()
                                 .justify_between()
                                 .gap_3()
-                                .text_xs()
+                                .text_size(crate::theme::text_caption()).line_height(crate::theme::lh_caption())
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.overlay = None;
                                     this.open_file(
@@ -901,7 +926,7 @@ impl CodeWorkbenchView {
                                         )
                                         .child(
                                             div()
-                                                .text_size(crate::theme::fs(11.0))
+                                                .text_size(crate::theme::text_caption())
                                                 .text_color(c(TEXT_MUTED))
                                                 .truncate()
                                                 .child(item.subtitle.clone()),
@@ -914,7 +939,7 @@ impl CodeWorkbenchView {
                                         .py(px(1.0))
                                         .rounded_sm()
                                         .bg(c(BG_CARD))
-                                        .text_size(crate::theme::fs(10.0))
+                                        .text_size(crate::theme::text_micro())
                                         .text_color(c(TEXT_SECONDARY))
                                         .child(item.badge.clone()),
                                 )
@@ -951,7 +976,7 @@ impl CodeWorkbenchView {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .text_xs()
+                            .text_size(crate::theme::text_caption()).line_height(crate::theme::lh_caption())
                             .child(
                                 div()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -975,7 +1000,7 @@ impl CodeWorkbenchView {
                         d.child(
                             div()
                                 .p_4()
-                                .text_xs()
+                                .text_size(crate::theme::text_caption()).line_height(crate::theme::lh_caption())
                                 .text_color(c(TEXT_MUTED))
                                 .child("暂无匹配的最近打开文件。"),
                         )
@@ -1003,7 +1028,7 @@ impl CodeWorkbenchView {
                             .items_center()
                             .justify_between()
                             .gap_2()
-                            .text_xs()
+                            .text_size(crate::theme::text_caption()).line_height(crate::theme::lh_caption())
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.overlay = None;
                                 this.open_file(
@@ -1028,7 +1053,7 @@ impl CodeWorkbenchView {
                             )
                             .child(
                                 div()
-                                    .text_size(crate::theme::fs(11.0))
+                                    .text_size(crate::theme::text_caption())
                                     .text_color(c(TEXT_MUTED))
                                     .truncate()
                                     .child(rel),
@@ -1051,7 +1076,7 @@ impl CodeWorkbenchView {
             .gap_3()
             .child(
                 div()
-                    .text_sm()
+                    .text_size(crate::theme::text_ui()).line_height(crate::theme::lh_ui())
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(c(TEXT_PRIMARY))
                     .child("跳转到行:列"),
@@ -1061,7 +1086,7 @@ impl CodeWorkbenchView {
                 self.overlay_error.is_some(),
             ))
             .when_some(self.overlay_error.as_ref(), |d, err| {
-                d.child(div().text_xs().text_color(c(ACCENT_RED)).child(err.clone()))
+                d.child(div().text_size(crate::theme::text_caption()).line_height(crate::theme::lh_caption()).text_color(c(ACCENT_RED)).child(err.clone()))
             })
             .child(
                 div()
@@ -1115,7 +1140,7 @@ impl CodeWorkbenchView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .text_xs()
+                    .text_size(crate::theme::text_caption()).line_height(crate::theme::lh_caption())
                     .child(
                         div()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -1124,7 +1149,7 @@ impl CodeWorkbenchView {
                     )
                     .child(
                         div()
-                            .text_size(crate::theme::fs(11.0))
+                            .text_size(crate::theme::text_caption())
                             .text_color(c(TEXT_MUTED))
                             .child("↑↓ 选择 · Enter 跳转 · Esc 关闭"),
                     ),
@@ -1197,7 +1222,7 @@ impl CodeWorkbenchView {
                                     .items_center()
                                     .justify_between()
                                     .gap_2()
-                                    .text_xs()
+                                    .text_size(crate::theme::text_caption()).line_height(crate::theme::lh_caption())
                                     .child(
                                         div()
                                             .flex()
@@ -1217,7 +1242,7 @@ impl CodeWorkbenchView {
                                     )
                                     .child(
                                         div()
-                                            .text_size(crate::theme::fs(11.0))
+                                            .text_size(crate::theme::text_caption())
                                             .text_color(c(TEXT_MUTED))
                                             .truncate()
                                             .child(rel),
@@ -1230,7 +1255,7 @@ impl CodeWorkbenchView {
                                         .min_w_0()
                                         .pl(px(21.0))
                                         .truncate()
-                                        .text_size(crate::theme::fs(11.0))
+                                        .text_size(crate::theme::text_caption())
                                         .text_color(c(TEXT_SECONDARY))
                                         .child(code_line),
                                 )

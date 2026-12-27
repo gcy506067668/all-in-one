@@ -1,6 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod app_view;
+mod charts;
 mod theme;
 mod ui;
 mod views;
@@ -66,26 +67,37 @@ fn main() -> anyhow::Result<()> {
             theme::apply_theme_mode(initial_prefs.theme_mode, cx);
 
             let installed = cx.text_system().all_font_names();
-            let preferred_ui_font = [
-                "PingFang SC",
-                "Segoe UI Variable Text",
-                "Segoe UI",
-                "Microsoft YaHei UI",
-                "Microsoft YaHei",
-                "Noto Sans SC",
+            // On macOS keep GPUI's native `.SystemUIFont` (`.AppleSystemUIFont`, SF Pro with
+            // CoreText's native PingFang SC CJK cascade) instead of overriding with a single font.
+            let preferred_ui_font = if cfg!(target_os = "macos") {
+                None
+            } else {
+                [
+                    "Inter",
+                    "PingFang SC",
+                    "Segoe UI Variable Text",
+                    "Segoe UI",
+                    "Microsoft YaHei UI",
+                    "Microsoft YaHei",
+                    "Noto Sans SC",
+                ]
+                .into_iter()
+                .find(|name| installed.iter().any(|f| f == name))
+            };
+
+            let preferred_mono_font = [
+                "JetBrains Mono",
+                "Fira Code",
+                "Cascadia Mono",
+                "SF Mono",
+                "Menlo",
             ]
             .into_iter()
             .find(|name| installed.iter().any(|f| f == name));
 
-            let preferred_mono_font = ["JetBrains Mono", "Fira Code", "Cascadia Mono"]
-                .into_iter()
-                .find(|name| installed.iter().any(|f| f == name));
-
-            let initial_ui_font_size = initial_prefs.ui_font_size.unwrap_or_else(|| {
-                cx.primary_display()
-                    .map(|d| theme::recommended_ui_font_size(f32::from(d.bounds().size.width)))
-                    .unwrap_or(theme::UI_FONT_SIZE_DEFAULT)
-            });
+            let initial_ui_font_size = initial_prefs
+                .ui_font_size
+                .unwrap_or(theme::UI_FONT_SIZE_DEFAULT);
 
             Theme::update(cx, |theme| {
                 if let Some(font) = preferred_ui_font {
@@ -114,11 +126,15 @@ fn main() -> anyhow::Result<()> {
             is_resizable: true,
             is_minimizable: true,
             app_id: Some(aio_platform::profile::app_namespace()),
-            // On Windows, `Transparent` forces DWM alpha-blended DirectComposition across the
-            // entire surface; on macOS, `Opaque` avoids compositing artifacts under the transparent
-            // titlebar while Linux keeps `Transparent` for client-side rounded corners.
-            window_background: if cfg!(any(target_os = "windows", target_os = "macos")) {
-                WindowBackgroundAppearance::Opaque
+            // Native desktop vibrancy backdrop: Windows 11 uses `MicaAltBackdrop` (safely
+            // ignored on Windows 10), macOS uses `Blurred`, and Linux keeps `Transparent` for
+            // client-side rounded corners. `AioApp` paints a single translucent `BG_SHELL`
+            // tint on top so wallpaper luminance softly bleeds into chrome & sidebars while
+            // the rounded inner workspace island (`BG_CANVAS`) stays razor-sharp and opaque.
+            window_background: if cfg!(target_os = "windows") {
+                WindowBackgroundAppearance::MicaAltBackdrop
+            } else if cfg!(target_os = "macos") {
+                WindowBackgroundAppearance::Blurred
             } else {
                 WindowBackgroundAppearance::Transparent
             },

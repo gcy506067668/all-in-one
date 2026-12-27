@@ -263,11 +263,7 @@ impl AioApp {
                 .unwrap_or(ExecutionEnv::Local),
         );
         let needs_reconnect = bot_snap.as_ref().is_some_and(|s| {
-            !s.connected
-                || matches!(
-                    s.record.status,
-                    SessionStatus::Interrupted | SessionStatus::Error
-                )
+            crate::views::agent_stage::session_needs_reconnect(s.connected, s.record.status)
         });
 
         // Collect pending permissions from child coding sessions under a single lock
@@ -298,7 +294,7 @@ impl AioApp {
                     .child(icon(IconName::Sparkles, 14.0).text_color(c(ACCENT_BLUE)))
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(crate::theme::text_caption()).line_height(crate::theme::lh_caption())
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(c(TEXT_PRIMARY))
                             .whitespace_nowrap()
@@ -339,14 +335,12 @@ impl AioApp {
                             .map(|s| s.record.id.clone()),
                         |row, sid_reconn| {
                             row.child(
-                                Button::new("bot-dock-reconnect")
-                                    .xsmall()
-                                    .primary()
-                                    .label("重连")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                crate::ui::reconnect_tag("bot-dock-reconnect", true).on_click(
+                                    cx.listener(move |this, _, _, cx| {
                                         this.connect_session(sid_reconn.clone(), cx);
                                         cx.notify();
-                                    })),
+                                    }),
+                                ),
                             )
                         },
                     )
@@ -434,7 +428,7 @@ impl AioApp {
                                     .gap_0p5()
                                     .child(
                                         div()
-                                            .text_size(fs(11.0))
+                                            .text_size(crate::theme::text_caption())
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(c(ACCENT_AMBER))
                                             .truncate()
@@ -442,7 +436,7 @@ impl AioApp {
                                     )
                                     .child(
                                         div()
-                                            .text_size(fs(11.0))
+                                            .text_size(crate::theme::text_caption())
                                             .text_color(c(TEXT_PRIMARY))
                                             .truncate()
                                             .child(tool_title),
@@ -509,31 +503,20 @@ impl AioApp {
 
         let resizing_this = self.resizing == Some(ResizeTarget::BotDock);
 
+        // Add the 12px right outer margin (`pr_3`) onto the wrapper so the inner Bot island
+        // matches the exact pixel width (`width`) of Code, Terminal, and Wiki AI split islands.
         div()
             .id("global-bot-dock-panel")
             .relative()
-            .w(px(width))
+            .w(px(width + 12.0))
             .h_full()
-            .pr_2()
-            .pb_2()
+            .pr_3()
+            .pb_3()
             .flex_shrink_0()
             .child(
-                div()
+                crate::ui::island_frame(BG_CANVAS)
                     .size_full()
-                    .rounded(px(crate::theme::RADIUS_LG))
-                    .bg(c(BG_CANVAS))
-                    .border_1()
-                    .border_color(if resizing_this {
-                        c(ACCENT_BLUE)
-                    } else {
-                        c(BORDER_SUBTLE)
-                    })
-                    .when(crate::theme::is_light_theme(), |d| {
-                        d.shadow(crate::ui::island_shadow())
-                    })
-                    .overflow_hidden()
-                    .flex()
-                    .flex_col()
+                    .when(resizing_this, |d| d.border_color(c(BORDER_STRONG)))
                     .child(header)
                     .when_some(approvals_banner, |d, banner| d.child(banner))
                     .child(conversation_body),
@@ -541,13 +524,15 @@ impl AioApp {
             .child(
                 div()
                     .id("bot-dock-resize-handle")
+                    .group("bot-dock-seam")
                     .absolute()
-                    .left(px(-3.0))
+                    .left(px(-10.0))
                     .top_0()
-                    .bottom_0()
-                    .w(px(6.0))
+                    .bottom(px(12.0))
+                    .w(px(8.0))
                     .cursor_col_resize()
                     .flex()
+                    .items_center()
                     .justify_center()
                     .on_mouse_down(
                         MouseButton::Left,
@@ -559,10 +544,18 @@ impl AioApp {
                     )
                     .child(
                         div()
-                            .w(px(2.0))
-                            .h_full()
-                            .when(resizing_this, |d| d.bg(c(ACCENT_BLUE)))
-                            .hover(|s| s.bg(c(ACCENT_BLUE))),
+                            .w(px(3.0))
+                            .h(px(40.0))
+                            .rounded_full()
+                            .bg(c(if resizing_this {
+                                ACCENT_BLUE
+                            } else {
+                                BORDER_STRONG
+                            }))
+                            .when(!resizing_this, |d| {
+                                d.opacity(0.0)
+                                    .group_hover("bot-dock-seam", |s| s.opacity(1.0))
+                            }),
                     ),
             )
             .into_any_element()
@@ -594,7 +587,7 @@ impl AioApp {
             )
             .child(
                 div()
-                    .text_xs()
+                    .text_size(crate::theme::text_caption()).line_height(crate::theme::lh_caption())
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(c(TEXT_PRIMARY))
                     .child("AIO Bot · 持久化总助（独占 MCP + 微信直通）"),
@@ -603,7 +596,7 @@ impl AioApp {
                 div()
                     .max_w(px(340.0))
                     .text_center()
-                    .text_size(fs(11.5))
+                    .text_size(crate::theme::text_caption())
                     .text_color(c(TEXT_MUTED))
                     .child("可维护专属空间 MEMORY.md / NOTES.md，也可直接调度所有开发项目、检索知识库与查询非生产环境主机/数据库。"),
             )
@@ -634,7 +627,7 @@ impl AioApp {
                                 .border_1()
                                 .border_color(c(BORDER_SUBTLE))
                                 .hover(|s| s.bg(c(BG_HOVER)).border_color(c(BORDER_STRONG)))
-                                .text_size(fs(11.5))
+                                .text_size(crate::theme::text_caption())
                                 .text_color(c(TEXT_SECONDARY))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.send_bot_dock_text(prompt_s.clone(), cx);
@@ -659,7 +652,7 @@ impl AioApp {
             .gap_3()
             .child(
                 div()
-                    .text_xs()
+                    .text_size(crate::theme::text_caption()).line_height(crate::theme::lh_caption())
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(c(TEXT_PRIMARY))
                     .child("请先在设置中启用至少一个 AI Agent"),

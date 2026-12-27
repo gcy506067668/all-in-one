@@ -40,6 +40,13 @@ use timeline::build_timeline_blocks;
 pub use tools::render_diff_block;
 use tools::shorten_path;
 
+/// Returns `true` only when the Agent session actually lost connectivity or entered an error state.
+/// A manually interrupted turn (`SessionStatus::Interrupted`) keeps the transport alive (`connected == true`)
+/// and can accept follow-up messages directly without reconnecting.
+pub(crate) const fn session_needs_reconnect(connected: bool, status: SessionStatus) -> bool {
+    !connected || matches!(status, SessionStatus::Error)
+}
+
 impl AioApp {
     pub fn render_agent_stage(&self, cx: &mut Context<Self>) -> impl IntoElement {
         self.render_agent_stage_inner(false, cx)
@@ -74,7 +81,7 @@ impl AioApp {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .text_xs()
+                        .text_size(crate::theme::text_caption()).line_height(crate::theme::lh_caption())
                         .text_color(c(TEXT_PRIMARY))
                         .child(msg)
                         .child(
@@ -159,14 +166,14 @@ impl AioApp {
                     .child(
                         div()
                             .mt_1()
-                            .text_lg()
+                            .text_size(crate::theme::text_title()).line_height(crate::theme::lh_title())
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(c(TEXT_PRIMARY))
                             .child(title),
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(crate::theme::text_caption()).line_height(crate::theme::lh_caption())
                             .text_color(c(TEXT_MUTED))
                             .child(subtitle),
                     ),
@@ -235,13 +242,17 @@ impl AioApp {
         let mut sync = self.timeline_list_sync_for(slot).borrow_mut();
         let unchanged = sync.session_id == snap.record.id
             && sync.timeline_revision == snap.timeline_revision
-            && sync.is_running == is_running
+            && sync.status == Some(snap.record.status)
             && (!sync.blocks.is_empty() || snap.timeline.is_empty());
         if unchanged {
             return (Rc::clone(&sync.blocks), sync.running_status_text.clone());
         }
         let running_text = derive_running_status_text(snap.record.status, &snap.timeline);
-        let new_blocks = Rc::new(build_timeline_blocks(&snap.timeline, is_running));
+        let new_blocks = Rc::new(build_timeline_blocks(
+            &snap.timeline,
+            is_running,
+            snap.record.agent_kind,
+        ));
         let block_fingerprints: Vec<u64> = new_blocks
             .iter()
             .map(|b| fingerprint_timeline_block(b, &snap.timeline))
@@ -271,7 +282,7 @@ impl AioApp {
             }
         }
         sync.timeline_revision = snap.timeline_revision;
-        sync.is_running = is_running;
+        sync.status = Some(snap.record.status);
         sync.blocks = Rc::clone(&new_blocks);
         sync.running_status_text = running_text.clone();
         (new_blocks, running_text)
@@ -341,6 +352,7 @@ impl AioApp {
                                     slot,
                                     block_ix: ix,
                                     session_id: &snap_ref.record.id,
+                                    timeline_revision: snap_ref.timeline_revision,
                                     cwd: &snap_ref.record.cwd,
                                     env: &env_for_list,
                                 },
@@ -363,7 +375,7 @@ impl AioApp {
                                 div()
                                     .w_full()
                                     .min_w_0()
-                                    .max_w(gpui::rems(56.0))
+                                    .max_w(gpui::rems(crate::theme::PROSE_MAX_WIDTH_REMS))
                                     .overflow_x_hidden()
                                     .child(content),
                             )
@@ -387,7 +399,7 @@ impl AioApp {
                             .child(
                                 div()
                                     .w_full()
-                                    .max_w(gpui::rems(56.0))
+                                    .max_w(gpui::rems(crate::theme::PROSE_MAX_WIDTH_REMS))
                                     .flex()
                                     .justify_end()
                                     .child(
@@ -455,11 +467,7 @@ impl AioApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let enabled = self.service.is_agent_enabled(snap.record.agent_kind);
-        let needs_reconnect = !snap.connected
-            || matches!(
-                snap.record.status,
-                SessionStatus::Interrupted | SessionStatus::Error
-            );
+        let needs_reconnect = session_needs_reconnect(snap.connected, snap.record.status);
         let sid_reconnect = snap.record.id.clone();
 
         let project_env = Rc::new(self.current_project_env());
@@ -665,7 +673,7 @@ impl AioApp {
                                                         .gap_0p5()
                                                         .child(
                                                             div()
-                                                                .text_xs()
+                                                                .text_size(crate::theme::text_caption()).line_height(crate::theme::lh_caption())
                                                                 .font_weight(
                                                                     gpui::FontWeight::SEMIBOLD,
                                                                 )
@@ -674,7 +682,7 @@ impl AioApp {
                                                         )
                                                         .child(
                                                             div()
-                                                                .text_size(crate::theme::fs(10.5))
+                                                                .text_size(crate::theme::text_caption())
                                                                 .text_color(c(TEXT_MUTED))
                                                                 .child(match &st.base_ref {
                                                                     Some(b) => format!(
@@ -695,7 +703,7 @@ impl AioApp {
                                                         .gap_1()
                                                         .child(
                                                             div()
-                                                                .text_size(crate::theme::fs(10.5))
+                                                                .text_size(crate::theme::text_caption())
                                                                 .font_weight(
                                                                     gpui::FontWeight::MEDIUM,
                                                                 )
@@ -737,7 +745,7 @@ impl AioApp {
                                                                             .child(
                                                                                 div()
                                                                                     .truncate()
-                                                                                    .text_xs()
+                                                                                    .text_size(crate::theme::text_caption()).line_height(crate::theme::lh_caption())
                                                                                     .text_color(c(
                                                                                         TEXT_PRIMARY,
                                                                                     ))
@@ -760,9 +768,7 @@ impl AioApp {
                                                                                     s.bg(c(BG_HOVER))
                                                                                 })
                                                                                 .text_size(
-                                                                                    crate::theme::fs(
-                                                                                        10.5,
-                                                                                    ),
+                                                                                    crate::theme::text_caption(),
                                                                                 )
                                                                                 .text_color(c(
                                                                                     TEXT_MUTED,
@@ -816,9 +822,9 @@ impl AioApp {
                                                             .justify_between()
                                                             .child(
                                                                 div()
-                                                                    .text_size(crate::theme::fs(
-                                                                        10.5,
-                                                                    ))
+                                                                    .text_size(
+                                                                        crate::theme::text_caption(),
+                                                                    )
                                                                     .font_weight(
                                                                         gpui::FontWeight::MEDIUM,
                                                                     )
@@ -832,9 +838,9 @@ impl AioApp {
                                                                 div()
                                                                     .id("wt-pop-fetch-toggle")
                                                                     .cursor_pointer()
-                                                                    .text_size(crate::theme::fs(
-                                                                        10.5,
-                                                                    ))
+                                                                    .text_size(
+                                                                        crate::theme::text_caption(),
+                                                                    )
                                                                     .text_color(if wt_fetch_on {
                                                                         c(ACCENT_BLUE)
                                                                     } else {
@@ -903,7 +909,7 @@ impl AioApp {
                                                                                     .child(
                                                                                         div()
                                                                                             .truncate()
-                                                                                            .text_xs()
+                                                                                            .text_size(crate::theme::text_caption()).line_height(crate::theme::lh_caption())
                                                                                             .text_color(c(
                                                                                                 TEXT_SECONDARY,
                                                                                             ))
@@ -926,9 +932,7 @@ impl AioApp {
                                                                                         s.bg(c(BG_HOVER))
                                                                                     })
                                                                                     .text_size(
-                                                                                        crate::theme::fs(
-                                                                                            10.5,
-                                                                                        ),
+                                                                                        crate::theme::text_caption(),
                                                                                     )
                                                                                     .font_weight(
                                                                                         gpui::FontWeight::MEDIUM,
@@ -1135,21 +1139,14 @@ impl AioApp {
                                 )
                                 .when(needs_reconnect, |d| {
                                     d.child(
-                                        Button::new("reconnect-session-btn")
-                                            .xsmall()
-                                            .primary()
+                                        crate::ui::reconnect_tag("reconnect-session-btn", enabled)
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 if enabled {
                                                     this.connect_session(sid_reconnect.clone(), cx);
                                                 } else {
                                                     this.open_settings(window, cx);
                                                 }
-                                            }))
-                                            .label(if enabled {
-                                                "连接 / 原会话续接"
-                                            } else {
-                                                "已停用 · 前往设置"
-                                            }),
+                                            })),
                                     )
                                 }),
                         ),
@@ -1415,6 +1412,134 @@ mod tests {
     }
 
     #[test]
+    fn speaker_header_anchors_above_turn_activity_without_repeating_on_reply() {
+        use super::timeline::{TimelineBlock, build_timeline_blocks};
+        use aio_agent::AgentKind;
+        use aio_workbench::TimelineItem;
+
+        let timeline = vec![
+            TimelineItem::UserMessage {
+                id: "u1".into(),
+                text: "修一下 bug".into(),
+                image_paths: Vec::new(),
+                vault_refs: Vec::new(),
+            },
+            TimelineItem::Thought {
+                id: "t1".into(),
+                text: "分析中".into(),
+            },
+            sample_tool("read_file", "completed"),
+            TimelineItem::AssistantMessage {
+                id: "a1".into(),
+                text: "已修复".into(),
+                agent_kind: Some(AgentKind::Agy),
+            },
+            TimelineItem::UserMessage {
+                id: "u2".into(),
+                text: "再解释一下".into(),
+                image_paths: Vec::new(),
+                vault_refs: Vec::new(),
+            },
+            TimelineItem::AssistantMessage {
+                id: "a2".into(),
+                text: "原因如下".into(),
+                agent_kind: Some(AgentKind::Agy),
+            },
+        ];
+
+        let blocks = build_timeline_blocks(&timeline, false, AgentKind::Codex);
+        assert_eq!(blocks.len(), 5);
+        match &blocks[1] {
+            TimelineBlock::ActivityRun { speaker_header, .. } => {
+                assert_eq!(*speaker_header, Some(AgentKind::Agy));
+            }
+            other => panic!("expected ActivityRun at block 1, got {other:?}"),
+        }
+        match &blocks[2] {
+            TimelineBlock::SingleItem { speaker_header, .. } => {
+                assert_eq!(*speaker_header, None);
+            }
+            other => panic!("expected AssistantMessage SingleItem at block 2, got {other:?}"),
+        }
+        match &blocks[4] {
+            TimelineBlock::SingleItem { speaker_header, .. } => {
+                assert_eq!(*speaker_header, Some(AgentKind::Agy));
+            }
+            other => panic!("expected direct reply SingleItem at block 4, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mid_turn_narration_folds_into_execution_process_above_final_reply() {
+        use super::timeline::{TimelineBlock, build_timeline_blocks};
+        use aio_agent::AgentKind;
+
+        let timeline = vec![
+            TimelineItem::UserMessage {
+                id: "u1".into(),
+                text: "在 Mac 下这样了".into(),
+                image_paths: Vec::new(),
+                vault_refs: Vec::new(),
+            },
+            TimelineItem::Thought {
+                id: "t1".into(),
+                text: "Visual inspection...".into(),
+            },
+            TimelineItem::AssistantMessage {
+                id: "a_mid".into(),
+                text: "看到图了！马上排查 theme.rs 和 main.rs。".into(),
+                agent_kind: Some(AgentKind::Agy),
+            },
+            sample_tool("read_file", "completed"),
+            sample_tool("run_command", "completed"),
+            TimelineItem::AssistantMessage {
+                id: "a_final".into(),
+                text: "从照片和源码排查来看，现象非常明确...".into(),
+                agent_kind: Some(AgentKind::Agy),
+            },
+        ];
+
+        let blocks = build_timeline_blocks(&timeline, false, AgentKind::Codex);
+        assert_eq!(blocks.len(), 3);
+        match &blocks[1] {
+            TimelineBlock::ActivityRun {
+                block_start,
+                block_end,
+                collapsed_len,
+                speaker_header,
+            } => {
+                assert_eq!((*block_start, *block_end, *collapsed_len), (1, 5, 4));
+                assert_eq!(*speaker_header, Some(AgentKind::Agy));
+            }
+            other => panic!("expected single ActivityRun covering mid-turn narration, got {other:?}"),
+        }
+        match &blocks[2] {
+            TimelineBlock::SingleItem {
+                idx,
+                speaker_header,
+                ..
+            } => {
+                assert_eq!(*idx, 5);
+                assert_eq!(*speaker_header, None);
+            }
+            other => panic!("expected final reply below ActivityRun, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn manual_interrupt_while_connected_does_not_prompt_reconnect() {
+        use super::session_needs_reconnect;
+        use aio_workbench::SessionStatus;
+
+        assert!(!session_needs_reconnect(true, SessionStatus::Interrupted));
+        assert!(!session_needs_reconnect(true, SessionStatus::Idle));
+        assert!(!session_needs_reconnect(true, SessionStatus::Running));
+        assert!(session_needs_reconnect(false, SessionStatus::Interrupted));
+        assert!(session_needs_reconnect(false, SessionStatus::Idle));
+        assert!(session_needs_reconnect(true, SessionStatus::Error));
+    }
+
+    #[test]
     fn running_status_stays_visible_while_waiting_on_background_subagents_or_streaming() {
         use super::derive_running_status_text;
         use aio_workbench::SessionStatus;
@@ -1471,6 +1596,67 @@ mod tests {
         assert_eq!(
             derive_running_status_text(SessionStatus::Running, &streaming).as_deref(),
             Some("回复生成中...")
+        );
+
+        let mut bg_cmd = sample_tool("run_command", "completed");
+        bg_cmd = match bg_cmd {
+            TimelineItem::ToolCall(mut tc) => {
+                tc.title = Some("powershell.exe Get-Process".into());
+                tc.raw_output = Some("Tool is running as a background task with task id: 123".into());
+                TimelineItem::ToolCall(tc)
+            }
+            other => other,
+        };
+        let waiting_bg = vec![
+            TimelineItem::UserMessage {
+                id: "u3".into(),
+                text: "查进程".into(),
+                image_paths: Vec::new(),
+                vault_refs: Vec::new(),
+            },
+            bg_cmd,
+            TimelineItem::AssistantMessage {
+                id: "a3".into(),
+                text: "正在确认进程状态。".into(),
+                agent_kind: None,
+            },
+        ];
+        assert_eq!(
+            derive_running_status_text(SessionStatus::Running, &waiting_bg).as_deref(),
+            Some("后台任务执行中 · powershell.exe Get-Process")
+        );
+
+        let mut stuck_prev = sample_tool("run_command", "in_progress");
+        stuck_prev = match stuck_prev {
+            TimelineItem::ToolCall(mut tc) => {
+                tc.title = Some("powershell.exe old".into());
+                TimelineItem::ToolCall(tc)
+            }
+            other => other,
+        };
+        let stuck_across_turn = vec![
+            TimelineItem::UserMessage {
+                id: "u4".into(),
+                text: "旧命令".into(),
+                image_paths: Vec::new(),
+                vault_refs: Vec::new(),
+            },
+            stuck_prev,
+            TimelineItem::UserMessage {
+                id: "u5".into(),
+                text: "插话新问题".into(),
+                image_paths: Vec::new(),
+                vault_refs: Vec::new(),
+            },
+            TimelineItem::AssistantMessage {
+                id: "a5".into(),
+                text: "收到".into(),
+                agent_kind: None,
+            },
+        ];
+        assert_eq!(
+            derive_running_status_text(SessionStatus::Running, &stuck_across_turn).as_deref(),
+            Some("等待前序命令 · powershell.exe old")
         );
     }
 }
@@ -1547,6 +1733,29 @@ fn derive_running_status_text<T: AsRef<TimelineItem>>(
                 return Some(active_tool);
             }
 
+            // Surface a still-running tool call left over from an earlier turn (e.g. a wedged
+            // background command after live steer) instead of misleadingly showing "回复生成中...".
+            if turn_start > 0
+                && let Some(stale_tool) =
+                    timeline[..turn_start]
+                        .iter()
+                        .rev()
+                        .find_map(|item| match item.as_ref() {
+                            TimelineItem::ToolCall(tc) if tc.is_running() => {
+                                let raw_title = tc
+                                    .title
+                                    .as_deref()
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or(&tc.name);
+                                let title = single_line_preview(raw_title, 72);
+                                Some(format!("等待前序命令 · {title}"))
+                            }
+                            _ => None,
+                        })
+            {
+                return Some(stale_tool);
+            }
+
             let has_tail_reply = matches!(
                 current_turn.last().map(AsRef::as_ref),
                 Some(TimelineItem::AssistantMessage { text, .. }) if !text.trim().is_empty()
@@ -1564,14 +1773,19 @@ fn derive_running_status_text<T: AsRef<TimelineItem>>(
                 if subagent_count == 1 {
                     return Some("后台子任务执行中...".to_string());
                 }
-                let has_bg_task = current_turn.iter().any(|item| {
-                    matches!(
-                        item.as_ref(),
-                        TimelineItem::ToolCall(tc) if is_background_task_tool(tc)
-                    )
-                });
-                if has_bg_task {
-                    return Some("后台任务执行中...".to_string());
+                if let Some(bg_title) = current_turn.iter().rev().find_map(|item| match item.as_ref()
+                {
+                    TimelineItem::ToolCall(tc) if is_background_task_tool(tc) => {
+                        let raw_title = tc
+                            .title
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or(&tc.name);
+                        Some(single_line_preview(raw_title, 72))
+                    }
+                    _ => None,
+                }) {
+                    return Some(format!("后台任务执行中 · {bg_title}"));
                 }
                 return Some("回复生成中...".to_string());
             }
@@ -1689,11 +1903,13 @@ fn fingerprint_timeline_block<T: AsRef<TimelineItem>>(
             block_start,
             block_end,
             collapsed_len,
+            speaker_header,
         } => {
             1u8.hash(&mut hasher);
             block_start.hash(&mut hasher);
             block_end.hash(&mut hasher);
             collapsed_len.hash(&mut hasher);
+            speaker_header.as_ref().map(std::mem::discriminant).hash(&mut hasher);
             for item in &timeline[*block_start..*block_end] {
                 fingerprint_timeline_item(item.as_ref(), &mut hasher);
             }
@@ -1702,11 +1918,13 @@ fn fingerprint_timeline_block<T: AsRef<TimelineItem>>(
             idx,
             allow_interactive_choices,
             is_streaming,
+            speaker_header,
         } => {
             2u8.hash(&mut hasher);
             idx.hash(&mut hasher);
             allow_interactive_choices.hash(&mut hasher);
             is_streaming.hash(&mut hasher);
+            speaker_header.as_ref().map(std::mem::discriminant).hash(&mut hasher);
             if let Some(item) = timeline.get(*idx) {
                 fingerprint_timeline_item(item.as_ref(), &mut hasher);
             }

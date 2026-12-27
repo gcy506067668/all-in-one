@@ -4,15 +4,13 @@
 use aio_workbench::{VaultEntry, VaultEntryKind, VaultEnv};
 use gpui::{
     ClipboardItem, Context, Focusable, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    Styled, Window, div, px,
+    Styled, Window, div,
 };
 use gpui_component::button::ButtonVariants as _;
 
-use super::modal_shadow;
+use super::{modal_footer, modal_shell};
 use crate::app_view::{ActiveModal, AioApp, DomainTab};
-use crate::theme::{
-    ACCENT_RED, ACCENT_RED_BG, BG_PANEL, BORDER_SUBTLE, IconName, ModalSize, action_button, c, icon,
-};
+use crate::theme::{ACCENT_RED, ACCENT_RED_BG, IconName, ModalSize, action_button, c, icon};
 use crate::views::agent_stage::TimelineSlot;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,9 +218,22 @@ impl AioApp {
         cx.notify();
     }
 
-    pub(super) fn render_vault_picker_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_vault_picker_modal(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let ctx = self.vault_picker_ctx;
-        self.vault.update(cx, |v, cx| v.render_secrets_modal(ctx, cx))
+        self.vault
+            .update(cx, |v, cx| v.render_secrets_modal(ctx, window, cx))
+    }
+
+    pub(super) fn render_vault_editor_submodal(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        self.vault
+            .update(cx, |v, cx| v.render_secret_editor_modal(cx))
     }
 
     pub(super) fn render_confirm_prod_vault_modal(
@@ -231,16 +242,8 @@ impl AioApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let confirm_entry = entry.clone();
-        div()
-            .w(px(ModalSize::Sm.width_px()))
-            .rounded_2xl()
-            .bg(c(BG_PANEL))
-            .border_1()
+        modal_shell(ModalSize::Sm.width_px())
             .border_color(c(ACCENT_RED))
-            .shadow(modal_shadow())
-            .overflow_hidden()
-            .flex()
-            .flex_col()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(self.render_modal_header(
                 "确认向 AI 发送生产环境凭据",
@@ -268,20 +271,14 @@ impl AioApp {
                             .child(
                                 div()
                                     .flex_1()
-                                    .text_xs()
+                                    .text_size(crate::theme::text_caption()).line_height(crate::theme::lh_caption())
                                     .text_color(c(crate::theme::ACCENT_RED_TEXT))
                                     .child("该凭据标记为【生产环境 (PROD)】。确认挂载后，虽然聊天界面会脱敏折叠显示，但发送消息时完整账密会提交给当前 AI 模型执行任务。"),
                             ),
                     ),
             )
             .child(
-                div()
-                    .px_5()
-                    .py_3()
-                    .border_t_1()
-                    .border_color(c(BORDER_SUBTLE))
-                    .flex()
-                    .items_center()
+                modal_footer()
                     .justify_end()
                     .gap_2()
                     .child(

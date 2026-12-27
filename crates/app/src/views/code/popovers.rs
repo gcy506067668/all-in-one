@@ -15,7 +15,7 @@ use gpui_component::popover::Popover;
 
 use crate::theme::{
     ACCENT_AMBER, BG_ACTIVE, BG_CARD, BG_HOVER, BG_PANEL, IconName, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_SECONDARY, c, fs, icon,
+    TEXT_SECONDARY, c, icon,
 };
 use crate::ui::{menu_divider, menu_panel};
 
@@ -78,16 +78,20 @@ impl CodeWorkbenchView {
                     .ghost()
                     .xsmall()
                     .compact()
-                    .h(px(22.0))
-                    .px_1p5()
-                    .rounded_sm()
+                    .h(px(24.0))
+                    .px_2()
+                    .rounded(px(crate::theme::RADIUS_SM))
+                    .bg(c(crate::theme::BG_INPUT))
+                    .border_1()
+                    .border_color(c(crate::theme::BORDER_SUBTLE))
                     .tooltip("查看全部打开的标签页（也可在标签栏滚动鼠标滚轮）")
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_0p5()
-                            .text_size(fs(10.5))
+                            .gap_1()
+                            .font_family("JetBrains Mono")
+                            .text_size(crate::theme::text_micro())
                             .text_color(c(TEXT_SECONDARY))
                             .child(format!("{tab_count}"))
                             .child(icon(IconName::ChevronDown, 11.0).text_color(c(TEXT_MUTED))),
@@ -104,7 +108,7 @@ impl CodeWorkbenchView {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .text_size(fs(10.5))
+                            .text_size(crate::theme::text_caption())
                             .text_color(c(TEXT_MUTED))
                             .child(format!("已打开标签页 ({tab_count})"))
                             .child("滚轮可横向滚动"),
@@ -182,7 +186,7 @@ impl CodeWorkbenchView {
                                                             .child(
                                                                 div()
                                                                     .truncate()
-                                                                    .text_xs()
+                                                                    .text_size(crate::theme::text_caption()).line_height(crate::theme::lh_caption())
                                                                     .font_weight(if entry.is_active {
                                                                         gpui::FontWeight::SEMIBOLD
                                                                     } else {
@@ -205,7 +209,7 @@ impl CodeWorkbenchView {
                                                     .child(
                                                         div()
                                                             .truncate()
-                                                            .text_size(fs(10.0))
+                                                            .text_size(crate::theme::text_micro())
                                                             .text_color(c(TEXT_MUTED))
                                                             .child(entry.relative_path.clone()),
                                                     ),

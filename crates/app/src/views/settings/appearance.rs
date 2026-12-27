@@ -12,8 +12,8 @@ use super::{row_divider, setting_row};
 use crate::app_view::AioApp;
 use crate::theme::{
     ACCENT_BLUE, BG_CARD, BG_PANEL, BORDER_STRONG, BORDER_SUBTLE, IconName, RADIUS_SM,
-    TEXT_MUTED, TEXT_ON_PRIMARY, TEXT_PRIMARY, UI_FONT_SIZE_DEFAULT, UI_FONT_SIZE_MAX,
-    UI_FONT_SIZE_MIN, c, fs, icon, text_caption, text_ui,
+    TEXT_MUTED, TEXT_ON_PRIMARY, TEXT_PRIMARY, TypographyExt as _, UI_FONT_SIZE_DEFAULT,
+    UI_FONT_SIZE_MAX, UI_FONT_SIZE_MIN, c, icon, text_caption,
 };
 
 struct ThemeSwatchPalette {
@@ -36,32 +36,32 @@ const DARK_SWATCH: ThemeSwatchPalette = ThemeSwatchPalette {
     id: "theme-swatch-dark",
     mode: UiThemeMode::Dark,
     title: "深色",
-    tag: "Graphite Dark",
-    bg: 0x111215,
-    side: 0x16171B,
-    card: 0x1E2026,
-    border: 0x2A2D36,
-    cta: 0xE8EAF0,
-    cta_fg: 0x131417,
-    accent: 0x5EC293,
-    ink: 0xECEEF2,
-    muted: 0x69707E,
+    tag: "Vibrancy Obsidian",
+    bg: 0x0E0E11,
+    side: 0x131316,
+    card: 0x1A1A1E,
+    border: 0x2A2A30,
+    cta: 0xECECEF,
+    cta_fg: 0x09090B,
+    accent: 0x34D399,
+    ink: 0xF2F2F4,
+    muted: 0x686872,
 };
 
 const LIGHT_SWATCH: ThemeSwatchPalette = ThemeSwatchPalette {
     id: "theme-swatch-light",
     mode: UiThemeMode::Light,
     title: "亮色",
-    tag: "Pure Light",
-    bg: 0xFFFFFF,
-    side: 0xF7F7F8,
-    card: 0xFFFFFF,
-    border: 0xE4E4E7,
-    cta: 0x0D0D0D,
+    tag: "Neutral Alabaster",
+    bg: 0xE2E4E8,
+    side: 0xECEDF0,
+    card: 0xF5F6F8,
+    border: 0xD2D5DC,
+    cta: 0x2D68D6,
     cta_fg: 0xFFFFFF,
-    accent: 0x10A37F,
-    ink: 0x0D0D0D,
-    muted: 0x6B6B76,
+    accent: 0x15855E,
+    ink: 0x272C35,
+    muted: 0x5E6775,
 };
 
 fn render_theme_card(
@@ -228,7 +228,7 @@ fn render_theme_card(
                         .gap_1p5()
                         .child(
                             div()
-                                .text_size(fs(13.))
+                                .typo_ui()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(c(TEXT_PRIMARY))
                                 .child(palette.title),
@@ -236,7 +236,7 @@ fn render_theme_card(
                         .child(
                             div()
                                 .font_family("JetBrains Mono")
-                                .text_size(fs(10.5))
+                                .typo_micro()
                                 .text_color(c(TEXT_MUTED))
                                 .child(palette.tag),
                         ),
@@ -258,23 +258,20 @@ fn render_theme_card(
 
 impl AioApp {
     pub(super) fn render_appearance_settings_page(&self, cx: &mut Context<Self>) -> AnyElement {
-        let effective = self.effective_ui_font_size(cx);
-        let is_auto = self.ui_font_size.is_none();
+        let effective = self.effective_ui_font_size();
+        let is_default = effective == UI_FONT_SIZE_DEFAULT;
         let pct = ((f32::from(effective) / f32::from(UI_FONT_SIZE_DEFAULT)) * 100.0).round() as u32;
         let presets: &[(Option<u8>, &str)] = &[
-            (None, "自动"),
             (Some(15), "紧凑"),
-            (Some(16), "标准"),
+            (None, "标准"),
             (Some(17), "舒适"),
             (Some(18), "大号"),
         ];
 
         let preset_switcher = crate::ui::segmented_track().children(
             presets.iter().enumerate().map(|(i, (target, label))| {
-                let selected = match target {
-                    None => is_auto,
-                    Some(v) => !is_auto && *v == effective,
-                };
+                let target_size = target.unwrap_or(UI_FONT_SIZE_DEFAULT);
+                let selected = effective == target_size;
                 let value = *target;
                 crate::ui::segmented_item(
                     SharedString::from(format!("ui-font-preset-{i}")),
@@ -293,12 +290,12 @@ impl AioApp {
             .flex()
             .items_center()
             .gap_2()
-            .when(!is_auto, |row| {
+            .when(!is_default, |row| {
                 row.child(
                     Button::new("ui-font-reset")
                         .xsmall()
                         .ghost()
-                        .label("恢复自动")
+                        .label("恢复默认")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.set_ui_font_size(None, cx);
                         })),
@@ -360,37 +357,10 @@ impl AioApp {
             );
 
         let cur_theme = self.theme_mode;
-        let cur_render_mode = cx.text_rendering_mode();
-        let is_grayscale = cur_render_mode == gpui::TextRenderingMode::Grayscale;
-        let render_switcher = crate::ui::segmented_track()
-            .child(
-                crate::ui::segmented_item("text-render-grayscale", is_grayscale)
-                    .h(px(26.))
-                    .px_3()
-                    .on_click(cx.listener(|_, _, _, cx| {
-                        cx.set_text_rendering_mode(gpui::TextRenderingMode::Grayscale);
-                        cx.refresh_windows();
-                    }))
-                    .child("灰度平滑"),
-            )
-            .child(
-                crate::ui::segmented_item("text-render-subpixel", !is_grayscale)
-                    .h(px(26.))
-                    .px_3()
-                    .on_click(cx.listener(|_, _, _, cx| {
-                        cx.set_text_rendering_mode(gpui::TextRenderingMode::Subpixel);
-                        cx.refresh_windows();
-                    }))
-                    .child(if cfg!(target_os = "windows") {
-                        "ClearType"
-                    } else {
-                        "次像素平滑"
-                    }),
-            );
 
         div()
             .w_full()
-            .max_w(px(760.))
+            .max_w(px(780.))
             .mx_auto()
             .px_6()
             .py_6()
@@ -399,7 +369,7 @@ impl AioApp {
             .gap_5()
             .child(
                 div()
-                    .text_lg()
+                    .typo_title()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(c(TEXT_PRIMARY))
                     .child("外观"),
@@ -410,7 +380,7 @@ impl AioApp {
                     .gap_3()
                     .child(
                         div()
-                            .text_size(text_ui())
+                            .typo_subtitle()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(c(TEXT_PRIMARY))
                             .child("界面主题"),
@@ -436,9 +406,7 @@ impl AioApp {
                 crate::ui::surface_card()
                     .child(setting_row("字号预设", None, preset_switcher))
                     .child(row_divider())
-                    .child(setting_row("精细调节", None, stepper))
-                    .child(row_divider())
-                    .child(setting_row("文字抗锯齿", None, render_switcher)),
+                    .child(setting_row("精细调节", None, stepper)),
             )
             .into_any_element()
     }

@@ -49,7 +49,7 @@ pub fn new_markdown_editor_state(
 }
 
 /// Compact 3-way view-mode switcher (`编辑` / `分屏` / `预览`) meant to sit inline inside
-/// a document's top `38px` sub-toolbar.
+/// a document's top `38px` sub-toolbar, pixel-aligned (`28px`, `RADIUS_MD`) with toolbar buttons.
 pub fn render_markdown_mode_switcher<V: 'static>(
     id_prefix: &'static str,
     mode: MarkdownEditorMode,
@@ -62,25 +62,23 @@ pub fn render_markdown_mode_switcher<V: 'static>(
                     target: MarkdownEditorMode| {
         let active = mode == target;
         let handler = on_mode_change.clone();
-        crate::ui::segmented_item(
+        crate::ui::toolbar_group_item(
             SharedString::from(format!("{id_prefix}-{suffix}")),
             active,
         )
         .w(px(26.0))
-        .h(px(22.0))
-        .px_0()
         .tooltip(tip(tooltip_text))
         .on_click(cx.listener(move |this, _, _, cx| {
             handler(this, target, cx);
         }))
-        .child(icon(ic, 13.0).text_color(if active {
+        .child(icon(ic, 13.5).text_color(if active {
             c(TEXT_PRIMARY)
         } else {
             c(TEXT_MUTED)
         }))
     };
 
-    crate::ui::segmented_track()
+    crate::ui::toolbar_group()
         .child(mode_btn(
             "mode-edit",
             IconName::Pencil,
@@ -156,14 +154,23 @@ pub fn render_markdown_code_canvas<V: 'static>(
                     .py_5()
                     .child(if preview_md.trim().is_empty() {
                         div()
-                            .text_xs()
+                            .text_size(crate::theme::text_caption())
+                            .line_height(crate::theme::lh_caption())
                             .text_color(c(TEXT_MUTED))
                             .child("暂无内容，开始输入即可实时预览...")
                             .into_any_element()
                     } else {
                         let tv_state = md_cache.get_or_update(&preview_key, &preview_md, cx);
-                        TextView::new(&tv_state)
-                            .selectable(true)
+                        div()
+                            .w_full()
+                            .max_w(gpui::rems(crate::theme::PROSE_MAX_WIDTH_REMS))
+                            .text_size(crate::theme::text_body())
+                            .line_height(crate::theme::lh_body())
+                            .text_color(c(crate::theme::TEXT_PRIMARY))
+                            .child(
+                                crate::theme::apply_prose_text_view(TextView::new(&tv_state))
+                                    .selectable(true),
+                            )
                             .into_any_element()
                     }),
             )
