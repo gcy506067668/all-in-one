@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use aio_agent::AgentKind;
 use aio_workbench::{
-    PromptDelivery, PromptDispatchOutcome, TimelineItem, WIKI_PROJECT_ID, WikiAiTaskKind,
+    PromptDelivery, PromptDispatchOutcome, WIKI_PROJECT_ID, WikiAiTaskKind,
     build_wiki_ai_prompt, build_wiki_auto_cluster_prompt, is_internal_project_id,
 };
 use gpui::{Context, Window};
@@ -269,85 +269,41 @@ impl AioApp {
         Some(rec.id)
     }
 
-    /// Archives an assistant reply into the immutable Knowledge Base `raw/` inbox and
-    /// dispatches an automatic background clustering turn to the Wiki Agent so related
-    /// knowledge is merged into existing topic pages or directories automatically.
-    pub(crate) fn convert_reply_to_wiki_for(
+    /// Triggered automatically when any Agent submits curated Markdown to `raw/` via the
+    /// `aio_wiki_save_raw` MCP tool with `auto_cluster = true`. Dispatches a background
+    /// clustering turn to the dedicated `WIKI_PROJECT_ID` session without interrupting the
+    /// user's active coding session.
+    pub(super) fn dispatch_wiki_auto_cluster_from_raw(
         &mut self,
-        session_id: &str,
-        reply_idx: usize,
+        raw_rel_path: String,
+        source_project_id: Option<String>,
+        source_session_id: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let Some(snap) = self.service.session_snapshot(session_id) else {
-            return;
-        };
-        if snap.record.project_id == WIKI_PROJECT_ID {
-            self.show_toast("当前已在知识库会话中", cx);
-            return;
-        }
-        let Some(TimelineItem::AssistantMessage { text, .. }) =
-            snap.timeline.get(reply_idx).map(AsRef::as_ref)
-        else {
-            return;
-        };
-        if text.trim().is_empty() {
-            return;
-        }
-
-        let question_context = snap.timeline[..reply_idx]
-            .iter()
-            .rev()
-            .find_map(|item| match item.as_ref() {
-                TimelineItem::UserMessage { text, .. } if !text.trim().is_empty() => {
-                    let trimmed = text.trim();
-                    let mut chars = trimmed.chars();
-                    let short: String = chars.by_ref().take(400).collect();
-                    Some(if chars.next().is_some() {
-                        format!("{short}…")
-                    } else {
-                        short
-                    })
-                }
-                _ => None,
-            });
-
-        let source_project_name = (!is_internal_project_id(&snap.record.project_id))
-            .then(|| self.service.get_project(&snap.record.project_id).map(|p| p.name))
-            .flatten();
-        let capture_title = extract_wiki_capture_title(text, &snap.record.title);
-
-        let raw_rel_path = match self.service.capture_reply_to_wiki_raw(
-            &capture_title,
-            source_project_name.as_deref(),
-            &snap.record.title,
-            snap.record.agent_kind.name(),
-            question_context.as_deref(),
-            text,
-        ) {
-            Ok(rel) => rel,
-            Err(err) => {
-                self.show_toast(format!("转知识库失败：{err}"), cx);
-                return;
-            }
-        };
-
-        // Immediately refresh the Knowledge Base tree so the raw capture is visible right away.
         self.vault.update(cx, |v, cx| v.reload_wiki(cx));
-
         let Some(wiki_sid) = self.ensure_background_wiki_session() else {
             self.show_toast(
-                "已保存原始素材至知识库收件箱（raw/），启用任意 AI Agent 后可自动聚类",
+                "已保存整理后的素材至知识库收件箱（raw/），启用任意 AI Agent 后可自动聚类",
                 cx,
             );
             return;
         };
 
+        let source_project_name = source_project_id
+            .as_deref()
+            .filter(|pid| !is_internal_project_id(pid))
+            .and_then(|pid| self.service.get_project(pid).map(|p| p.name));
+        let source_session_title = source_session_id
+            .as_deref()
+            .and_then(|sid| self.service.session_record(sid).map(|r| r.title))
+            .unwrap_or_else(|| "对话会话".to_owned());
+
         let secret_titles = self.vault_secret_titles();
-        let display_text = format!("自动聚类整理：{capture_title}");
+        let display_text = format!("自动聚类整理 · {raw_rel_path}");
         let wire_text = build_wiki_auto_cluster_prompt(
             &raw_rel_path,
             source_project_name.as_deref(),
-            &snap.record.title,
+            &source_session_title,
             &secret_titles,
         );
         self.wiki_bg_clustering_pending = true;
@@ -361,47 +317,171 @@ impl AioApp {
         );
         match outcome {
             PromptDispatchOutcome::Sent => {
-                self.show_toast("已归档素材，正在后台自动聚类整理到知识库", cx);
+                self.show_toast("已保存整理后的素材，正在后台自动聚类归并到知识库", cx);
             }
             PromptDispatchOutcome::Queued | PromptDispatchOutcome::PrioritizedInQueue => {
-                self.show_toast("已归档素材并加入知识库自动聚类队列", cx);
+                self.show_toast("已保存整理后的素材并加入知识库自动聚类队列", cx);
             }
             PromptDispatchOutcome::Steered => {
-                self.show_toast("已归档素材并提交知识库助手整理", cx);
+                self.show_toast("已保存整理后的素材并提交知识库助手聚类", cx);
             }
         }
         cx.notify();
     }
+
+    /// Asks the active session's Agent to rewrite a single Q&A turn (the clicked assistant
+    /// reply plus its immediately preceding user question, if any) in clean structured prose
+    /// and save it via `aio_wiki_save_raw`, which automatically triggers background clustering.
+    pub(crate) fn convert_reply_to_wiki_for(
+        &mut self,
+        slot: crate::views::agent_stage::TimelineSlot,
+        session_id: &str,
+        reply_idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(snap) = self.service.session_snapshot(session_id) else {
+            return;
+        };
+        let indices = crate::views::todo_drawer::seed_turn_indices(&snap.timeline, reply_idx);
+        self.convert_selected_messages_to_wiki_for(slot, session_id, &indices, cx);
+    }
+
+    /// Asks the active session's Agent to synthesize multiple selected Q&A messages into a
+    /// rewritten, self-contained Markdown knowledge document and submit it via
+    /// `aio_wiki_save_raw` MCP (which automatically triggers background wiki clustering).
+    pub(crate) fn convert_selected_messages_to_wiki_for(
+        &mut self,
+        slot: crate::views::agent_stage::TimelineSlot,
+        session_id: &str,
+        indices: &std::collections::BTreeSet<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(snap) = self.service.session_snapshot(session_id) else {
+            return;
+        };
+        if snap.record.project_id == WIKI_PROJECT_ID {
+            self.show_toast("当前已在知识库会话中", cx);
+            return;
+        }
+        let is_bot_session = snap.record.project_id == aio_workbench::BOT_PROJECT_ID;
+        let agent_settings = self.service.agent_settings();
+        if !is_bot_session && !agent_settings.todo_mcp_enabled {
+            self.show_toast(
+                "会话内置 MCP 未开启，请先在「设置 → 智能体」启用后再使用转知识库",
+                cx,
+            );
+            return;
+        }
+        if !agent_settings.is_enabled(snap.record.agent_kind) {
+            self.show_toast("当前 Agent 已停用，请在设置中启用后再使用", cx);
+            return;
+        }
+        if self.command_busy.contains(session_id) {
+            self.show_toast("请等待当前指令完成", cx);
+            return;
+        }
+
+        let turns = crate::views::todo_drawer::extract_selected_timeline_turns(
+            &snap.timeline,
+            indices,
+            8000,
+        );
+        if turns.is_empty() {
+            self.show_toast("请先勾选至少一条有效对话消息", cx);
+            return;
+        }
+
+        let secret_titles = self.vault_secret_titles();
+        let (display_text, wire_text) = build_convert_messages_to_wiki_prompt(&turns, &secret_titles);
+        if slot == crate::views::agent_stage::TimelineSlot::Main {
+            self.banner_message = None;
+        }
+        let outcome = self.service.spawn_send_prompt_with_sessions(
+            session_id.to_owned(),
+            display_text,
+            wire_text,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            PromptDelivery::QueueIfBusy,
+        );
+        if slot == crate::views::agent_stage::TimelineSlot::Bot {
+            self.sync_bot_dock_seen();
+        }
+        self.exit_timeline_selection(cx);
+        match outcome {
+            PromptDispatchOutcome::Sent => {
+                self.show_toast("已交由当前智能体重写整理并归档到知识库", cx);
+            }
+            other => {
+                self.notify_prompt_dispatch_outcome(other, cx);
+            }
+        }
+        self.scroll_timeline_to_bottom_for(slot, cx);
+    }
 }
 
-fn extract_wiki_capture_title(markdown: &str, fallback_session_title: &str) -> String {
-    let first_line = markdown.lines().map(str::trim).find(|l| {
-        !l.is_empty() && !l.chars().all(|ch| matches!(ch, '-' | '*' | '_' | '=' | ' '))
-    });
-    if let Some(line) = first_line {
-        let hashes = line.bytes().take_while(|&b| b == b'#').count();
-        let raw = if (1..=6).contains(&hashes) && line.as_bytes().get(hashes) == Some(&b' ') {
-            line[hashes + 1..].trim()
-        } else {
-            line
-        };
-        let cleaned = raw
-            .trim_matches(|ch| matches!(ch, '*' | '_' | '`' | ' ' | '\t'))
-            .trim();
-        if !cleaned.is_empty() {
-            let mut chars = cleaned.chars();
-            let short: String = chars.by_ref().take(36).collect();
-            return if chars.next().is_some() {
-                format!("{}…", short.trim_end())
-            } else {
-                short
-            };
-        }
-    }
-    let fb = fallback_session_title.trim();
-    if fb.is_empty() {
-        "对话知识归档".to_owned()
+pub(crate) fn build_convert_messages_to_wiki_prompt(
+    turns: &[(&'static str, String)],
+    vault_secret_titles: &[String],
+) -> (String, String) {
+    let count = turns.len();
+    let display_text = if count <= 2 {
+        "整理本轮问答并归档到知识库".to_owned()
     } else {
-        fb.to_owned()
+        format!("综合 {count} 条对话重写整理并归档到知识库")
+    };
+
+    let mut transcript = String::new();
+    for (idx, (role, body)) in turns.iter().enumerate() {
+        if idx > 0 {
+            transcript.push_str("\n\n");
+        }
+        transcript.push_str(&format!("### [{role} #{n}]\n{body}", n = idx + 1));
+    }
+
+    let secret_hint = if vault_secret_titles.is_empty() {
+        "严禁包含任何明文密码、Token、私钥或 API Key；如涉及敏感配置请用占位符或 `secret://<名称>` 替代。".to_owned()
+    } else {
+        format!(
+            "严禁包含任何明文密码、Token、私钥或 API Key；如涉及凭据请写 `secret://<名称>`（已有凭据：{}）。",
+            vault_secret_titles.join("、")
+        )
+    };
+
+    let wire_text = format!(
+        "请综合以下选中的 {count} 条问答记录（并结合当前会话上下文），**重新组织语言**撰写一篇脱离对话也能独立读懂的结构化知识文档，然后直接调用 `aio_wiki_save_raw` MCP 工具（`auto_cluster: true`）归档到知识库：\n\n\
+         <selected_messages>\n{transcript}\n</selected_messages>\n\n\
+         撰写要求：\n\
+         1. **重新组织语言**：彻底去除对话口语、寒暄与已被推翻的试探过程，提炼最终达成的结论、设计原理、关键代码/配置约束与踩坑经验；\n\
+         2. **结构清晰自洽**：按主题分段（例如：背景与问题、核心方案/原理、关键实现与文件路径、注意事项/结论），让未来查阅时无需回翻原对话即可看懂；\n\
+         3. `title`：填写简洁准确的中文知识主题标题（不带 Markdown 标记）；\n\
+         4. `body`：完整的 Markdown 正文；{secret_hint}\n\
+         5. 请直接调用 `aio_wiki_save_raw` 完成投递，**不要改动项目代码**；投递成功后简要回复归档标题与核心要点即可（系统会自动在后台将素材聚类归并到知识库专题页）。"
+    );
+
+    (display_text, wire_text)
+}
+
+#[cfg(test)]
+mod wiki_bridge_tests {
+    use super::build_convert_messages_to_wiki_prompt;
+
+    #[test]
+    fn multi_turn_wiki_prompt_requires_rewriting_and_aio_wiki_save_raw() {
+        let turns = vec![
+            ("用户", "Bot 派发的 Agent 权限怎么处理？".to_owned()),
+            ("助手", "建议继承 Bot 当前权限，跨 CLI 做语义映射。".to_owned()),
+            ("用户", "那 Codex 对应什么？".to_owned()),
+            ("助手", "Codex 完全访问权限是 danger-full-access。".to_owned()),
+        ];
+        let (display, wire) =
+            build_convert_messages_to_wiki_prompt(&turns, &["prod-db".to_owned()]);
+        assert_eq!(display, "综合 4 条对话重写整理并归档到知识库");
+        assert!(wire.contains("重新组织语言"));
+        assert!(wire.contains("aio_wiki_save_raw"));
+        assert!(wire.contains("danger-full-access"));
+        assert!(wire.contains("prod-db"));
+        assert!(wire.contains("不要改动项目代码"));
     }
 }

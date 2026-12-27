@@ -390,6 +390,14 @@ pub enum WorkbenchEvent {
     },
     CliHealthUpdated,
     VaultChanged,
+    /// Emitted when an Agent submits curated Markdown to `raw/` via `aio_wiki_save_raw`
+    /// with `auto_cluster = true`, instructing the desktop app to trigger background
+    /// clustering in the dedicated `WIKI_PROJECT_ID` session.
+    WikiRawCaptured {
+        rel_path: String,
+        source_project_id: Option<String>,
+        source_session_id: Option<String>,
+    },
     TodosChanged,
     RemoteStatusChanged,
 }

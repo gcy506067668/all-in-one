@@ -403,8 +403,11 @@ mod tests {
         assert_eq!(status, 200);
         let v: Value = serde_json::from_str(&body).unwrap();
         let sess_tools = v["result"]["tools"].as_array().unwrap();
-        assert_eq!(sess_tools.len(), 3);
-        assert!(sess_tools.iter().all(|t| t["name"].as_str().unwrap().starts_with("aio_todo_")));
+        assert_eq!(sess_tools.len(), 4);
+        assert!(sess_tools.iter().all(|t| {
+            let name = t["name"].as_str().unwrap();
+            name.starts_with("aio_todo_") || name == "aio_wiki_save_raw"
+        }));
 
         // Revoking the session invalidates its Bearer token immediately.
         registry.revoke_session("sess-1");
@@ -444,7 +447,7 @@ mod tests {
         let auth_sess = format!("Bearer {sess_tok}");
         let weak = std::sync::Arc::downgrade(&svc);
 
-        // Session token cannot call Bot-only tools.
+        // Session token cannot call Bot-only tools (workspace or wiki read).
         let (status, body) = dispatch_mcp_http_payload(
             &auth_sess,
             r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"aio_list_workspaces","arguments":{}}}"#,
@@ -455,6 +458,27 @@ mod tests {
         assert_eq!(status, 200);
         let v: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["result"]["isError"], true);
+
+        // Session token lists todo tools plus curated wiki capture (`aio_wiki_save_raw`).
+        let (status, list_body) = dispatch_mcp_http_payload(
+            &auth_sess,
+            r#"{"jsonrpc":"2.0","id":11,"method":"tools/list","params":{}}"#,
+            &registry,
+            &weak,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let listed: Value = serde_json::from_str(&list_body).unwrap();
+        let names: Vec<&str> = listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(names.contains(&"aio_todo_add"));
+        assert!(names.contains(&"aio_wiki_save_raw"));
+        assert!(!names.contains(&"aio_list_workspaces"));
+        assert!(!names.contains(&"aio_get_secret"));
 
         // Session token can add, list, and update todos scoped to its project.
         let (status, body) = dispatch_mcp_http_payload(

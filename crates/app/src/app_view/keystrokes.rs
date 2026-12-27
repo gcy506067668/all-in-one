@@ -22,6 +22,13 @@ impl AioApp {
             cx.notify();
             return true;
         }
+        if keystroke.key == "escape"
+            && self.active_modal.is_none()
+            && self.timeline_select_session_id.is_some()
+        {
+            self.exit_timeline_selection(cx);
+            return true;
+        }
         if (keystroke.modifiers.control || keystroke.modifiers.platform)
             && keystroke.modifiers.shift
             && !keystroke.modifiers.alt

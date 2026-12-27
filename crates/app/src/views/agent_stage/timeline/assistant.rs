@@ -274,11 +274,17 @@ impl AioApp {
         let copy_sid = session_id.to_owned();
         let todo_sid = session_id.to_owned();
         let wiki_sid = session_id.to_owned();
+        let select_sid = session_id.to_owned();
+        let toggle_sid = session_id.to_owned();
         let is_wiki_session = self
             .service
             .session_record(session_id)
             .is_some_and(|r| r.project_id == aio_workbench::WIKI_PROJECT_ID);
+        let is_selecting = self.is_timeline_selecting(session_id);
+        let is_selected = is_selecting && self.timeline_selected_indices.contains(&idx);
+        let can_select_this = !is_streaming && !text.trim().is_empty();
         let todo_slot = rctx.slot;
+        let wiki_slot = rctx.slot;
         let copy_key_click = copy_key.clone();
         let interactive_prompt = allow_interactive_choices
             .then(|| meta.interactive_prompt.clone())
@@ -298,11 +304,20 @@ impl AioApp {
         let always_show_actions = is_copied || !meta.shell_blocks.is_empty();
 
         // Clean borderless editorial column directly on canvas (ChatTranscript ADE flow)
-        div()
+        let body_col = div()
             .group(msg_group.clone())
-            .w_full()
+            .flex_1()
+            .min_w_0()
             .px_1()
             .py_0p5()
+            .when(is_selected, |col| {
+                col.px_3()
+                    .py_2()
+                    .rounded(px(crate::theme::RADIUS_LG))
+                    .bg(c(crate::theme::ACCENT_BLUE_BG))
+                    .border_1()
+                    .border_color(c(crate::theme::ACCENT_BLUE_BORDER))
+            })
             .flex()
             .flex_col()
             .gap_2p5()
@@ -392,7 +407,7 @@ impl AioApp {
                         })),
                 )
             })
-            .when(!is_streaming, |d| {
+            .when(!is_streaming && !is_selecting, |d| {
                 d.child(
                     div()
                         .flex()
@@ -456,6 +471,26 @@ impl AioApp {
                         .child(
                             crate::ui::ghost_pill_trigger(
                                 SharedString::from(format!(
+                                    "{}-select-btn-{idx}",
+                                    rctx.slot.id_prefix()
+                                )),
+                                false,
+                            )
+                            .h(px(26.0))
+                            .px_2()
+                            .rounded(px(crate::theme::RADIUS_SM))
+                            .text_size(crate::theme::text_caption())
+                            .text_color(c(TEXT_MUTED))
+                            .tooltip(tip("进入多选模式，勾选多轮问答综合转需求或知识库"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.enter_timeline_selection(&select_sid, Some(idx), cx);
+                            }))
+                            .child(icon(IconName::Square, 12.0).text_color(c(TEXT_MUTED)))
+                            .child("多选"),
+                        )
+                        .child(
+                            crate::ui::ghost_pill_trigger(
+                                SharedString::from(format!(
                                     "{}-todo-btn-{idx}",
                                     rctx.slot.id_prefix()
                                 )),
@@ -466,7 +501,7 @@ impl AioApp {
                             .rounded(px(crate::theme::RADIUS_SM))
                             .text_size(crate::theme::text_caption())
                             .text_color(c(TEXT_MUTED))
-                            .tooltip(tip("让当前智能体总结该回复并写入需求池"))
+                            .tooltip(tip("让当前智能体重写整理该轮问答并写入需求池"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.convert_reply_to_todo_for(todo_slot, &todo_sid, idx, cx);
                             }))
@@ -487,17 +522,65 @@ impl AioApp {
                                 .rounded(px(crate::theme::RADIUS_SM))
                                 .text_size(crate::theme::text_caption())
                                 .text_color(c(TEXT_MUTED))
-                                .tooltip(tip("归档该回复并由知识库助手后台自动聚类整理"))
+                                .tooltip(tip("让当前智能体重写整理该轮问答并自动聚类到知识库"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.convert_reply_to_wiki_for(&wiki_sid, idx, cx);
+                                    this.convert_reply_to_wiki_for(wiki_slot, &wiki_sid, idx, cx);
                                 }))
                                 .child(icon(IconName::BookOpen, 12.0).text_color(c(TEXT_MUTED)))
                                 .child("转知识库"),
                             )
                         }),
                 )
-            })
-            .into_any_element()
+            });
+
+        if is_selecting && can_select_this {
+            div()
+                .w_full()
+                .flex()
+                .items_start()
+                .gap_3()
+                .child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "{}-assist-chk-{idx}",
+                            rctx.slot.id_prefix()
+                        )))
+                        .mt(px(4.0))
+                        .size(px(16.0))
+                        .flex_shrink_0()
+                        .rounded(px(4.0))
+                        .border_1()
+                        .border_color(c(if is_selected {
+                            crate::theme::ACCENT_BLUE
+                        } else {
+                            BORDER_STRONG
+                        }))
+                        .bg(c(if is_selected {
+                            crate::theme::ACCENT_BLUE
+                        } else {
+                            crate::theme::BG_INPUT
+                        }))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .tooltip(tip(if is_selected {
+                            "取消选中此条回复"
+                        } else {
+                            "勾选此条回复"
+                        }))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_timeline_message_selected(&toggle_sid, idx, cx);
+                        }))
+                        .when(is_selected, |d| {
+                            d.child(icon(IconName::Check, 11.0).text_color(c(crate::theme::CTA_FG)))
+                        }),
+                )
+                .child(body_col)
+                .into_any_element()
+        } else {
+            body_col.w_full().into_any_element()
+        }
     }
 
     fn render_interactive_choice_prompt(

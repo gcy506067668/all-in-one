@@ -212,6 +212,8 @@ pub struct AioApp {
     pub feedback_input: Entity<InputState>,
     pub bot_dock_open: bool,
     pub todo_drawer: crate::views::todo_drawer::TodoDrawerState,
+    pub(crate) timeline_select_session_id: Option<String>,
+    pub(crate) timeline_selected_indices: std::collections::BTreeSet<usize>,
     pub bot_session_id: Option<String>,
     pub attach_target_slot: crate::views::agent_stage::TimelineSlot,
     pub bot_dock_seen_timeline_len: usize,
@@ -761,7 +763,12 @@ impl AioApp {
                                 sessions_changed: &mut bool,
                                 todos_changed: &mut bool,
                                 updated_sessions: &mut HashSet<String>,
-                                auto_switched: &mut Vec<(String, AgentKind, usize, bool)>| {
+                                auto_switched: &mut Vec<(String, AgentKind, usize, bool)>,
+                                wiki_raw_captured: &mut Vec<(
+                                    String,
+                                    Option<String>,
+                                    Option<String>,
+                                )>| {
                 match ev {
                     WorkbenchEvent::SessionUpdated { session_id } => {
                         updated_sessions.insert(session_id);
@@ -782,6 +789,14 @@ impl AioApp {
                     WorkbenchEvent::VaultChanged => {
                         *vault_changed = true;
                     }
+                    WorkbenchEvent::WikiRawCaptured {
+                        rel_path,
+                        source_project_id,
+                        source_session_id,
+                    } => {
+                        *vault_changed = true;
+                        wiki_raw_captured.push((rel_path, source_project_id, source_session_id));
+                    }
                     WorkbenchEvent::TodosChanged => {
                         *todos_changed = true;
                     }
@@ -795,6 +810,8 @@ impl AioApp {
                 let mut todos_changed = false;
                 let mut updated_sessions: HashSet<String> = HashSet::new();
                 let mut auto_switched: Vec<(String, AgentKind, usize, bool)> = Vec::new();
+                let mut wiki_raw_captured: Vec<(String, Option<String>, Option<String>)> =
+                    Vec::new();
                 let mut closed = false;
 
                 // Block with zero CPU wakeups when idle until at least one workbench event arrives.
@@ -806,6 +823,7 @@ impl AioApp {
                         &mut todos_changed,
                         &mut updated_sessions,
                         &mut auto_switched,
+                        &mut wiki_raw_captured,
                     ),
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         sessions_changed = true;
@@ -822,6 +840,7 @@ impl AioApp {
                             &mut todos_changed,
                             &mut updated_sessions,
                             &mut auto_switched,
+                            &mut wiki_raw_captured,
                         ),
                         Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
                             sessions_changed = true;
@@ -849,6 +868,9 @@ impl AioApp {
                     }
                     if vault_changed {
                         app.vault.update(cx, |v, cx| v.reload(cx));
+                    }
+                    for (rel_path, src_pid, src_sid) in wiki_raw_captured {
+                        app.dispatch_wiki_auto_cluster_from_raw(rel_path, src_pid, src_sid, cx);
                     }
                     for (sid, to, inherited, fallback) in auto_switched {
                         app.connect_session(sid.clone(), cx);
@@ -1003,6 +1025,8 @@ impl AioApp {
                 .new(|cx| InputState::new(window, cx).placeholder("描述你遇到的问题或建议")),
             bot_dock_open: false,
             todo_drawer,
+            timeline_select_session_id: None,
+            timeline_selected_indices: std::collections::BTreeSet::new(),
             bot_session_id: initial_bot_session_id,
             attach_target_slot: crate::views::agent_stage::TimelineSlot::Main,
             bot_dock_seen_timeline_len: initial_bot_seen_len,
@@ -2600,6 +2624,8 @@ impl AioApp {
         let changed = self.selected_session_id.as_ref() != Some(&sid);
         if changed {
             self.close_terminal_dock(cx);
+            self.timeline_select_session_id = None;
+            self.timeline_selected_indices.clear();
         } else {
             self.set_terminal_dock_maximized(false, cx);
         }

@@ -97,12 +97,35 @@ fn todo_tool_definitions() -> Vec<Value> {
     ]
 }
 
+fn wiki_capture_tool_definition() -> Value {
+    json!({
+        "name": "aio_wiki_save_raw",
+        "description": "将重新组织语言、结构清晰且已脱敏的 Markdown 知识素材投递到 AIO 知识库收件箱 raw/（自动过明文密钥检测），默认自动触发后台知识库助手聚类归并到 wiki/。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": { "type": "string", "description": "简明准确的知识主题标题（不带 Markdown 标记）" },
+                "body": { "type": "string", "description": "重新组织后的完整结构化 Markdown 正文（去口语化、脱离对话也能独立读懂；严禁包含明文密码或密钥，凭据请写 secret://<名称>）" },
+                "auto_cluster": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "为 true 时自动触发知识库助手后台聚类整理到 wiki/（默认 true）"
+                }
+            },
+            "required": ["title", "body"]
+        }
+    })
+}
+
 pub(crate) fn tool_definitions(scope: &McpTokenScope) -> Value {
     if matches!(scope, McpTokenScope::SessionTodo { .. }) {
-        return Value::Array(todo_tool_definitions());
+        let mut tools = todo_tool_definitions();
+        tools.push(wiki_capture_tool_definition());
+        return Value::Array(tools);
     }
     let mut tools = bot_tool_definitions();
     tools.extend(todo_tool_definitions());
+    tools.push(wiki_capture_tool_definition());
     Value::Array(tools)
 }
 
@@ -235,18 +258,6 @@ fn bot_tool_definitions() -> Vec<Value> {
             }
         },
         {
-            "name": "aio_wiki_save_raw",
-            "description": "向知识库收件箱 raw/ 投递一篇新的原始 Markdown 素材（自动过明文密钥检测，不直接改 wiki/ 编译层）。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "title": { "type": "string", "description": "素材标题" },
-                    "body": { "type": "string", "description": "Markdown 正文（严禁包含明文密码或密钥）" }
-                },
-                "required": ["title", "body"]
-            }
-        },
-        {
             "name": "aio_vault_search",
             "description": "搜索 AIO 常用片段与凭据库：常用命令、笔记、链接返回完整内容；加密凭据默认仅返回脱敏元数据（不含密码）。",
             "inputSchema": {
@@ -294,8 +305,11 @@ pub(super) async fn execute_mcp_tool(
     if let Some(res) = try_execute_todo_tool(service, scope, tool_name, args) {
         return res;
     }
+    if tool_name == "aio_wiki_save_raw" {
+        return execute_wiki_save_raw(service, scope, args);
+    }
     if matches!(scope, McpTokenScope::SessionTodo { .. }) {
-        bail!("当前会话 MCP 仅开放需求池（aio_todo_*）工具，无权调用：{tool_name}");
+        bail!("当前会话 MCP 仅开放需求池（aio_todo_*）与知识归档（aio_wiki_save_raw）工具，无权调用：{tool_name}");
     }
     if let Some(res) = try_execute_workspace_tool(service, tool_name, args).await {
         return res;
@@ -780,20 +794,46 @@ fn try_execute_wiki_tool(
             }
             Ok(out)
         })(),
-        "aio_wiki_save_raw" => (|| {
-            let title = required_str(args, "title")?;
-            let body = required_str(args, "body")?;
-            let root = service.wiki_root();
-            ensure_wiki_layout(&root)?;
-            let rel_path = create_raw_capture(&root, title, body)?;
-            let _ = service
-                .events_tx
-                .send(crate::models::WorkbenchEvent::VaultChanged);
-            Ok(format!("已将原始素材保存到知识库收件箱：`{rel_path}`。"))
-        })(),
         _ => return None,
     };
     Some(res)
+}
+
+fn execute_wiki_save_raw(
+    service: &Arc<WorkbenchService>,
+    scope: &McpTokenScope,
+    args: &Value,
+) -> Result<String> {
+    let title = required_str(args, "title")?;
+    let body = required_str(args, "body")?;
+    let auto_cluster = args["auto_cluster"].as_bool().unwrap_or(true);
+    let root = service.wiki_root();
+    ensure_wiki_layout(&root)?;
+    let rel_path = create_raw_capture(&root, title, body)?;
+    let _ = service
+        .events_tx
+        .send(crate::models::WorkbenchEvent::VaultChanged);
+    if auto_cluster {
+        let (source_project_id, source_session_id) = match scope {
+            McpTokenScope::SessionTodo {
+                session_id,
+                project_id,
+            } => (Some(project_id.clone()), Some(session_id.clone())),
+            McpTokenScope::BotOrchestrator => (None, None),
+        };
+        let _ = service
+            .events_tx
+            .send(crate::models::WorkbenchEvent::WikiRawCaptured {
+                rel_path: rel_path.clone(),
+                source_project_id,
+                source_session_id,
+            });
+        Ok(format!(
+            "已将整理后的知识素材保存到知识库收件箱：`{rel_path}`，并已触发知识库助手后台自动聚类归并到 wiki/。"
+        ))
+    } else {
+        Ok(format!("已将原始素材保存到知识库收件箱：`{rel_path}`。"))
+    }
 }
 
 fn try_execute_infra_tool(

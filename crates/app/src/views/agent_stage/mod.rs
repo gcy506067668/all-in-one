@@ -439,6 +439,221 @@ impl AioApp {
                 .into_any_element()
         };
 
+        let selection_bar = self.is_timeline_selecting(&snap_rc.record.id).then(|| {
+            let sel_sid = snap_rc.record.id.clone();
+            let sel_sid_all = snap_rc.record.id.clone();
+            let sel_sid_todo = snap_rc.record.id.clone();
+            let sel_sid_wiki = snap_rc.record.id.clone();
+            let selected_count = self.timeline_selected_indices.len();
+            let selected_for_todo = self.timeline_selected_indices.clone();
+            let selected_for_wiki = self.timeline_selected_indices.clone();
+            let is_wiki_session = snap_rc.record.project_id == aio_workbench::WIKI_PROJECT_ID;
+            let has_selection = selected_count > 0;
+            let bar_prefix = slot.id_prefix();
+
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .when(compact, |d| d.px_3())
+                .when(!compact, |d| d.px_6())
+                .py_2()
+                .border_t_1()
+                .border_color(c(BORDER_SUBTLE))
+                .bg(c(BG_PANEL))
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(gpui::rems(crate::theme::PROSE_MAX_WIDTH_REMS))
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .py(px(2.0))
+                                        .rounded(px(crate::theme::RADIUS_SM))
+                                        .bg(c(crate::theme::ACCENT_BLUE_BG))
+                                        .text_size(crate::theme::text_caption())
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(c(crate::theme::ACCENT_BLUE_TEXT))
+                                        .child(format!("已选 {selected_count} 条消息")),
+                                )
+                                .child(
+                                    crate::ui::ghost_pill_trigger(
+                                        SharedString::from(format!("{bar_prefix}-sel-all")),
+                                        false,
+                                    )
+                                    .h(px(26.0))
+                                    .px_2()
+                                    .text_size(crate::theme::text_caption())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.select_all_timeline_messages(&sel_sid_all, cx);
+                                    }))
+                                    .child("全选"),
+                                )
+                                .when(has_selection, |row| {
+                                    row.child(
+                                        crate::ui::ghost_pill_trigger(
+                                            SharedString::from(format!("{bar_prefix}-sel-clear")),
+                                            false,
+                                        )
+                                        .h(px(26.0))
+                                        .px_2()
+                                        .text_size(crate::theme::text_caption())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.clear_timeline_selection_items(cx);
+                                        }))
+                                        .child("清空"),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("{bar_prefix}-sel-to-todo")))
+                                        .h(px(28.0))
+                                        .px_2p5()
+                                        .rounded(px(crate::theme::RADIUS_MD))
+                                        .bg(c(if has_selection {
+                                            crate::theme::ACCENT_BLUE_BG
+                                        } else {
+                                            crate::theme::BG_INPUT
+                                        }))
+                                        .border_1()
+                                        .border_color(c(if has_selection {
+                                            crate::theme::ACCENT_BLUE_BORDER
+                                        } else {
+                                            BORDER_SUBTLE
+                                        }))
+                                        .when(has_selection, |b| {
+                                            b.cursor_pointer().hover(|s| {
+                                                s.border_color(c(crate::theme::ACCENT_BLUE))
+                                            })
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .text_size(crate::theme::text_caption())
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(c(if has_selection {
+                                            crate::theme::ACCENT_BLUE_TEXT
+                                        } else {
+                                            TEXT_MUTED
+                                        }))
+                                        .tooltip(tip("让当前智能体综合所选对话重写整理并写入需求池"))
+                                        .when(has_selection, |b| {
+                                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                                this.convert_selected_messages_to_todo_for(
+                                                    slot,
+                                                    &sel_sid_todo,
+                                                    &selected_for_todo,
+                                                    cx,
+                                                );
+                                            }))
+                                        })
+                                        .child(
+                                            icon(IconName::Inbox, 13.0).text_color(c(
+                                                if has_selection {
+                                                    crate::theme::ACCENT_BLUE
+                                                } else {
+                                                    TEXT_MUTED
+                                                },
+                                            )),
+                                        )
+                                        .child("综合转需求"),
+                                )
+                                .when(!is_wiki_session, |row| {
+                                    row.child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "{bar_prefix}-sel-to-wiki"
+                                            )))
+                                            .h(px(28.0))
+                                            .px_2p5()
+                                            .rounded(px(crate::theme::RADIUS_MD))
+                                            .bg(c(if has_selection {
+                                                crate::theme::ACCENT_BLUE_BG
+                                            } else {
+                                                crate::theme::BG_INPUT
+                                            }))
+                                            .border_1()
+                                            .border_color(c(if has_selection {
+                                                crate::theme::ACCENT_BLUE_BORDER
+                                            } else {
+                                                BORDER_SUBTLE
+                                            }))
+                                            .when(has_selection, |b| {
+                                                b.cursor_pointer().hover(|s| {
+                                                    s.border_color(c(crate::theme::ACCENT_BLUE))
+                                                })
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .text_size(crate::theme::text_caption())
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(c(if has_selection {
+                                                crate::theme::ACCENT_BLUE_TEXT
+                                            } else {
+                                                TEXT_MUTED
+                                            }))
+                                            .tooltip(tip(
+                                                "让当前智能体综合所选对话重写整理并自动聚类到知识库",
+                                            ))
+                                            .when(has_selection, |b| {
+                                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.convert_selected_messages_to_wiki_for(
+                                                        slot,
+                                                        &sel_sid_wiki,
+                                                        &selected_for_wiki,
+                                                        cx,
+                                                    );
+                                                }))
+                                            })
+                                            .child(
+                                                icon(IconName::BookOpen, 13.0).text_color(c(
+                                                    if has_selection {
+                                                        crate::theme::ACCENT_BLUE
+                                                    } else {
+                                                        TEXT_MUTED
+                                                    },
+                                                )),
+                                            )
+                                            .child("综合转知识库"),
+                                    )
+                                })
+                                .child(
+                                    crate::ui::ghost_pill_trigger(
+                                        SharedString::from(format!("{bar_prefix}-sel-cancel")),
+                                        false,
+                                    )
+                                    .h(px(28.0))
+                                    .px_2p5()
+                                    .text_size(crate::theme::text_caption())
+                                    .tooltip(tip("退出多选模式 (Esc)"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let _ = &sel_sid;
+                                        this.exit_timeline_selection(cx);
+                                    }))
+                                    .child("取消"),
+                                ),
+                        ),
+                )
+        });
+
         div()
             .flex_1()
             .min_w_0()
@@ -447,6 +662,7 @@ impl AioApp {
             .flex()
             .flex_col()
             .child(timeline_canvas)
+            .when_some(selection_bar, |d, bar| d.child(bar))
             .child(self.render_composer_area(
                 slot,
                 &snap_rc,
@@ -494,6 +710,12 @@ impl AioApp {
         let full_cwd = snap.record.cwd.clone();
         let sid_open_code = snap.record.id.clone();
         let sid_open_diff = snap.record.id.clone();
+        let sid_multi_select = snap.record.id.clone();
+        let is_multi_selecting = self.is_timeline_selecting(&snap.record.id);
+        let has_selectable_msgs = !crate::views::todo_drawer::collect_selectable_message_indices(
+            &snap.timeline,
+        )
+        .is_empty();
         let changed_count = self.changed_files.len();
         let wt_branch_label = snap.record.worktree_branch.clone();
         let cwd_copied = self.copied_key.as_deref() == Some("subbar-cwd");
@@ -1057,6 +1279,60 @@ impl AioApp {
                                 .gap_1p5()
                                 .child(
                                     crate::ui::toolbar_group()
+                                        .when(has_selectable_msgs, |g| {
+                                            g.child(
+                                                crate::ui::toolbar_group_item(
+                                                    "subbar-multi-select",
+                                                    is_multi_selecting,
+                                                )
+                                                .px_2()
+                                                .gap_1()
+                                                .tooltip(tip(if is_multi_selecting {
+                                                    "退出多选模式 (Esc)"
+                                                } else {
+                                                    "多选多轮问答，综合转需求或转知识库"
+                                                }))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if this.is_timeline_selecting(&sid_multi_select)
+                                                    {
+                                                        this.exit_timeline_selection(cx);
+                                                    } else {
+                                                        this.enter_timeline_selection(
+                                                            &sid_multi_select,
+                                                            None,
+                                                            cx,
+                                                        );
+                                                    }
+                                                }))
+                                                .child(
+                                                    icon(
+                                                        if is_multi_selecting {
+                                                            IconName::Check
+                                                        } else {
+                                                            IconName::Square
+                                                        },
+                                                        13.0,
+                                                    )
+                                                    .flex_shrink_0()
+                                                    .text_color(c(if is_multi_selecting {
+                                                        crate::theme::ACCENT_BLUE
+                                                    } else {
+                                                        TEXT_SECONDARY
+                                                    })),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(crate::theme::text_caption())
+                                                        .text_color(c(if is_multi_selecting {
+                                                            crate::theme::ACCENT_BLUE_TEXT
+                                                        } else {
+                                                            TEXT_SECONDARY
+                                                        }))
+                                                        .child("多选"),
+                                                ),
+                                            )
+                                            .child(crate::ui::toolbar_group_divider())
+                                        })
                                         .child(self.terminal_toggle(cx))
                                         .child(crate::ui::toolbar_group_divider())
                                         .child({

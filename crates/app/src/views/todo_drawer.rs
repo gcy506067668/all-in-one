@@ -177,6 +177,130 @@ impl AioApp {
 
     /// Dispatches a structured prompt asking the session's Agent to summarize the target
     /// assistant reply and insert it into the To-Do pool via the scoped `aio_todo_add` MCP tool.
+    pub(crate) fn is_timeline_selecting(&self, session_id: &str) -> bool {
+        self.timeline_select_session_id.as_deref() == Some(session_id)
+    }
+
+    pub(crate) fn enter_timeline_selection(
+        &mut self,
+        session_id: &str,
+        seed_reply_idx: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        self.timeline_select_session_id = Some(session_id.to_owned());
+        self.timeline_selected_indices.clear();
+        if let Some(idx) = seed_reply_idx
+            && let Some(snap) = self.service.session_snapshot(session_id)
+        {
+            self.timeline_selected_indices = seed_turn_indices(&snap.timeline, idx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_timeline_message_selected(
+        &mut self,
+        session_id: &str,
+        idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self.timeline_select_session_id.as_deref() != Some(session_id) {
+            self.timeline_select_session_id = Some(session_id.to_owned());
+            self.timeline_selected_indices.clear();
+        }
+        if !self.timeline_selected_indices.remove(&idx) {
+            self.timeline_selected_indices.insert(idx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn select_all_timeline_messages(
+        &mut self,
+        session_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(snap) = self.service.session_snapshot(session_id) else {
+            return;
+        };
+        self.timeline_select_session_id = Some(session_id.to_owned());
+        self.timeline_selected_indices = collect_selectable_message_indices(&snap.timeline);
+        cx.notify();
+    }
+
+    pub(crate) fn clear_timeline_selection_items(&mut self, cx: &mut Context<Self>) {
+        self.timeline_selected_indices.clear();
+        cx.notify();
+    }
+
+    pub(crate) fn exit_timeline_selection(&mut self, cx: &mut Context<Self>) {
+        if self.timeline_select_session_id.is_some() || !self.timeline_selected_indices.is_empty() {
+            self.timeline_select_session_id = None;
+            self.timeline_selected_indices.clear();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn convert_selected_messages_to_todo_for(
+        &mut self,
+        slot: TimelineSlot,
+        session_id: &str,
+        indices: &std::collections::BTreeSet<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(snap) = self.service.session_snapshot(session_id) else {
+            return;
+        };
+        let is_bot_session = snap.record.project_id == BOT_PROJECT_ID;
+        let agent_settings = self.service.agent_settings();
+        if !is_bot_session && !agent_settings.todo_mcp_enabled {
+            self.show_toast(
+                "需求池 MCP 未开启，请先在「设置 → 智能体」启用后再使用转需求",
+                cx,
+            );
+            return;
+        }
+        if !agent_settings.is_enabled(snap.record.agent_kind) {
+            self.show_toast("当前 Agent 已停用，请在设置中启用后再使用", cx);
+            return;
+        }
+        if self.command_busy.contains(session_id) {
+            self.show_toast("请等待当前指令完成", cx);
+            return;
+        }
+
+        let turns = extract_selected_timeline_turns(&snap.timeline, indices, 8000);
+        if turns.is_empty() {
+            self.show_toast("请先勾选至少一条有效对话消息", cx);
+            return;
+        }
+
+        let (display_text, wire_text) = build_convert_messages_to_todo_prompt(&turns);
+        if slot == TimelineSlot::Main {
+            self.banner_message = None;
+        }
+        let outcome = self.service.spawn_send_prompt_with_sessions(
+            session_id.to_owned(),
+            display_text,
+            wire_text,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            PromptDelivery::QueueIfBusy,
+        );
+        if slot == TimelineSlot::Bot {
+            self.sync_bot_dock_seen();
+        }
+        self.exit_timeline_selection(cx);
+        match outcome {
+            PromptDispatchOutcome::Sent => {
+                self.show_toast("已交由当前智能体重写整理并写入需求池", cx);
+            }
+            other => {
+                self.notify_prompt_dispatch_outcome(other, cx);
+            }
+        }
+        self.scroll_timeline_to_bottom_for(slot, cx);
+    }
+
     pub(crate) fn convert_reply_to_todo_for(
         &mut self,
         slot: TimelineSlot,
@@ -1838,6 +1962,108 @@ fn priority_visual(priority: TodoPriority) -> (u32, &'static str) {
 
 /// Builds `(display_text, wire_text)` instructing the session's Agent to summarize
 /// an assistant reply and persist it via `aio_todo_add` MCP without modifying project files.
+pub(crate) fn collect_selectable_message_indices<T: AsRef<TimelineItem>>(
+    timeline: &[T],
+) -> std::collections::BTreeSet<usize> {
+    timeline
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, item)| match item.as_ref() {
+            TimelineItem::UserMessage { text, .. } if !text.trim().is_empty() => Some(idx),
+            TimelineItem::AssistantMessage { text, .. } if !text.trim().is_empty() => Some(idx),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Seeds selection with `reply_idx` plus its immediately preceding user question (if any),
+/// so entering multi-select from a reply starts with that complete Q&A turn selected.
+pub(crate) fn seed_turn_indices<T: AsRef<TimelineItem>>(
+    timeline: &[T],
+    reply_idx: usize,
+) -> std::collections::BTreeSet<usize> {
+    let mut set = std::collections::BTreeSet::new();
+    if reply_idx < timeline.len() {
+        set.insert(reply_idx);
+        for i in (0..reply_idx).rev() {
+            match timeline[i].as_ref() {
+                TimelineItem::UserMessage { text, .. } => {
+                    if !text.trim().is_empty() {
+                        set.insert(i);
+                    }
+                    break;
+                }
+                TimelineItem::AssistantMessage { .. } => break,
+                _ => {}
+            }
+        }
+    }
+    set
+}
+
+pub(crate) fn extract_selected_timeline_turns<T: AsRef<TimelineItem>>(
+    timeline: &[T],
+    indices: &std::collections::BTreeSet<usize>,
+    max_total_chars: usize,
+) -> Vec<(&'static str, String)> {
+    let raw_items: Vec<(&'static str, &str)> = indices
+        .iter()
+        .filter_map(|&idx| {
+            let item = timeline.get(idx)?.as_ref();
+            match item {
+                TimelineItem::UserMessage { text, .. } if !text.trim().is_empty() => {
+                    Some(("用户", text.trim()))
+                }
+                TimelineItem::AssistantMessage { text, .. } if !text.trim().is_empty() => {
+                    Some(("助手", text.trim()))
+                }
+                _ => None,
+            }
+        })
+        .collect();
+    if raw_items.is_empty() {
+        return Vec::new();
+    }
+    let per_item_budget = (max_total_chars / raw_items.len()).max(400);
+    raw_items
+        .into_iter()
+        .map(|(role, body)| (role, truncate_chars(body, per_item_budget)))
+        .collect()
+}
+
+pub(crate) fn build_convert_messages_to_todo_prompt(
+    turns: &[(&'static str, String)],
+) -> (String, String) {
+    let count = turns.len();
+    let display_text = if count <= 2 {
+        "整理本轮问答并录入需求池".to_owned()
+    } else {
+        format!("综合 {count} 条对话重写整理并录入需求池")
+    };
+
+    let mut transcript = String::new();
+    for (idx, (role, body)) in turns.iter().enumerate() {
+        if idx > 0 {
+            transcript.push_str("\n\n");
+        }
+        transcript.push_str(&format!("### [{role} #{n}]\n{body}", n = idx + 1));
+    }
+
+    let wire_text = format!(
+        "请综合以下选中的 {count} 条问答记录（并结合当前会话上下文），**重新组织语言**提炼为一条独立清晰、可直接落地的结构化待办需求，并直接调用 `aio_todo_add` MCP 工具写入需求池：\n\n\
+         <selected_messages>\n{transcript}\n</selected_messages>\n\n\
+         字段与重写要求：\n\
+         - **重新组织语言**：去除对话寒暄、重复追问与已被推翻的中间试探，只保留最终拍板的明确需求与关键约束；\n\
+         - `title`：简洁明确的需求标题（一句话概括核心目标，不要带 Markdown 标记）；\n\
+         - `detail`：精炼的需求说明，按「背景/目标、核心要点、验收标准」结构化整理；\n\
+         - `priority`：根据重要程度选择 `high` / `medium` / `low`；\n\
+         - `tags` / `related_files`：如有明确涉及的模块标签或文件路径可一并填写。\n\n\
+         请直接调用 `aio_todo_add` 完成入池，**不要改动项目代码**；写入成功后简要回复已录入的需求标题与优先级即可。"
+    );
+
+    (display_text, wire_text)
+}
+
 pub(crate) fn build_convert_reply_to_todo_prompt(
     reply_text: &str,
     is_latest_reply: bool,
@@ -1957,7 +2183,12 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::build_convert_reply_to_todo_prompt;
+    use super::{
+        build_convert_messages_to_todo_prompt, build_convert_reply_to_todo_prompt,
+        seed_turn_indices,
+    };
+    use aio_workbench::TimelineItem;
+    use std::sync::Arc;
 
     #[test]
     fn latest_reply_prompt_targets_previous_message_and_aio_todo_add() {
@@ -1981,5 +2212,36 @@ mod tests {
         assert!(wire.contains("<target_reply>"));
         assert!(wire.contains("需要兼容 UTF-8 BOM"));
         assert!(wire.contains("aio_todo_add"));
+    }
+
+    #[test]
+    fn multi_turn_todo_prompt_and_turn_seeding_combine_selected_qa() {
+        let timeline = vec![
+            Arc::new(TimelineItem::UserMessage {
+                id: "u1".into(),
+                text: "希望项目支持置顶".into(),
+                image_paths: vec![],
+                vault_refs: vec![],
+            }),
+            Arc::new(TimelineItem::AssistantMessage {
+                id: "a1".into(),
+                text: "可以加 pinned 字段并置顶排序。".into(),
+                agent_kind: None,
+            }),
+        ];
+        let seeded = seed_turn_indices(&timeline, 1);
+        assert!(seeded.contains(&0));
+        assert!(seeded.contains(&1));
+
+        let turns = vec![
+            ("用户", "希望项目支持置顶".to_owned()),
+            ("助手", "可以加 pinned 字段并置顶排序。".to_owned()),
+            ("用户", "右键菜单和更多菜单都要有".to_owned()),
+        ];
+        let (display, wire) = build_convert_messages_to_todo_prompt(&turns);
+        assert_eq!(display, "综合 3 条对话重写整理并录入需求池");
+        assert!(wire.contains("重新组织语言"));
+        assert!(wire.contains("aio_todo_add"));
+        assert!(wire.contains("右键菜单和更多菜单都要有"));
     }
 }

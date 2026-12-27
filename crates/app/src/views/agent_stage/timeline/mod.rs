@@ -381,24 +381,79 @@ impl AioApp {
                 image_paths,
                 vault_refs,
                 ..
-            } => div()
-                .w_full()
-                .flex()
-                .justify_end()
-                .child(
-                    div()
-                        .min_w_0()
-                        .max_w(gpui::rems(42.0))
-                        .px_4()
-                        .py_2p5()
-                        .rounded(px(crate::theme::RADIUS_LG))
-                        .bg(c(crate::theme::BG_CHAT_USER))
-                        .border_1()
-                        .border_color(c(BORDER_SUBTLE))
-                        .shadow(crate::ui::tactile_shadow())
-                        .flex()
-                        .flex_col()
-                        .gap_2()
+            } => {
+                let is_selecting = self.is_timeline_selecting(session_id) && !text.trim().is_empty();
+                let is_selected = is_selecting && self.timeline_selected_indices.contains(&idx);
+                let toggle_sid = session_id.to_owned();
+                div()
+                    .w_full()
+                    .flex()
+                    .items_start()
+                    .when(is_selecting, |row| {
+                        row.justify_between().gap_3().child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "{}-user-chk-{idx}",
+                                    slot.id_prefix()
+                                )))
+                                .mt(px(10.0))
+                                .size(px(16.0))
+                                .flex_shrink_0()
+                                .rounded(px(4.0))
+                                .border_1()
+                                .border_color(c(if is_selected {
+                                    ACCENT_BLUE
+                                } else {
+                                    BORDER_STRONG
+                                }))
+                                .bg(c(if is_selected {
+                                    ACCENT_BLUE
+                                } else {
+                                    crate::theme::BG_INPUT
+                                }))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .tooltip(tip(if is_selected {
+                                    "取消选中此条提问"
+                                } else {
+                                    "勾选此条提问"
+                                }))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_timeline_message_selected(&toggle_sid, idx, cx);
+                                }))
+                                .when(is_selected, |d| {
+                                    d.child(
+                                        icon(IconName::Check, 11.0)
+                                            .text_color(c(crate::theme::CTA_FG)),
+                                    )
+                                }),
+                        )
+                    })
+                    .when(!is_selecting, |row| row.justify_end())
+                    .child(
+                        div()
+                            .min_w_0()
+                            .max_w(gpui::rems(42.0))
+                            .px_4()
+                            .py_2p5()
+                            .rounded(px(crate::theme::RADIUS_LG))
+                            .bg(c(if is_selected {
+                                crate::theme::ACCENT_BLUE_BG
+                            } else {
+                                crate::theme::BG_CHAT_USER
+                            }))
+                            .border_1()
+                            .border_color(c(if is_selected {
+                                ACCENT_BLUE
+                            } else {
+                                BORDER_SUBTLE
+                            }))
+                            .shadow(crate::ui::tactile_shadow())
+                            .flex()
+                            .flex_col()
+                            .gap_2()
                         .when(!vault_refs.is_empty(), |d| {
                             d.child(
                                 div()
@@ -560,7 +615,8 @@ impl AioApp {
                             )
                         }),
                 )
-                .into_any_element(),
+                .into_any_element()
+            }
 
             TimelineItem::Thought { id, text } => {
                 let key = format!("{idx}-{id}");
