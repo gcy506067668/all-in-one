@@ -27,8 +27,8 @@ use gpui_component::{
 use crate::app_view::{ActiveModal, AioApp, DomainTab, ModalError, ModalErrorField, ResizeTarget};
 use crate::theme::*;
 use crate::ui::{
-    BadgeTone, badge, control_inset_shadow, icon_action_trigger, menu_divider, menu_item_row,
-    menu_panel, menu_section_header, subtle_chip, surface_shadow,
+    control_inset_shadow, icon_action_trigger, menu_divider, menu_item_row, menu_panel,
+    menu_section_header, subtle_chip, surface_shadow,
 };
 use crate::views::agent_stage::{PendingContextRef, TimelineSlot};
 use crate::views::markdown_editor::MarkdownEditorMode;
@@ -1744,7 +1744,17 @@ impl AioApp {
     ) -> AnyElement {
         let is_done = item.status == TodoStatus::Done;
         let is_in_progress = item.status == TodoStatus::InProgress;
-        let (prio_col, prio_label) = priority_visual(item.priority);
+        let (status_bg, status_fg, status_dot) = match item.status {
+            TodoStatus::InProgress => (ACCENT_BLUE_BG, ACCENT_BLUE, ACCENT_BLUE),
+            TodoStatus::Done => (ACCENT_GREEN_BG, ACCENT_GREEN, ACCENT_GREEN),
+            TodoStatus::Backlog => (BG_INPUT, TEXT_SECONDARY, TEXT_MUTED),
+            TodoStatus::Archived => (BG_INPUT, TEXT_MUTED, TEXT_MUTED),
+        };
+        let (prio_bg, prio_fg, prio_dot, prio_label) = match item.priority {
+            TodoPriority::High => (ACCENT_RED_BG, ACCENT_RED, ACCENT_RED, "高优"),
+            TodoPriority::Medium => (ACCENT_AMBER_BG, ACCENT_AMBER, ACCENT_AMBER, "中优"),
+            TodoPriority::Low => (BG_INPUT, TEXT_MUTED, TEXT_MUTED, "低优"),
+        };
         let proj_name = if show_project_badge {
             item.project_id
                 .as_deref()
@@ -1752,12 +1762,6 @@ impl AioApp {
                 .map(|p| p.name)
         } else {
             None
-        };
-        let status_tone = match item.status {
-            TodoStatus::Backlog => BadgeTone::Neutral,
-            TodoStatus::InProgress => BadgeTone::Blue,
-            TodoStatus::Done => BadgeTone::Green,
-            TodoStatus::Archived => BadgeTone::Neutral,
         };
 
         let id_toggle = item.id.clone();
@@ -1926,59 +1930,88 @@ impl AioApp {
                                 )
                             }),
                     )
-                    .when(!item.detail.is_empty(), |col| {
-                        let preview = item
-                            .detail
-                            .lines()
-                            .map(str::trim)
-                            .find(|line| !line.is_empty())
-                            .unwrap_or("")
-                            .to_owned();
-                        col.child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(text_micro())
-                                .text_color(c(TEXT_MUTED))
-                                .child(preview),
-                        )
-                    })
                     .child(
+                        // Primary metadata row: unified soft status + priority pills, quiet project name,
+                        // and right-anchored file counter.
                         div()
+                            .mt(px(3.0))
                             .flex()
-                            .flex_wrap()
                             .items_center()
-                            .gap_1p5()
-                            .child(badge(item.status.label(), status_tone))
+                            .justify_between()
+                            .gap_2()
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .items_center()
-                                    .gap_1()
-                                    .text_size(text_micro())
-                                    .text_color(c(TEXT_MUTED))
-                                    .child(div().size(px(5.5)).rounded_full().bg(c(prio_col)))
-                                    .child(prio_label),
+                                    .gap_1p5()
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .h(px(19.0))
+                                            .px_1p5()
+                                            .flex_shrink_0()
+                                            .rounded(px(RADIUS_SM))
+                                            .bg(c(status_bg))
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .text_size(text_micro())
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(c(status_fg))
+                                            .child(
+                                                div()
+                                                    .size(px(5.0))
+                                                    .rounded_full()
+                                                    .bg(c(status_dot)),
+                                            )
+                                            .child(item.status.label()),
+                                    )
+                                    .child(
+                                        div()
+                                            .h(px(19.0))
+                                            .px_1p5()
+                                            .flex_shrink_0()
+                                            .rounded(px(RADIUS_SM))
+                                            .bg(c(prio_bg))
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .text_size(text_micro())
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(c(prio_fg))
+                                            .child(
+                                                div()
+                                                    .size(px(5.0))
+                                                    .rounded_full()
+                                                    .bg(c(prio_dot)),
+                                            )
+                                            .child(prio_label),
+                                    )
+                                    .when_some(proj_name, |row, pname| {
+                                        row.child(
+                                            div()
+                                                .ml(px(2.0))
+                                                .min_w_0()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .text_size(text_micro())
+                                                .text_color(c(TEXT_MUTED))
+                                                .child(
+                                                    icon(IconName::Folder, 11.0)
+                                                        .flex_shrink_0()
+                                                        .text_color(c(TEXT_MUTED)),
+                                                )
+                                                .child(div().min_w_0().truncate().child(pname)),
+                                        )
+                                    }),
                             )
-                            .when_some(proj_name, |row, pname| {
-                                row.child(
-                                    subtle_chip()
-                                        .h(px(18.0))
-                                        .px_1p5()
-                                        .text_size(text_micro())
-                                        .child(pname),
-                                )
-                            })
-                            .children(item.tags.iter().take(3).map(|tag| {
-                                subtle_chip()
-                                    .h(px(18.0))
-                                    .px_1p5()
-                                    .text_size(text_micro())
-                                    .child(format!("#{tag}"))
-                            }))
                             .when(file_count > 0, |row| {
                                 row.child(
                                     div()
+                                        .flex_shrink_0()
                                         .flex()
                                         .items_center()
                                         .gap_0p5()
@@ -1988,7 +2021,46 @@ impl AioApp {
                                         .child(file_count.to_string()),
                                 )
                             }),
-                    ),
+                    )
+                    .when(!item.tags.is_empty(), |col| {
+                        let visible_tags = item.tags.iter().take(3);
+                        let extra_count = item.tags.len().saturating_sub(3);
+                        col.child(
+                            div()
+                                .mt(px(2.0))
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_1()
+                                .children(visible_tags.map(|tag| {
+                                    div()
+                                        .h(px(18.0))
+                                        .max_w(px(124.0))
+                                        .px_1p5()
+                                        .rounded(px(RADIUS_SM))
+                                        .bg(c(BG_INPUT))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(text_micro())
+                                        .text_color(c(TEXT_MUTED))
+                                        .child(div().min_w_0().truncate().child(format!("#{tag}")))
+                                }))
+                                .when(extra_count > 0, |row| {
+                                    row.child(
+                                        div()
+                                            .h(px(18.0))
+                                            .px_1p5()
+                                            .rounded(px(RADIUS_SM))
+                                            .bg(c(BG_INPUT))
+                                            .flex()
+                                            .items_center()
+                                            .text_size(text_micro())
+                                            .text_color(c(TEXT_MUTED))
+                                            .child(format!("+{extra_count}")),
+                                    )
+                                }),
+                        )
+                    }),
             )
             .into_any_element()
     }
