@@ -550,6 +550,7 @@ impl AioApp {
                     ),
             );
 
+        let open_env = env.clone();
         div()
             .w_full()
             .max_w(px(780.))
@@ -572,24 +573,38 @@ impl AioApp {
                             .text_color(c(TEXT_PRIMARY))
                             .child("智能体"),
                     )
-                    .when(env_options.len() > 1, |d| {
-                        d.child(crate::ui::segmented_track().children(
-                            env_options.into_iter().map(|(opt_env, opt_label)| {
-                                let active = opt_env == env;
-                                crate::ui::segmented_item(
-                                    SharedString::from(format!(
-                                        "settings-env-{}",
-                                        opt_env.label()
-                                    )),
-                                    active,
-                                )
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.select_settings_env(opt_env.clone(), window, cx);
-                                }))
-                                .child(opt_label)
-                            }),
-                        ))
-                    }),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .when(env_options.len() > 1, |d| {
+                                d.child(crate::ui::segmented_track().children(
+                                    env_options.into_iter().map(|(opt_env, opt_label)| {
+                                        let active = opt_env == env;
+                                        crate::ui::segmented_item(
+                                            SharedString::from(format!(
+                                                "settings-env-{}",
+                                                opt_env.label()
+                                            )),
+                                            active,
+                                        )
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.select_settings_env(opt_env.clone(), window, cx);
+                                        }))
+                                        .child(opt_label)
+                                    }),
+                                ))
+                            })
+                            .child(
+                                compact_button("settings-open-onboarding")
+                                    .icon(IconName::Sparkles)
+                                    .label("安装引导")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_onboarding(Some(open_env.clone()), cx);
+                                    })),
+                            ),
+                    ),
             )
             .child(provider_cards)
             .when_some(
@@ -642,7 +657,12 @@ impl AioApp {
         } else {
             Vec::new()
         };
-        let is_missing = !report.health.installed && report.health.error.is_some();
+        let detected_missing = self.editor.kind == kind
+            && self.editor.env() == *env
+            && self.editor.path.is_none()
+            && matches!(self.editor.detected, Some(Err(_)));
+        let is_missing =
+            !report.health.installed && (report.health.error.is_some() || detected_missing);
         let needs_login = report.health.installed && report.health.signed_in == Some(false);
         let runtime_error = report
             .health

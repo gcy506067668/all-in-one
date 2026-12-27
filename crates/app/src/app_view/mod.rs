@@ -250,6 +250,10 @@ pub struct AioApp {
     pub editor: crate::views::settings::AgentEditor,
     pub onboarding: crate::views::onboarding::OnboardingState,
     pub onboarding_completed: bool,
+    /// Cached result of the startup CLI availability probe across Local (+ WSL) environments.
+    /// `Some(false)` surfaces an inline onboarding callout in the empty workbench even if
+    /// auto-popup was previously dismissed or projects already exist.
+    pub startup_any_agent_installed: Option<bool>,
     pub creating_session: bool,
 
     pub pending_code_refs: Vec<CodeSnippetRef>,
@@ -627,11 +631,11 @@ impl AioApp {
             }
         });
 
-        // Discover WSL distros asynchronously for the Add Workspace modal, and on a fresh
-        // workspace check whether any Agent CLI (agy / codex) is installed so we only show
-        // the first-run onboarding guide when neither is present.
+        // Discover WSL distros asynchronously for the Add Workspace modal, and probe
+        // Agent CLI availability (`agy` / `codex`) in the background so fresh users with
+        // no CLI installed automatically land in Onboarding, and returning users with no
+        // CLI installed see an actionable onboarding entry in the empty workbench.
         let svc_wsl = Arc::clone(&service);
-        let needs_onboarding_check = !prefs.onboarding_completed && projects.is_empty();
         cx.spawn(async move |this, cx| {
             let rt = svc_wsl.runtime().clone();
             let distros = rt
@@ -655,45 +659,53 @@ impl AioApp {
                 });
             }
 
-            if needs_onboarding_check {
-                let mut envs_to_probe = vec![ExecutionEnv::Local];
-                for distro in &distros {
-                    envs_to_probe.push(ExecutionEnv::Wsl {
-                        distro: distro.clone(),
-                    });
+            let mut envs_to_probe = vec![ExecutionEnv::Local];
+            for distro in &distros {
+                envs_to_probe.push(ExecutionEnv::Wsl {
+                    distro: distro.clone(),
+                });
+            }
+            let mut handles = Vec::new();
+            for env in envs_to_probe {
+                for kind in AgentKind::ALL {
+                    let e = env.clone();
+                    handles.push(rt.spawn(async move {
+                        let probe = aio_workbench::quick_probe_agent(kind, &e).await;
+                        (e, probe)
+                    }));
                 }
-                let mut handles = Vec::new();
-                for env in envs_to_probe {
-                    for kind in AgentKind::ALL {
-                        let e = env.clone();
-                        handles.push(rt.spawn(async move {
-                            let probe = aio_workbench::quick_probe_agent(kind, &e).await;
-                            (e, probe)
-                        }));
-                    }
+            }
+            let mut results = Vec::with_capacity(handles.len());
+            for handle in handles {
+                if let Ok(item) = handle.await {
+                    results.push(item);
                 }
-                let mut results = Vec::with_capacity(handles.len());
-                for handle in handles {
-                    if let Ok(item) = handle.await {
-                        results.push(item);
-                    }
-                }
-                let any_installed = results.iter().any(|(_, probe)| probe.installed);
-                let _ = this.update(cx, |app, cx| {
-                    if aio_workbench::should_auto_show_onboarding(
-                        app.onboarding_completed,
-                        !app.service.list_projects().is_empty(),
-                        any_installed,
-                    ) {
-                        for (env, probe) in results {
-                            if env == ExecutionEnv::Local {
-                                app.onboarding.apply_quick_probe(&env, probe);
-                            }
+            }
+            let any_installed = results.iter().any(|(_, probe)| probe.installed);
+            let _ = this.update(cx, |app, cx| {
+                app.startup_any_agent_installed = Some(any_installed);
+                let has_projects = !app.service.list_projects().is_empty();
+                let should_show = aio_workbench::should_auto_show_onboarding(
+                    app.onboarding_completed,
+                    has_projects,
+                    any_installed,
+                );
+                if should_show {
+                    for (env, probe) in results {
+                        if env == ExecutionEnv::Local {
+                            app.onboarding.apply_quick_probe(&env, probe);
                         }
-                        app.onboarding.env = ExecutionEnv::Local;
-                        app.onboarding.visible = true;
-                        cx.notify();
-                    } else if any_installed {
+                    }
+                    app.onboarding.env = ExecutionEnv::Local;
+                    app.onboarding.visible = true;
+                    cx.notify();
+                } else {
+                    for (env, probe) in &results {
+                        if *env == ExecutionEnv::Local {
+                            app.onboarding.apply_quick_probe(env, probe.clone());
+                        }
+                    }
+                    if any_installed && !app.onboarding_completed {
                         // Existing CLI detected: skip onboarding silently and ensure a detected
                         // CLI is enabled if the default Agy binary is absent.
                         let agy_installed = results
@@ -711,10 +723,10 @@ impl AioApp {
                         }
                         app.onboarding_completed = true;
                         app.save_ui_prefs();
-                        cx.notify();
                     }
-                });
-            }
+                    cx.notify();
+                }
+            });
         })
         .detach();
 
@@ -908,6 +920,7 @@ impl AioApp {
             editor: crate::views::settings::AgentEditor::new(session_agent, window, cx),
             onboarding: crate::views::onboarding::OnboardingState::default(),
             onboarding_completed: prefs.onboarding_completed,
+            startup_any_agent_installed: None,
             session_agent,
             creating_session: false,
             native_query: 0,
@@ -2761,6 +2774,11 @@ impl Render for AioApp {
                 if this.onboarding.visible {
                     if ev.keystroke.key == "f11" {
                         window.toggle_fullscreen();
+                    } else if ev.keystroke.key == "escape"
+                        && this.onboarding_completed
+                        && !this.onboarding.any_installing()
+                    {
+                        this.finish_onboarding(cx);
                     }
                     return;
                 }

@@ -131,6 +131,19 @@ impl OnboardingState {
 }
 
 impl AioApp {
+    /// Opens the full-screen Agent onboarding / CLI installer wizard on demand (from the empty
+    /// workbench, Settings → 智能体, or Command Palette) and refreshes CLI detection for `env`.
+    pub fn open_onboarding(&mut self, env: Option<ExecutionEnv>, cx: &mut Context<Self>) {
+        let target_env = env.unwrap_or_else(|| self.onboarding.env.clone());
+        self.active_modal = None;
+        self.modal_error = None;
+        self.onboarding.env = target_env.clone();
+        self.onboarding.login_terminal_kind = None;
+        self.onboarding.visible = true;
+        self.probe_onboarding_env(target_env, cx);
+        cx.notify();
+    }
+
     /// Switches target installation environment (Local / WSL distro) inside onboarding and re-probes.
     pub fn select_onboarding_env(&mut self, env: ExecutionEnv, cx: &mut Context<Self>) {
         if self.onboarding.env == env {
@@ -174,8 +187,12 @@ impl AioApp {
                 }
                 app.onboarding.probing = false;
                 let mut needs_auth_check = Vec::new();
+                let mut any_installed_in_env = false;
                 for probe in results {
                     let kind = probe.kind;
+                    if probe.installed {
+                        any_installed_in_env = true;
+                    }
                     let cached_signed_in = app
                         .service
                         .agent_report_for_env(kind, &env)
@@ -188,6 +205,11 @@ impl AioApp {
                             needs_auth_check.push(kind);
                         }
                     }
+                }
+                if any_installed_in_env {
+                    app.startup_any_agent_installed = Some(true);
+                } else if env == ExecutionEnv::Local && app.wsl_distros.is_empty() {
+                    app.startup_any_agent_installed = Some(false);
                 }
                 for kind in needs_auth_check {
                     app.check_onboarding_agent_auth(kind, env.clone(), true, cx);
@@ -294,6 +316,7 @@ impl AioApp {
         cx: &mut Context<Self>,
     ) {
         let mut settings = self.service.agent_settings();
+        self.startup_any_agent_installed = Some(true);
         if let Some(cfg) = settings.agents.get_mut(&kind) {
             cfg.enabled = true;
             // Only record explicit path if auto-discovery wouldn't find it, or clear stale override.
@@ -428,6 +451,7 @@ impl AioApp {
 
         // Ensure at least one installed agent is enabled and set as default if available.
         let mut settings = self.service.agent_settings();
+        self.startup_any_agent_installed = Some(true);
         let mut changed = false;
         let mut first_installed = None;
         for kind in AgentKind::ALL {
@@ -762,7 +786,11 @@ impl AioApp {
                         d.child(
                             action_button("onboarding-skip")
                                 .ghost()
-                                .label("暂不安装，直接进入")
+                                .label(if self.onboarding_completed {
+                                    "返回工作台"
+                                } else {
+                                    "暂不安装，直接进入"
+                                })
                                 .disabled(any_installing)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.finish_onboarding(cx);
@@ -788,14 +816,14 @@ impl AioApp {
                                 .px_4()
                                 .rounded_lg()
                                 .cursor_pointer()
-                                .bg(c(TEXT_PRIMARY))
-                                .hover(|s| s.opacity(0.9))
+                                .bg(c(CTA_BG))
+                                .hover(|s| s.bg(c(CTA_HOVER)))
                                 .flex()
                                 .items_center()
                                 .gap_1p5()
                                 .text_size(crate::theme::text_ui())
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(c(BG_CANVAS))
+                                .text_color(c(CTA_FG))
                                 .when(!any_installing, |btn| {
                                     btn.on_click(cx.listener(|this, _, _, cx| {
                                         this.finish_onboarding(cx);
@@ -803,7 +831,7 @@ impl AioApp {
                                 })
                                 .child("进入工作台")
                                 .child(
-                                    icon(IconName::ArrowRight, 13.5).text_color(c(BG_CANVAS)),
+                                    icon(IconName::ArrowRight, 13.5).text_color(c(CTA_FG)),
                                 ),
                         )
                     }),

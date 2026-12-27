@@ -134,6 +134,8 @@ impl AioApp {
                 )
         };
 
+        let no_agent_installed = self.startup_any_agent_installed == Some(false);
+
         div()
             .flex_1()
             .flex()
@@ -178,6 +180,72 @@ impl AioApp {
                             .child(subtitle),
                     ),
             )
+            .when(no_agent_installed, |d| {
+                d.child(
+                    crate::ui::surface_card()
+                        .w_full()
+                        .max_w(px(440.0))
+                        .px_4()
+                        .py_3()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2p5()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .w(px(30.0))
+                                        .h(px(30.0))
+                                        .flex_shrink_0()
+                                        .rounded_lg()
+                                        .bg(c(crate::theme::ACCENT_BLUE_BG))
+                                        .border_1()
+                                        .border_color(c(crate::theme::ACCENT_BLUE_BORDER))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            icon(IconName::Download, 14.5)
+                                                .text_color(c(ACCENT_BLUE)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_0p5()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .text_size(crate::theme::text_ui())
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(c(TEXT_PRIMARY))
+                                                .child("尚未安装 AI 智能体 CLI"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(crate::theme::text_caption())
+                                                .text_color(c(TEXT_MUTED))
+                                                .child("一键安装 Agy 或 Codex 即可开始对话"),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            action_button("empty-open-onboarding")
+                                .primary()
+                                .icon(IconName::Sparkles)
+                                .label("安装引导")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_onboarding(None, cx);
+                                })),
+                        ),
+                )
+            })
             .child(
                 // Restrained icon action row
                 div()
@@ -186,13 +254,16 @@ impl AioApp {
                     .gap_2p5()
                     .when_some(proj_id.clone(), |d, pid| {
                         d.child(
-                            action_button("empty-new-session")
-                                .primary()
-                                .icon(IconName::Plus)
-                                .label("新建会话")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_new_session_modal_for_current(window, cx);
-                                })),
+                            if no_agent_installed {
+                                action_button("empty-new-session").secondary()
+                            } else {
+                                action_button("empty-new-session").primary()
+                            }
+                            .icon(IconName::Plus)
+                            .label("新建会话")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_new_session_modal_for_current(window, cx);
+                            })),
                         )
                         .child(
                             action_button("empty-import-history")
@@ -206,13 +277,16 @@ impl AioApp {
                     })
                     .when(proj_id.is_none(), |d| {
                         d.child(
-                            action_button("empty-add-project")
-                                .primary()
-                                .icon(IconName::FolderPlus)
-                                .label("添加项目")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_add_project_modal(window, cx);
-                                })),
+                            if no_agent_installed {
+                                action_button("empty-add-project").secondary()
+                            } else {
+                                action_button("empty-add-project").primary()
+                            }
+                            .icon(IconName::FolderPlus)
+                            .label("添加项目")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_add_project_modal(window, cx);
+                            })),
                         )
                     }),
             )

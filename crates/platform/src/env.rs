@@ -110,32 +110,17 @@ impl ExecutionEnv {
     /// `~/.codex/packages/standalone/current/bin/codex`, or Windows `%LOCALAPPDATA%\agy\bin\agy.exe`)
     /// are discovered immediately without restarting the app.
     pub async fn resolve_binary(&self, bin_name: &str) -> Result<String> {
-        let quoted = shell_single_quote(bin_name);
-        let script = format!(
-            concat!(
-                "command -v {bin} 2>/dev/null || ",
-                "for p in ",
-                "\"$HOME/.local/bin/\"{bin} ",
-                "\"$HOME/.codex/packages/standalone/current/bin/\"{bin} ",
-                "\"$HOME/.npm-global/bin/\"{bin} ",
-                "\"/opt/homebrew/bin/\"{bin} ",
-                "\"/opt/homebrew/sbin/\"{bin} ",
-                "\"/usr/local/bin/\"{bin}; ",
-                "do [ -x \"$p\" ] && printf '%s\\n' \"$p\" && break; done"
-            ),
-            bin = quoted
-        );
+        let script = posix_resolve_binary_script(bin_name);
+        let is_windows_local = matches!(self, Self::Local) && cfg!(windows);
         let output = match self {
             Self::Local => {
                 if cfg!(windows) {
                     self.exec("where", &[bin_name], None).await?
                 } else if cfg!(target_os = "macos") {
                     // macOS GUI `.app` bundles inherit a minimal launchd PATH and default to zsh;
-                    // use the user's login shell so ~/.zprofile / Homebrew PATH is loaded.
-                    let shell = std::env::var("SHELL")
-                        .ok()
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| "/bin/zsh".to_owned());
+                    // use a POSIX-compatible login shell so ~/.zprofile / Homebrew PATH is loaded
+                    // without breaking on non-POSIX shells (fish / nu / tcsh).
+                    let shell = macos_posix_login_shell(std::env::var("SHELL").ok().as_deref());
                     self.exec(&shell, &["-lc", &script], None).await?
                 } else {
                     self.exec("bash", &["-lc", &script], None).await?
@@ -144,12 +129,23 @@ impl ExecutionEnv {
             Self::Wsl { .. } => self.exec("bash", &["-lc", &script], None).await?,
         };
 
-        let resolved = output
-            .stdout
-            .lines()
-            .map(str::trim)
-            .find(|line| !line.is_empty())
-            .map(ToOwned::to_owned);
+        let resolved = if is_windows_local {
+            output
+                .success()
+                .then(|| {
+                    output
+                        .stdout
+                        .lines()
+                        .map(str::trim)
+                        .find(|line| !line.is_empty() && Path::new(line).is_file())
+                        .map(ToOwned::to_owned)
+                })
+                .flatten()
+        } else {
+            parse_posix_resolved_binary(&output.stdout).filter(|path| {
+                !matches!(self, Self::Local) || Path::new(path).is_file()
+            })
+        };
 
         if let Some(path) = resolved {
             return Ok(path);
@@ -158,7 +154,7 @@ impl ExecutionEnv {
         // On Windows Local, installers often append a new directory to the User PATH in the
         // Registry, which the already-running GUI process has not inherited yet. Probe known
         // default install locations first, then query the refreshed Registry PATH via PowerShell.
-        if matches!(self, Self::Local) && cfg!(windows) {
+        if is_windows_local {
             let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
             let roaming_app_data = std::env::var_os("APPDATA").map(PathBuf::from);
             let user_profile = std::env::var_os("USERPROFILE")
@@ -188,11 +184,12 @@ impl ExecutionEnv {
                     None,
                 )
                 .await
+                && ps_out.success()
                 && let Some(found) = ps_out
                     .stdout
                     .lines()
                     .map(str::trim)
-                    .find(|line| !line.is_empty())
+                    .find(|line| !line.is_empty() && Path::new(line).is_file())
             {
                 return Ok(found.to_owned());
             }
@@ -695,8 +692,60 @@ pub fn filter_other_wsl_distros(distros: Vec<String>, current_distro: Option<&st
         .collect()
 }
 
+const RESOLVED_BIN_MARKER: &str = "__AIO_BIN__=";
+
 fn shell_single_quote(input: &str) -> String {
     format!("'{}'", input.replace('\'', "'\\''"))
+}
+
+/// Builds a POSIX lookup script that emits a sentinel-prefixed executable path so
+/// unrelated login-shell stdout (conda init, nvm, MOTD, zprofile notices) can never
+/// be mistaken for a resolved binary path.
+fn posix_resolve_binary_script(bin_name: &str) -> String {
+    let quoted = shell_single_quote(bin_name);
+    format!(
+        concat!(
+            "__aio_found=$(command -v {bin} 2>/dev/null || true); ",
+            "case \"$__aio_found\" in ",
+            "/*) [ -x \"$__aio_found\" ] && [ -f \"$__aio_found\" ] || __aio_found=\"\" ;; ",
+            "*) __aio_found=\"\" ;; ",
+            "esac; ",
+            "if [ -z \"$__aio_found\" ]; then ",
+            "for p in ",
+            "\"$HOME/.local/bin/\"{bin} ",
+            "\"$HOME/.codex/packages/standalone/current/bin/\"{bin} ",
+            "\"$HOME/.npm-global/bin/\"{bin} ",
+            "\"/opt/homebrew/bin/\"{bin} ",
+            "\"/opt/homebrew/sbin/\"{bin} ",
+            "\"/usr/local/bin/\"{bin}; ",
+            "do if [ -x \"$p\" ] && [ -f \"$p\" ]; then __aio_found=\"$p\"; break; fi; done; ",
+            "fi; ",
+            "[ -n \"$__aio_found\" ] && printf '{marker}%s\\n' \"$__aio_found\""
+        ),
+        bin = quoted,
+        marker = RESOLVED_BIN_MARKER,
+    )
+}
+
+/// Extracts the sentinel-marked absolute binary path emitted by [`posix_resolve_binary_script`],
+/// ignoring any login-shell banner lines printed before or after it.
+fn parse_posix_resolved_binary(stdout: &str) -> Option<String> {
+    stdout.lines().rev().find_map(|line| {
+        let path = line.trim().strip_prefix(RESOLVED_BIN_MARKER)?.trim();
+        (path.starts_with('/') && path.len() > 1).then(|| path.to_owned())
+    })
+}
+
+/// Selects a POSIX-compatible login shell on macOS so `resolve_binary` never fails on
+/// non-POSIX user shells (`fish`, `nu`, `tcsh`) while preserving `~/.zprofile` / `~/.bash_profile`.
+fn macos_posix_login_shell(shell_env: Option<&str>) -> String {
+    if let Some(raw) = shell_env.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(name) = Path::new(raw).file_name().and_then(|n| n.to_str())
+        && matches!(name, "zsh" | "bash" | "sh")
+    {
+        return raw.to_owned();
+    }
+    "/bin/zsh".to_owned()
 }
 
 #[cfg(test)]
@@ -835,5 +884,35 @@ mod tests {
                 .iter()
                 .any(|p| p.ends_with(Path::new("standalone").join("current").join("bin").join("codex.exe")))
         );
+    }
+
+    #[test]
+    fn parse_posix_resolved_binary_ignores_login_shell_noise() {
+        let noisy_missing = "(base) conda initialized\nWelcome to zsh\n";
+        assert_eq!(parse_posix_resolved_binary(noisy_missing), None);
+
+        let noisy_found = "Restored session: Mon Jan 1\n__AIO_BIN__=/Users/u/.local/bin/agy\n";
+        assert_eq!(
+            parse_posix_resolved_binary(noisy_found).as_deref(),
+            Some("/Users/u/.local/bin/agy")
+        );
+
+        let alias_or_relative = "__AIO_BIN__=alias agy='echo hi'\n__AIO_BIN__=agy\n";
+        assert_eq!(parse_posix_resolved_binary(alias_or_relative), None);
+    }
+
+    #[test]
+    fn macos_posix_login_shell_falls_back_for_non_posix_shells() {
+        assert_eq!(macos_posix_login_shell(Some("/bin/zsh")), "/bin/zsh");
+        assert_eq!(
+            macos_posix_login_shell(Some("/opt/homebrew/bin/bash")),
+            "/opt/homebrew/bin/bash"
+        );
+        assert_eq!(
+            macos_posix_login_shell(Some("/opt/homebrew/bin/fish")),
+            "/bin/zsh"
+        );
+        assert_eq!(macos_posix_login_shell(Some("/usr/local/bin/nu")), "/bin/zsh");
+        assert_eq!(macos_posix_login_shell(None), "/bin/zsh");
     }
 }
