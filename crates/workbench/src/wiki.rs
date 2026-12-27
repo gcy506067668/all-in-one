@@ -857,6 +857,43 @@ pub fn build_wiki_ai_prompt(
     }
 }
 
+/// Builds a targeted auto-clustering Wiki Agent prompt for a chat reply just archived under `raw/`.
+///
+/// Guides the Wiki Agent to inspect existing `index.md` / `wiki/` clusters first so related
+/// knowledge is merged into an existing topic page or directory instead of creating fragmented
+/// one-off notes.
+pub fn build_wiki_auto_cluster_prompt(
+    raw_rel_path: &str,
+    source_project: Option<&str>,
+    source_session_title: &str,
+    vault_secret_titles: &[String],
+) -> String {
+    let secret_hint = if vault_secret_titles.is_empty() {
+        "严禁在知识库中写入任何明文密钥或密码。".to_owned()
+    } else {
+        format!(
+            "严禁写入明文密码或密钥；如涉及凭据请写 `secret://<名称>`（已有凭据：{}）。",
+            vault_secret_titles.join("、")
+        )
+    };
+    let origin = match source_project.filter(|s| !s.trim().is_empty()) {
+        Some(proj) => format!("项目「{proj}」/ 会话「{source_session_title}」"),
+        None => format!("会话「{source_session_title}」"),
+    };
+    format!(
+        "请按照根目录 `SCHEMA.md` 规范，将来自 {origin} 的最新归档素材 `{raw_rel_path}` **自动聚类整理**到知识库中：\n\
+         1. 先阅读 `SCHEMA.md`、`index.md`、`wiki/` 现有目录结构与 `{raw_rel_path}`。\n\
+         2. **绝不修改或删除 `raw/` 中的任何原始文件**。\n\
+         3. **自动聚类决策**：\n\
+            - 若 `wiki/` 中已存在同主题或高度相关的专题页，直接将新知识提炼、去重并**归并更新**到该页面（如与旧结论冲突请显式标注演进/变更），避免制造零散重复的碎片页；\n\
+            - 若属于新主题，优先放入最匹配的已有分类子目录（若无合适分类再建立语义化子目录），创建规范命名的 Markdown 专题页，补全 YAML Frontmatter（`title`、`tags`、`sources: [\"{raw_rel_path}\"]`、`updated`）。\n\
+         4. 提炼结构化知识要点（去除对话寒暄与过程废话），并用 `[[页面标题]]` 与相关专题建立双向链接。\n\
+         5. 同步更新 `index.md`（每页一行摘要）并在 `log.md` 末尾追加本次 `ingest` 记录。\n\
+         6. {secret_hint}\n\
+         7. 完成后用中文简明汇报：最终聚类到的目录/页面路径（合并更新还是新建）、核心提炼要点以及建立的 `[[双向链接]]`。"
+    )
+}
+
 /// Scans Markdown text for likely plaintext secrets (API keys, private keys, raw password lines),
 /// while explicitly allowing safe `secret://...` or `[[secret:...]]` placeholders.
 pub fn scan_plaintext_secrets(content: &str) -> Vec<String> {
@@ -1593,5 +1630,20 @@ mod tests {
         assert!(real.path().join("wiki/summary.md").exists());
         // Original raw file remained untouched!
         assert!(fs::read_to_string(real.path().join(&raw_path)).unwrap().contains("内容 A"));
+    }
+
+    #[test]
+    fn auto_cluster_prompt_includes_raw_path_clustering_rules_and_secret_guard() {
+        let prompt = build_wiki_auto_cluster_prompt(
+            "raw/2026-12-27-workhub.md",
+            Some("WorkHub"),
+            "架构重构讨论",
+            &["prod-mysql".to_owned()],
+        );
+        assert!(prompt.contains("raw/2026-12-27-workhub.md"));
+        assert!(prompt.contains("自动聚类"));
+        assert!(prompt.contains("归并更新"));
+        assert!(prompt.contains("prod-mysql"));
+        assert!(prompt.contains("WorkHub"));
     }
 }

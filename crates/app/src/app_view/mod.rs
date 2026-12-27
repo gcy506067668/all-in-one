@@ -262,6 +262,7 @@ pub struct AioApp {
     pub wiki_ai_open: bool,
     pub wiki_session_id: Option<String>,
     pub wiki_composer_mode: Option<WikiAiTaskKind>,
+    pub wiki_bg_clustering_pending: bool,
     wiki_root_pref: Option<String>,
     pub agent_last_project_id: Option<String>,
     pub agent_last_session_id: Option<String>,
@@ -878,6 +879,10 @@ impl AioApp {
                     });
                     if wiki_settled {
                         app.vault.update(cx, |v, cx| v.reload_wiki(cx));
+                        if app.wiki_bg_clustering_pending {
+                            app.wiki_bg_clustering_pending = false;
+                            app.show_toast("知识库自动聚类已完成，可前往「知识库」查看", cx);
+                        }
                     }
                     if active_updated {
                         // Only refresh `git status` and sync open Code buffers when the turn
@@ -1061,6 +1066,7 @@ impl AioApp {
             wiki_ai_open: saved_wiki_ai_open,
             wiki_session_id: initial_wiki_session_id,
             wiki_composer_mode: None,
+            wiki_bg_clustering_pending: false,
             wiki_root_pref: saved_wiki_root_pref,
             agent_last_project_id: initial_agent_project_id,
             agent_last_session_id: initial_agent_session_id,

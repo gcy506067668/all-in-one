@@ -2,7 +2,8 @@ use std::sync::Arc;
 
 use aio_agent::AgentKind;
 use aio_workbench::{
-    PromptDelivery, WIKI_PROJECT_ID, WikiAiTaskKind, build_wiki_ai_prompt,
+    PromptDelivery, PromptDispatchOutcome, TimelineItem, WIKI_PROJECT_ID, WikiAiTaskKind,
+    build_wiki_ai_prompt, build_wiki_auto_cluster_prompt, is_internal_project_id,
 };
 use gpui::{Context, Window};
 
@@ -239,5 +240,168 @@ impl AioApp {
         self.refresh_current_agent(false);
         self.connect_session(rec.id.clone(), cx);
         Some(rec.id)
+    }
+
+    /// Resolves or creates a dedicated `WIKI_PROJECT_ID` session without touching the
+    /// user's currently active domain, project, or coding session.
+    fn ensure_background_wiki_session(&mut self) -> Option<String> {
+        let existing = self
+            .wiki_session_id
+            .clone()
+            .filter(|sid| {
+                self.service.session_snapshot(sid).is_some_and(|s| {
+                    s.record.project_id == WIKI_PROJECT_ID && !s.record.archived
+                })
+            })
+            .or_else(|| {
+                self.service
+                    .list_sessions(Some(WIKI_PROJECT_ID))
+                    .into_iter()
+                    .find(|s| !s.archived)
+                    .map(|s| s.id)
+            });
+        if let Some(sid) = existing {
+            self.wiki_session_id = Some(sid.clone());
+            return Some(sid);
+        }
+        let rec = self.service.create_wiki_session(None, None).ok()?;
+        self.wiki_session_id = Some(rec.id.clone());
+        Some(rec.id)
+    }
+
+    /// Archives an assistant reply into the immutable Knowledge Base `raw/` inbox and
+    /// dispatches an automatic background clustering turn to the Wiki Agent so related
+    /// knowledge is merged into existing topic pages or directories automatically.
+    pub(crate) fn convert_reply_to_wiki_for(
+        &mut self,
+        session_id: &str,
+        reply_idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(snap) = self.service.session_snapshot(session_id) else {
+            return;
+        };
+        if snap.record.project_id == WIKI_PROJECT_ID {
+            self.show_toast("当前已在知识库会话中", cx);
+            return;
+        }
+        let Some(TimelineItem::AssistantMessage { text, .. }) =
+            snap.timeline.get(reply_idx).map(AsRef::as_ref)
+        else {
+            return;
+        };
+        if text.trim().is_empty() {
+            return;
+        }
+
+        let question_context = snap.timeline[..reply_idx]
+            .iter()
+            .rev()
+            .find_map(|item| match item.as_ref() {
+                TimelineItem::UserMessage { text, .. } if !text.trim().is_empty() => {
+                    let trimmed = text.trim();
+                    let mut chars = trimmed.chars();
+                    let short: String = chars.by_ref().take(400).collect();
+                    Some(if chars.next().is_some() {
+                        format!("{short}…")
+                    } else {
+                        short
+                    })
+                }
+                _ => None,
+            });
+
+        let source_project_name = (!is_internal_project_id(&snap.record.project_id))
+            .then(|| self.service.get_project(&snap.record.project_id).map(|p| p.name))
+            .flatten();
+        let capture_title = extract_wiki_capture_title(text, &snap.record.title);
+
+        let raw_rel_path = match self.service.capture_reply_to_wiki_raw(
+            &capture_title,
+            source_project_name.as_deref(),
+            &snap.record.title,
+            snap.record.agent_kind.name(),
+            question_context.as_deref(),
+            text,
+        ) {
+            Ok(rel) => rel,
+            Err(err) => {
+                self.show_toast(format!("转知识库失败：{err}"), cx);
+                return;
+            }
+        };
+
+        // Immediately refresh the Knowledge Base tree so the raw capture is visible right away.
+        self.vault.update(cx, |v, cx| v.reload_wiki(cx));
+
+        let Some(wiki_sid) = self.ensure_background_wiki_session() else {
+            self.show_toast(
+                "已保存原始素材至知识库收件箱（raw/），启用任意 AI Agent 后可自动聚类",
+                cx,
+            );
+            return;
+        };
+
+        let secret_titles = self.vault_secret_titles();
+        let display_text = format!("自动聚类整理：{capture_title}");
+        let wire_text = build_wiki_auto_cluster_prompt(
+            &raw_rel_path,
+            source_project_name.as_deref(),
+            &snap.record.title,
+            &secret_titles,
+        );
+        self.wiki_bg_clustering_pending = true;
+        let outcome = self.service.spawn_send_prompt_masked(
+            wiki_sid,
+            display_text,
+            wire_text,
+            Vec::new(),
+            Vec::new(),
+            PromptDelivery::QueueIfBusy,
+        );
+        match outcome {
+            PromptDispatchOutcome::Sent => {
+                self.show_toast("已归档素材，正在后台自动聚类整理到知识库", cx);
+            }
+            PromptDispatchOutcome::Queued | PromptDispatchOutcome::PrioritizedInQueue => {
+                self.show_toast("已归档素材并加入知识库自动聚类队列", cx);
+            }
+            PromptDispatchOutcome::Steered => {
+                self.show_toast("已归档素材并提交知识库助手整理", cx);
+            }
+        }
+        cx.notify();
+    }
+}
+
+fn extract_wiki_capture_title(markdown: &str, fallback_session_title: &str) -> String {
+    let first_line = markdown.lines().map(str::trim).find(|l| {
+        !l.is_empty() && !l.chars().all(|ch| matches!(ch, '-' | '*' | '_' | '=' | ' '))
+    });
+    if let Some(line) = first_line {
+        let hashes = line.bytes().take_while(|&b| b == b'#').count();
+        let raw = if (1..=6).contains(&hashes) && line.as_bytes().get(hashes) == Some(&b' ') {
+            line[hashes + 1..].trim()
+        } else {
+            line
+        };
+        let cleaned = raw
+            .trim_matches(|ch| matches!(ch, '*' | '_' | '`' | ' ' | '\t'))
+            .trim();
+        if !cleaned.is_empty() {
+            let mut chars = cleaned.chars();
+            let short: String = chars.by_ref().take(36).collect();
+            return if chars.next().is_some() {
+                format!("{}…", short.trim_end())
+            } else {
+                short
+            };
+        }
+    }
+    let fb = fallback_session_title.trim();
+    if fb.is_empty() {
+        "对话知识归档".to_owned()
+    } else {
+        fb.to_owned()
     }
 }

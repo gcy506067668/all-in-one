@@ -273,6 +273,11 @@ impl AioApp {
         let is_copied = self.copied_key.as_deref() == Some(copy_key.as_str());
         let copy_sid = session_id.to_owned();
         let todo_sid = session_id.to_owned();
+        let wiki_sid = session_id.to_owned();
+        let is_wiki_session = self
+            .service
+            .session_record(session_id)
+            .is_some_and(|r| r.project_id == aio_workbench::WIKI_PROJECT_ID);
         let todo_slot = rctx.slot;
         let copy_key_click = copy_key.clone();
         let interactive_prompt = allow_interactive_choices
@@ -467,7 +472,29 @@ impl AioApp {
                             }))
                             .child(icon(IconName::Inbox, 12.0).text_color(c(TEXT_MUTED)))
                             .child("转需求"),
-                        ),
+                        )
+                        .when(!is_wiki_session, |row| {
+                            row.child(
+                                crate::ui::ghost_pill_trigger(
+                                    SharedString::from(format!(
+                                        "{}-wiki-btn-{idx}",
+                                        rctx.slot.id_prefix()
+                                    )),
+                                    false,
+                                )
+                                .h(px(26.0))
+                                .px_2()
+                                .rounded(px(crate::theme::RADIUS_SM))
+                                .text_size(crate::theme::text_caption())
+                                .text_color(c(TEXT_MUTED))
+                                .tooltip(tip("归档该回复并由知识库助手后台自动聚类整理"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.convert_reply_to_wiki_for(&wiki_sid, idx, cx);
+                                }))
+                                .child(icon(IconName::BookOpen, 12.0).text_color(c(TEXT_MUTED)))
+                                .child("转知识库"),
+                            )
+                        }),
                 )
             })
             .into_any_element()

@@ -340,4 +340,32 @@ impl WorkbenchService {
         let _ = self.events_tx.send(WorkbenchEvent::SessionsChanged);
         Ok(record)
     }
+
+    /// Captures a chat reply (with optional preceding user question and source metadata)
+    /// into an immutable `raw/` Markdown source document after passing Secret-Lint.
+    pub fn capture_reply_to_wiki_raw(
+        &self,
+        title: &str,
+        source_project: Option<&str>,
+        source_session_title: &str,
+        agent_name: &str,
+        question_context: Option<&str>,
+        reply_markdown: &str,
+    ) -> Result<String> {
+        let root = self.wiki_root();
+        let mut sections = Vec::new();
+        let mut meta_lines = vec![
+            format!("- 来源会话：{source_session_title}"),
+            format!("- 来源智能体：{agent_name}"),
+        ];
+        if let Some(proj) = source_project.filter(|s| !s.trim().is_empty()) {
+            meta_lines.insert(0, format!("- 来源项目：{proj}"));
+        }
+        sections.push(meta_lines.join("\n"));
+        if let Some(q) = question_context.map(str::trim).filter(|s| !s.is_empty()) {
+            sections.push(format!("## 提问上下文\n\n{q}"));
+        }
+        sections.push(format!("## 回复内容\n\n{}", reply_markdown.trim()));
+        crate::wiki::create_raw_capture(&root, title, &sections.join("\n\n"))
+    }
 }
