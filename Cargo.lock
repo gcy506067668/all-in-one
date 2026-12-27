@@ -343,6 +343,7 @@ dependencies = [
 name = "aio-workbench"
 version = "1.0.1"
 dependencies = [
+ "aes 0.8.4",
  "aio-agent",
  "aio-agent-agy",
  "aio-agent-codex",
@@ -354,6 +355,7 @@ dependencies = [
  "chrono",
  "dirs",
  "image",
+ "md5 0.8.1",
  "percent-encoding",
  "qrcode",
  "reqwest 0.12.28",

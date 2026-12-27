@@ -7,6 +7,8 @@
 use std::fmt;
 use std::time::Duration;
 
+use aes::Aes128;
+use aes::cipher::{BlockEncrypt, KeyInit, generic_array::GenericArray};
 use anyhow::{Context, Result, anyhow};
 use base64::Engine;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
@@ -15,9 +17,13 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 pub const DEFAULT_ILINK_BASE_URL: &str = "https://ilinkai.weixin.qq.com";
+const DEFAULT_ILINK_CDN_BASE_URL: &str = "https://novac2c.cdn.weixin.qq.com/c2c";
 const ILINK_CHANNEL_VERSION: &str = env!("CARGO_PKG_VERSION");
 const ILINK_BOT_TYPE: &str = "3";
+const ILINK_MEDIA_TYPE_IMAGE: i32 = 1;
 const ILINK_SESSION_EXPIRED_CODE: i32 = -14;
+/// Maximum raw image payload size allowed for WeChat Bot upload (20 MiB).
+pub const MAX_WEIXIN_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 
 /// Rendered QR matrix ready for crisp vector/canvas painting in GPUI without external image deps.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -234,6 +240,131 @@ impl IlinkClient {
         }
         check_api_error_body(&body)
     }
+
+    /// Uploads raw image bytes to WeChat's encrypted C2C CDN (`POST /ilink/bot/getuploadurl` ->
+    /// AES-128-ECB PKCS#7 upload -> `x-encrypted-param`) and dispatches an `image_item` message
+    /// (`type = 2`) bound to `context_token` via `POST /ilink/bot/sendmessage`.
+    pub async fn send_image_message(
+        &self,
+        base_url: &str,
+        bot_token: &str,
+        to_user_id: &str,
+        context_token: &str,
+        raw_image_bytes: &[u8],
+    ) -> std::result::Result<(), IlinkError> {
+        if raw_image_bytes.is_empty() {
+            return Err(IlinkError::Protocol("图片内容为空".to_owned()));
+        }
+        if raw_image_bytes.len() > MAX_WEIXIN_IMAGE_BYTES {
+            return Err(IlinkError::Protocol(format!(
+                "图片体积超过限制（{} MB > {} MB）",
+                raw_image_bytes.len() / (1024 * 1024),
+                MAX_WEIXIN_IMAGE_BYTES / (1024 * 1024),
+            )));
+        }
+
+        let base = normalize_base_url(base_url);
+        let aes_key_bytes = *Uuid::new_v4().as_bytes();
+        let aes_key_hex = encode_hex_lower(&aes_key_bytes);
+        let filekey = encode_hex_lower(Uuid::new_v4().as_bytes());
+        let raw_md5 = format!("{:x}", md5::compute(raw_image_bytes));
+        let ciphertext = aes128_ecb_pkcs7_encrypt(raw_image_bytes, &aes_key_bytes);
+
+        // Step 1: Request CDN upload authorization (`POST /ilink/bot/getuploadurl`).
+        let upload_req_url = format!("{base}/ilink/bot/getuploadurl");
+        let headers = build_auth_headers(bot_token)?;
+        let upload_req_payload = build_get_upload_url_payload(
+            &filekey,
+            to_user_id,
+            raw_image_bytes.len(),
+            &raw_md5,
+            ciphertext.len(),
+            &aes_key_hex,
+        );
+        let resp = self
+            .short_http
+            .post(&upload_req_url)
+            .headers(headers)
+            .json(&upload_req_payload)
+            .send()
+            .await
+            .map_err(|err| IlinkError::Http(format!("请求微信图片上传地址失败: {err}")))?;
+        let status = resp.status();
+        let body = resp
+            .text()
+            .await
+            .map_err(|err| IlinkError::Http(format!("读取微信图片上传响应失败: {err}")))?;
+        if !status.is_success() {
+            return Err(IlinkError::Http(format!(
+                "getuploadurl HTTP {status}: {body}"
+            )));
+        }
+        check_api_error_body(&body)?;
+        let cdn_upload_url = resolve_cdn_upload_url(&body, &filekey)?;
+
+        // Step 2: Upload AES-128-ECB encrypted binary to WeChat CDN and extract `x-encrypted-param`.
+        let cdn_resp = self
+            .poll_http
+            .post(&cdn_upload_url)
+            .header(CONTENT_TYPE, "application/octet-stream")
+            .body(ciphertext.clone())
+            .send()
+            .await
+            .map_err(|err| IlinkError::Http(format!("上传加密图片到微信 CDN 失败: {err}")))?;
+        let cdn_status = cdn_resp.status();
+        let encrypted_param = cdn_resp
+            .headers()
+            .get("x-encrypted-param")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if !cdn_status.is_success() {
+            let err_hdr = cdn_resp
+                .headers()
+                .get("x-error-message")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_owned();
+            let err_body = cdn_resp.text().await.unwrap_or_default();
+            return Err(IlinkError::Http(format!(
+                "微信 CDN 上传失败 HTTP {cdn_status} ({err_hdr}): {err_body}"
+            )));
+        }
+        let encrypt_query_param = encrypted_param.ok_or_else(|| {
+            IlinkError::Protocol("微信 CDN 响应缺少 x-encrypted-param 头".to_owned())
+        })?;
+
+        // Step 3: Dispatch `image_item` (`type = 2`) referencing the uploaded CDN media.
+        let send_url = format!("{base}/ilink/bot/sendmessage");
+        let send_headers = build_auth_headers(bot_token)?;
+        let send_payload = build_send_image_payload(
+            to_user_id,
+            context_token,
+            &encrypt_query_param,
+            &aes_key_hex,
+            ciphertext.len(),
+        );
+        let send_resp = self
+            .short_http
+            .post(&send_url)
+            .headers(send_headers)
+            .json(&send_payload)
+            .send()
+            .await
+            .map_err(|err| IlinkError::Http(format!("发送微信图片消息失败: {err}")))?;
+        let send_status = send_resp.status();
+        let send_body = send_resp
+            .text()
+            .await
+            .map_err(|err| IlinkError::Http(format!("读取微信图片消息响应失败: {err}")))?;
+        if !send_status.is_success() {
+            return Err(IlinkError::Http(format!(
+                "sendmessage(image) HTTP {send_status}: {send_body}"
+            )));
+        }
+        check_api_error_body(&send_body)
+    }
 }
 
 pub fn normalize_base_url(raw: &str) -> &str {
@@ -290,12 +421,28 @@ struct OutboundMsg<'a> {
 struct OutboundItem<'a> {
     #[serde(rename = "type")]
     item_type: i32,
-    text_item: OutboundTextItem<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text_item: Option<OutboundTextItem<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    image_item: Option<OutboundImageItem<'a>>,
 }
 
 #[derive(Serialize)]
 struct OutboundTextItem<'a> {
     text: &'a str,
+}
+
+#[derive(Serialize)]
+struct OutboundImageItem<'a> {
+    media: OutboundCdnMedia<'a>,
+    mid_size: usize,
+}
+
+#[derive(Serialize)]
+struct OutboundCdnMedia<'a> {
+    encrypt_query_param: &'a str,
+    aes_key: String,
+    encrypt_type: i32,
 }
 
 #[derive(Serialize)]
@@ -318,13 +465,128 @@ fn build_send_text_payload<'a>(
             context_token,
             item_list: vec![OutboundItem {
                 item_type: 1,
-                text_item: OutboundTextItem { text },
+                text_item: Some(OutboundTextItem { text }),
+                image_item: None,
             }],
         },
         base_info: BaseInfo {
             channel_version: ILINK_CHANNEL_VERSION,
         },
     }
+}
+
+fn build_get_upload_url_payload(
+    filekey: &str,
+    to_user_id: &str,
+    rawsize: usize,
+    rawfilemd5: &str,
+    filesize: usize,
+    aes_key_hex: &str,
+) -> Value {
+    json!({
+        "filekey": filekey,
+        "media_type": ILINK_MEDIA_TYPE_IMAGE,
+        "to_user_id": to_user_id,
+        "rawsize": rawsize,
+        "rawfilemd5": rawfilemd5,
+        "filesize": filesize,
+        "no_need_thumb": true,
+        "aeskey": aes_key_hex,
+        "base_info": {
+            "channel_version": ILINK_CHANNEL_VERSION,
+        }
+    })
+}
+
+fn resolve_cdn_upload_url(body: &str, filekey: &str) -> std::result::Result<String, IlinkError> {
+    let root: Value = serde_json::from_str(body)
+        .map_err(|err| IlinkError::Protocol(format!("解析 getuploadurl 响应失败: {err}")))?;
+    if let Some(full) = root
+        .get("upload_full_url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(full.to_owned());
+    }
+    let upload_param = root
+        .get("upload_param")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            IlinkError::Protocol(format!("getuploadurl 响应缺少 upload_param: {body}"))
+        })?;
+    const QUERY_ENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'_')
+        .remove(b'.')
+        .remove(b'~');
+    let enc_param = percent_encoding::utf8_percent_encode(upload_param, QUERY_ENCODE_SET);
+    let enc_key = percent_encoding::utf8_percent_encode(filekey, QUERY_ENCODE_SET);
+    Ok(format!(
+        "{DEFAULT_ILINK_CDN_BASE_URL}/upload?encrypted_query_param={enc_param}&filekey={enc_key}"
+    ))
+}
+
+fn build_send_image_payload<'a>(
+    to_user_id: &'a str,
+    context_token: &'a str,
+    encrypt_query_param: &'a str,
+    aes_key_hex: &str,
+    ciphertext_len: usize,
+) -> SendMessageEnvelope<'a> {
+    // WeChat iLink `media.aes_key` expects Base64 of the 32-char ASCII hex key string.
+    let aes_key_b64 = base64::engine::general_purpose::STANDARD.encode(aes_key_hex.as_bytes());
+    SendMessageEnvelope {
+        msg: OutboundMsg {
+            from_user_id: "",
+            to_user_id,
+            client_id: Uuid::new_v4().to_string(),
+            message_type: 2,
+            message_state: 2,
+            context_token,
+            item_list: vec![OutboundItem {
+                item_type: 2,
+                text_item: None,
+                image_item: Some(OutboundImageItem {
+                    media: OutboundCdnMedia {
+                        encrypt_query_param,
+                        aes_key: aes_key_b64,
+                        encrypt_type: 1,
+                    },
+                    mid_size: ciphertext_len,
+                }),
+            }],
+        },
+        base_info: BaseInfo {
+            channel_version: ILINK_CHANNEL_VERSION,
+        },
+    }
+}
+
+fn encode_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Encrypts `plaintext` with AES-128-ECB + PKCS#7 padding per WeChat iLink C2C CDN spec.
+pub(crate) fn aes128_ecb_pkcs7_encrypt(plaintext: &[u8], key: &[u8; 16]) -> Vec<u8> {
+    let cipher = Aes128::new(GenericArray::from_slice(key));
+    let pad_len = 16 - (plaintext.len() % 16);
+    let total_len = plaintext.len() + pad_len;
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(plaintext);
+    out.resize(total_len, pad_len as u8);
+    for chunk in out.as_chunks_mut::<16>().0 {
+        cipher.encrypt_block(GenericArray::from_mut_slice(chunk));
+    }
+    out
 }
 
 #[derive(Deserialize)]
@@ -671,5 +933,81 @@ mod tests {
         let matrix = encode_qr_matrix("https://liteapp.weixin.qq.com/q/test123").unwrap();
         assert!(matrix.width >= 21);
         assert_eq!(matrix.modules.len(), matrix.width * matrix.width);
+    }
+
+    #[test]
+    fn aes128_ecb_pkcs7_matches_fips197_vector_and_image_payload_encodes_hex_b64() {
+        // NIST FIPS-197 Appendix B test vector:
+        // Key:       2b7e151628aed2a6abf7158809cf4f3c
+        // Plaintext: 3243f6a8885a308d313198a2e0370734
+        // Expected first 16-byte ciphertext block: 3925841d02dc09fbdc118597196a0b32
+        let key: [u8; 16] = [
+            0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf,
+            0x4f, 0x3c,
+        ];
+        let pt: [u8; 16] = [
+            0x32, 0x43, 0xf6, 0xa8, 0x88, 0x5a, 0x30, 0x8d, 0x31, 0x31, 0x98, 0xa2, 0xe0, 0x37,
+            0x07, 0x34,
+        ];
+        let ct = aes128_ecb_pkcs7_encrypt(&pt, &key);
+        // 16-byte plaintext gets a full 16-byte PKCS#7 padding block -> 32 bytes total.
+        assert_eq!(ct.len(), 32);
+        assert_eq!(
+            encode_hex_lower(&ct[..16]),
+            "3925841d02dc09fbdc118597196a0b32"
+        );
+
+        let key_hex = encode_hex_lower(&key);
+        let upload_req = build_get_upload_url_payload(
+            "00112233445566778899aabbccddeeff",
+            "user1@im.wechat",
+            16,
+            "d41d8cd98f00b204e9800998ecf8427e",
+            32,
+            &key_hex,
+        );
+        assert_eq!(upload_req["media_type"], 1);
+        assert_eq!(upload_req["no_need_thumb"], true);
+        assert_eq!(upload_req["aeskey"], key_hex);
+
+        let cdn_url = resolve_cdn_upload_url(
+            r#"{"ret":0,"upload_param":"tok+abc/=="}"#,
+            "filekey_1",
+        )
+        .unwrap();
+        assert!(cdn_url.starts_with("https://novac2c.cdn.weixin.qq.com/c2c/upload?"));
+        assert!(cdn_url.contains("filekey=filekey_1"));
+
+        let full_url = resolve_cdn_upload_url(
+            r#"{"ret":0,"upload_full_url":"https://custom.cdn.example/upload?x=1"}"#,
+            "filekey_1",
+        )
+        .unwrap();
+        assert_eq!(full_url, "https://custom.cdn.example/upload?x=1");
+
+        let payload = serde_json::to_value(build_send_image_payload(
+            "user1@im.wechat",
+            "ctx_1",
+            "enc_dl_param",
+            &key_hex,
+            32,
+        ))
+        .unwrap();
+        let item = &payload["msg"]["item_list"][0];
+        assert_eq!(item["type"], 2);
+        assert!(item.get("text_item").is_none());
+        assert_eq!(item["image_item"]["mid_size"], 32);
+        assert_eq!(item["image_item"]["media"]["encrypt_type"], 1);
+        assert_eq!(
+            item["image_item"]["media"]["encrypt_query_param"],
+            "enc_dl_param"
+        );
+        let decoded_key_hex = String::from_utf8(
+            base64::engine::general_purpose::STANDARD
+                .decode(item["image_item"]["media"]["aes_key"].as_str().unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(decoded_key_hex, key_hex);
     }
 }

@@ -374,8 +374,9 @@ mod tests {
         assert_eq!(status, 200);
         let v: Value = serde_json::from_str(&body).unwrap();
         let tools = v["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 18);
+        assert_eq!(tools.len(), 19);
         assert!(tools.iter().any(|t| t["name"] == "aio_list_workspaces"));
+        assert!(tools.iter().any(|t| t["name"] == "aio_send_weixin_image"));
         assert!(tools.iter().any(|t| t["name"] == "aio_wiki_search"));
         assert!(tools.iter().any(|t| t["name"] == "aio_get_secret"));
         assert!(tools.iter().any(|t| t["name"] == "aio_todo_add"));

@@ -71,6 +71,7 @@ const DEFAULT_BOT_AGENTS_MD: &str = r#"# AIO 全局总助 Bot 运行规范
 ## 2. 跨项目调度、知识库与凭据（专属 `aio_orchestrator` MCP 工具）
 你独占接入了 AIO 内置 MCP 服务，优先调用以下工具协作，**切勿直接修改其他代码项目的源码**：
 - **项目与会话**：`aio_list_workspaces`、`aio_inspect_session`、`aio_dispatch_task`、`aio_create_session`、`aio_check_diff`、`aio_resolve_permission`、`aio_stop_session`、`aio_switch_agent`。
+- **微信发图**：`aio_send_weixin_image`（将本机截图、图表或生成的图片直接发送到已绑定的微信；回复中以 Markdown `![](路径)` 或本地图片路径引用存在的文件时也会自动附带发图）。
 - **知识库（LLM Wiki）**：`aio_wiki_list`、`aio_wiki_search`、`aio_wiki_read`、`aio_wiki_save_raw`。
 - **常用片段 / 主机 / 数据库**：`aio_vault_search`、`aio_list_hosts_and_databases`、`aio_get_secret`（仅限非生产环境，生产凭据由系统硬拦截）。
 
@@ -189,6 +190,7 @@ pub struct WeixinRemoteSnapshot {
 struct WatchedSession {
     baseline_timeline_len: usize,
     sent_permission_ids: HashSet<String>,
+    sent_image_paths: HashSet<PathBuf>,
     context_token: String,
     to_user_id: String,
     saw_active: bool,
@@ -626,6 +628,7 @@ impl WorkbenchService {
                 WatchedSession {
                     baseline_timeline_len: baseline_len,
                     sent_permission_ids: HashSet::new(),
+                    sent_image_paths: HashSet::new(),
                     context_token: ctx_token,
                     to_user_id: cfg.ilink_user_id,
                     saw_active: false,
@@ -1078,6 +1081,172 @@ impl WorkbenchService {
             .push_activity(RemoteDirection::Outbound, reply, &self.events_tx);
     }
 
+    async fn send_weixin_image(
+        &self,
+        client: &IlinkClient,
+        base_url: &str,
+        token: &str,
+        to_user_id: &str,
+        context_token: &str,
+        host_path: &Path,
+    ) -> Result<()> {
+        if to_user_id.is_empty() || context_token.is_empty() {
+            anyhow::bail!("微信会话上下文缺失，无法发送图片");
+        }
+        let file_name = host_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("image")
+            .to_owned();
+        let bytes = tokio::fs::read(host_path)
+            .await
+            .with_context(|| format!("读取图片文件失败：{}", host_path.display()))?;
+        if bytes.is_empty() {
+            anyhow::bail!("图片文件为空：{}", host_path.display());
+        }
+        if bytes.len() > ilink::MAX_WEIXIN_IMAGE_BYTES {
+            anyhow::bail!(
+                "图片体积过大（{} MB），超过微信单图 {} MB 限制",
+                bytes.len() / (1024 * 1024),
+                ilink::MAX_WEIXIN_IMAGE_BYTES / (1024 * 1024),
+            );
+        }
+        if let Err(err) = client
+            .send_image_message(base_url, token, to_user_id, context_token, &bytes)
+            .await
+        {
+            tracing::warn!(%err, path = %host_path.display(), "failed to send WeChat image");
+            self.remote.push_activity(
+                RemoteDirection::System,
+                format!("发送图片失败（{file_name}）：{err}"),
+                &self.events_tx,
+            );
+            return Err(anyhow!("{err}"));
+        }
+        self.remote.push_activity(
+            RemoteDirection::Outbound,
+            format!("发送图片：{file_name}"),
+            &self.events_tx,
+        );
+        Ok(())
+    }
+
+    /// Sends a local image file (with optional short text caption) directly to the currently
+    /// bound WeChat user, callable by Bot via the `aio_send_weixin_image` MCP tool.
+    pub(crate) async fn send_weixin_image_file(
+        self: &Arc<Self>,
+        raw_path: &str,
+        caption: Option<&str>,
+    ) -> Result<String> {
+        let cfg = self.remote.config.read().unwrap().clone();
+        if !cfg.is_bound() || !cfg.enabled {
+            anyhow::bail!("尚未绑定或未启用微信远程控制，无法发送图片到微信");
+        }
+        let context_token = cfg
+            .last_context_token
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| anyhow!("尚未收到微信消息，缺少可回复的会话凭证（请先在微信发一条消息）"))?;
+        let base_url = if cfg.base_url.trim().is_empty() {
+            DEFAULT_ILINK_BASE_URL.to_owned()
+        } else {
+            cfg.base_url
+        };
+        let token = self
+            .remote
+            .secrets
+            .load(WEIXIN_TOKEN_SECRET_KEY)
+            .ok()
+            .flatten()
+            .filter(|t| !t.trim().is_empty())
+            .ok_or_else(|| anyhow!("微信通道令牌缺失，请在设置中重新扫码绑定"))?;
+
+        let host_path = self.resolve_bot_image_host_path(raw_path)?;
+        let client = IlinkClient::new()?;
+        if let Some(cap) = caption.map(str::trim).filter(|s| !s.is_empty()) {
+            self.send_weixin_reply(
+                &client,
+                &base_url,
+                &token,
+                &cfg.ilink_user_id,
+                &context_token,
+                cap,
+            )
+            .await;
+        }
+        self.send_weixin_image(
+            &client,
+            &base_url,
+            &token,
+            &cfg.ilink_user_id,
+            &context_token,
+            &host_path,
+        )
+        .await?;
+
+        // Record sent path on active watched sessions so end-of-turn forwarding doesn't duplicate it.
+        let dedup_key = std::fs::canonicalize(&host_path).unwrap_or_else(|_| host_path.clone());
+        {
+            let mut guard = self.remote.watched.lock().unwrap();
+            for watch in guard.values_mut() {
+                watch.sent_image_paths.insert(dedup_key.clone());
+            }
+        }
+        let file_name = host_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(raw_path);
+        Ok(format!("已将图片「{file_name}」发送到微信。"))
+    }
+
+    fn resolve_bot_image_host_path(&self, raw_path: &str) -> Result<PathBuf> {
+        let trimmed = raw_path
+            .trim()
+            .trim_matches(|ch| matches!(ch, '"' | '\'' | '`' | '<' | '>'));
+        let stripped = trimmed.strip_prefix("file://").unwrap_or(trimmed);
+        if stripped.is_empty() {
+            anyhow::bail!("图片路径不能为空");
+        }
+        if !crate::is_image_path(stripped) {
+            anyhow::bail!("不支持的图片格式：{stripped}（支持 png/jpg/jpeg/webp/gif/bmp）");
+        }
+
+        // 1. Direct host path check (works on Linux/macOS/Windows paths as-is).
+        let direct = PathBuf::from(stripped);
+        if direct.is_file() {
+            return Ok(direct);
+        }
+
+        // 2. Resolve relative to Bot workspace or via Bot execution environment (e.g. WSL path on Windows).
+        let bot_env = self.preferred_bot_env();
+        let ws_host = self.bot_workspace_host_dir();
+        let env_candidate = if stripped.starts_with('/')
+            || aio_platform::env::is_windows_host_path(stripped)
+        {
+            bot_env.to_host_path(stripped)
+        } else {
+            ws_host.join(stripped)
+        };
+        if env_candidate.is_file() {
+            return Ok(env_candidate);
+        }
+
+        // 3. Fallback: try converting through any registered WSL project environment.
+        for proj in self.list_projects() {
+            if matches!(proj.env, ExecutionEnv::Wsl { .. }) {
+                let candidate = if stripped.starts_with('/') {
+                    proj.env.to_host_path(stripped)
+                } else {
+                    proj.env
+                        .to_host_path(&format!("{}/{}", proj.root_path.trim_end_matches('/'), stripped))
+                };
+                if candidate.is_file() {
+                    return Ok(candidate);
+                }
+            }
+        }
+        anyhow::bail!("找不到图片文件：{stripped}")
+    }
+
     /// Watches active Bot session & Bot-dispatched child sessions and forwards permission prompts
     /// and settled turn replies back to WeChat.
     async fn run_bot_event_forwarder(self: Arc<Self>) {
@@ -1176,7 +1345,9 @@ impl WorkbenchService {
                 continue;
             }
 
-            self.remote.watched.lock().unwrap().remove(&session_id);
+            let Some(watch) = self.remote.watched.lock().unwrap().remove(&session_id) else {
+                continue;
+            };
             let Some(raw_reply) =
                 extract_turn_reply(&snap.timeline, watch.baseline_timeline_len, snap.record.status)
             else {
@@ -1215,6 +1386,32 @@ impl WorkbenchService {
                 &mobile_reply,
             )
             .await;
+
+            // Automatically upload & forward any existing local images referenced in the reply
+            // (Markdown `![alt](path)` or local image paths), skipping any already sent via MCP.
+            let proj_env = self
+                .get_project(&snap.record.project_id)
+                .map(|p| p.env)
+                .unwrap_or(ExecutionEnv::Local);
+            let reply_images = extract_reply_image_paths(&raw_reply, &snap.record.cwd, &proj_env);
+            let mut already_sent = watch.sent_image_paths;
+            for img_path in reply_images {
+                let canonical =
+                    std::fs::canonicalize(&img_path).unwrap_or_else(|_| img_path.clone());
+                if !already_sent.insert(canonical) {
+                    continue;
+                }
+                let _ = self
+                    .send_weixin_image(
+                        &client,
+                        &base_url,
+                        &tok,
+                        &watch.to_user_id,
+                        &watch.context_token,
+                        &img_path,
+                    )
+                    .await;
+            }
         }
     }
 
@@ -1334,6 +1531,7 @@ impl WorkbenchService {
             WatchedSession {
                 baseline_timeline_len: baseline_len,
                 sent_permission_ids: HashSet::new(),
+                sent_image_paths: HashSet::new(),
                 context_token: context_token.to_owned(),
                 to_user_id: from_user_id.to_owned(),
                 saw_active: false,
@@ -1488,6 +1686,115 @@ fn extract_turn_reply<T: AsRef<TimelineItem>>(
     } else {
         None
     }
+}
+
+/// Extracts up to `MAX_AUTO_WEIXIN_IMAGES` existing local image files referenced in a
+/// Markdown reply (`![alt](path)` including paths with spaces, `[label](file:///...)`, or
+/// backtick/bare local paths), ignoring `http(s)://` remote URLs and non-existent files.
+pub(crate) fn extract_reply_image_paths(
+    markdown: &str,
+    cwd: &str,
+    env: &ExecutionEnv,
+) -> Vec<PathBuf> {
+    const MAX_AUTO_WEIXIN_IMAGES: usize = 6;
+    let mut raw_candidates: Vec<String> = Vec::new();
+
+    // 1. Parse Markdown links/images `](...)` first so paths containing spaces are preserved.
+    let mut rest = markdown;
+    while let Some(open) = rest.find("](") {
+        let after = &rest[open + 2..];
+        let Some(close) = after.find(')') else {
+            break;
+        };
+        let target = after[..close].trim();
+        rest = &after[close + 1..];
+        if !target.is_empty() && !target.contains('\n') {
+            let unwrapped = target
+                .strip_prefix('<')
+                .and_then(|s| s.strip_suffix('>'))
+                .unwrap_or(target);
+            // Strip optional Markdown link title (`path "title"`).
+            let path_part = unwrapped
+                .split(" \"")
+                .next()
+                .unwrap_or(unwrapped)
+                .trim();
+            raw_candidates.push(path_part.to_owned());
+        }
+    }
+
+    // 2. Extract inline backtick spans (`...`) so CJK punctuation directly after a closing
+    //    backtick (e.g. `` `/tmp/shot.png`，请查看 ``) and spaces inside backticks work cleanly.
+    let mut tick_rest = markdown;
+    while let Some(open) = tick_rest.find('`') {
+        let after = &tick_rest[open + 1..];
+        let Some(close) = after.find('`') else {
+            break;
+        };
+        let inner = after[..close].trim();
+        tick_rest = &after[close + 1..];
+        if !inner.is_empty() && !inner.contains('\n') {
+            raw_candidates.push(inner.to_owned());
+        }
+    }
+
+    // 3. Also scan whitespace-delimited tokens for bare local image paths.
+    for token in markdown.split_whitespace() {
+        let inner = token
+            .rsplit_once("](")
+            .map(|(_, url)| url)
+            .unwrap_or(token);
+        raw_candidates.push(inner.to_owned());
+    }
+
+    let mut out = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    for raw in raw_candidates {
+        if out.len() >= MAX_AUTO_WEIXIN_IMAGES {
+            break;
+        }
+        let cleaned = raw.trim_matches(|ch: char| {
+            matches!(
+                ch,
+                '(' | ')' | '[' | ']' | '"' | '\'' | '`' | ',' | ';' | '<' | '>' | '。' | '，'
+            )
+        });
+        let lower = cleaned.to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("data:")
+        {
+            continue;
+        }
+        let candidate = cleaned.strip_prefix("file://").unwrap_or(cleaned);
+        if !crate::is_image_path(candidate) {
+            continue;
+        }
+        // Skip SVG since WeChat C2C image rendering expects raster formats (PNG/JPG/GIF/WebP/BMP).
+        if candidate.to_ascii_lowercase().ends_with(".svg") {
+            continue;
+        }
+        let full = if candidate.starts_with('/')
+            || aio_platform::env::is_windows_host_path(candidate)
+        {
+            candidate.to_owned()
+        } else if !cwd.trim().is_empty() {
+            format!("{}/{}", cwd.trim_end_matches('/'), candidate)
+        } else {
+            candidate.to_owned()
+        };
+        let host_path = env.to_host_path(&full);
+        let Ok(meta) = std::fs::metadata(&host_path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 || meta.len() as usize > ilink::MAX_WEIXIN_IMAGE_BYTES
+        {
+            continue;
+        }
+        let canonical = std::fs::canonicalize(&host_path).unwrap_or_else(|_| host_path.clone());
+        if seen.insert(canonical) {
+            out.push(host_path);
+        }
+    }
+    out
 }
 
 /// Maps a Bot session's permission mode onto a child session's Agent CLI.
@@ -1712,5 +2019,29 @@ mod bot_workspace_tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_reply_image_paths_finds_markdown_and_bare_local_images_and_skips_urls() {
+        let dir = tempfile::tempdir().unwrap();
+        let img1 = dir.path().join("chart 1.png");
+        let img2 = dir.path().join("shot.jpg");
+        let svg = dir.path().join("icon.svg");
+        std::fs::write(&img1, b"\x89PNG\r\n\x1a\nfake").unwrap();
+        std::fs::write(&img2, b"\xff\xd8\xff\xe0fake").unwrap();
+        std::fs::write(&svg, b"<svg/>").unwrap();
+
+        let md = format!(
+            "结果如下：\n![图表](<{}>)\n以及截图 `{}`，忽略外链 ![web](https://example.com/a.png) 和不存在的 `/tmp/nope-99999.png` 与 `{}`。",
+            img1.display(),
+            img2.display(),
+            svg.display(),
+        );
+        let found = extract_reply_image_paths(
+            &md,
+            &dir.path().to_string_lossy(),
+            &ExecutionEnv::Local,
+        );
+        assert_eq!(found, vec![img1, img2]);
     }
 }

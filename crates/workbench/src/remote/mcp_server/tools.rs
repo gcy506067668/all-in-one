@@ -225,6 +225,18 @@ fn bot_tool_definitions() -> Vec<Value> {
             }
         },
         {
+            "name": "aio_send_weixin_image",
+            "description": "将本机图片文件（PNG/JPG/GIF/WebP/BMP，最大 20MB）加密上传并直接发送到已绑定的个人微信，可选附带一段简短文字说明。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "图片文件路径（支持绝对路径、file:// URL、WSL 路径或 Bot 工作区相对路径）" },
+                    "caption": { "type": "string", "description": "可选，发图前先发送的一句简短文字说明" }
+                },
+                "required": ["path"]
+            }
+        },
+        {
             "name": "aio_wiki_list",
             "description": "列出 AIO 知识库（LLM Wiki）中的所有文档（wiki/、raw/、index.md），含标题、标签与摘要。",
             "inputSchema": {
@@ -714,6 +726,14 @@ async fn try_execute_workspace_tool(
                         to.name()
                     )),
                 }
+            }
+            .await
+        }
+        "aio_send_weixin_image" => {
+            async {
+                let path = required_str(args, "path")?;
+                let caption = args["caption"].as_str();
+                service.send_weixin_image_file(path, caption).await
             }
             .await
         }
