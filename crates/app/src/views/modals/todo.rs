@@ -16,7 +16,7 @@ use super::{
 };
 use crate::app_view::{AioApp, ModalErrorField};
 use crate::theme::{
-    ACCENT_AMBER, ACCENT_BLUE, ACCENT_GREEN, ACCENT_RED, BG_HOVER, BG_INPUT, BG_PANEL,
+    ACCENT_AMBER, ACCENT_BLUE, ACCENT_GREEN, ACCENT_RED, BG_CARD, BG_HOVER, BG_INPUT, BG_PANEL,
     BORDER_STRONG, BORDER_SUBTLE, CTA_BG, CTA_FG, IconName, ModalSize, RADIUS_LG, RADIUS_MD,
     RADIUS_SM, TEXT_MUTED, TEXT_PRIMARY, TEXT_PROSE, TEXT_SECONDARY, TypographyExt as _,
     apply_prose_text_view, c, compact_button, icon, primary_button, text_caption, text_micro,
@@ -24,7 +24,7 @@ use crate::theme::{
 };
 use crate::ui::{
     control_inset_shadow, icon_action_trigger, icon_badge_box, menu_divider, menu_item_row,
-    menu_panel, surface_card,
+    menu_panel,
 };
 
 const ALL_TODO_STATUSES: [TodoStatus; 4] = [
@@ -40,6 +40,14 @@ fn status_dot_color(status: TodoStatus) -> u32 {
         TodoStatus::InProgress => ACCENT_BLUE,
         TodoStatus::Done => ACCENT_GREEN,
         TodoStatus::Archived => TEXT_MUTED,
+    }
+}
+
+fn split_display_file_path(path: &str) -> (String, String) {
+    let normalized = path.replace('\\', "/");
+    match normalized.rsplit_once('/') {
+        Some((dir, name)) if !name.is_empty() => (format!("{dir}/"), name.to_owned()),
+        _ => (String::new(), normalized),
     }
 }
 
@@ -266,7 +274,7 @@ impl AioApp {
             "Ctrl+Enter 快速保存"
         };
 
-        modal_shell(ModalSize::Md.width_px())
+        modal_shell(ModalSize::Lg.width_px())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
@@ -645,7 +653,7 @@ impl AioApp {
                     .to_string()
             });
 
-        modal_shell(ModalSize::Md.width_px())
+        modal_shell(ModalSize::Lg.width_px())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 // Header: completion checkbox + full title + delete/close triggers
@@ -815,135 +823,233 @@ impl AioApp {
                     ),
             )
             .child(
-                // Scrollable reading body
+                // Scrollable reading body: inner flex_shrink_0 wrapper prevents GPUI/Taffy
+                // from compressing the Markdown prose card when tags/files are also present.
                 div()
                     .id("todo-detail-scroll")
-                    .max_h(px(460.0))
+                    .max_h(px(560.0))
                     .overflow_y_scroll()
-                    .p_5()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .child(match detail_view {
-                        Some(tv_state) => surface_card()
-                            .px_4()
-                            .py_3p5()
-                            .child(
-                                div()
+                    .child(
+                        div()
+                            .w_full()
+                            .flex_shrink_0()
+                            .px_5()
+                            .py_4()
+                            .flex()
+                            .flex_col()
+                            .gap_4()
+                            .child(match detail_view {
+                                Some(tv_state) => div()
                                     .w_full()
                                     .min_w_0()
+                                    .flex_shrink_0()
                                     .typo_body()
                                     .text_color(c(TEXT_PROSE))
-                                    .child(apply_prose_text_view(TextView::new(&tv_state)).selectable(true)),
-                            )
-                            .into_any_element(),
-                        None => div()
-                            .px_4()
-                            .py_5()
-                            .rounded(px(RADIUS_MD))
-                            .bg(c(BG_INPUT))
-                            .border_1()
-                            .border_color(c(BORDER_SUBTLE))
-                            .text_size(text_caption())
-                            .text_color(c(TEXT_MUTED))
-                            .child("暂无详细描述，点击下方「编辑」可补充背景说明或验收标准。")
-                            .into_any_element(),
-                    })
-                    .when(!item.tags.is_empty(), |body| {
-                        body.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .child(
+                                    .child(
+                                        apply_prose_text_view(TextView::new(&tv_state))
+                                            .selectable(true),
+                                    )
+                                    .into_any_element(),
+                                None => div()
+                                    .w_full()
+                                    .flex_shrink_0()
+                                    .px_4()
+                                    .py_5()
+                                    .rounded(px(RADIUS_MD))
+                                    .bg(c(BG_INPUT))
+                                    .border_1()
+                                    .border_color(c(BORDER_SUBTLE))
+                                    .text_size(text_caption())
+                                    .text_color(c(TEXT_MUTED))
+                                    .child("暂无详细描述，点击右上角「编辑」可补充背景说明或验收标准。")
+                                    .into_any_element(),
+                            })
+                            .when(!item.tags.is_empty(), |body| {
+                                body.child(
                                     div()
-                                        .text_size(text_caption())
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(c(TEXT_SECONDARY))
-                                        .child("标签"),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_wrap()
-                                        .gap_1p5()
-                                        .children(item.tags.iter().map(|tag| {
-                                            div()
-                                                .h(px(24.0))
-                                                .px_2()
-                                                .rounded(px(RADIUS_SM))
-                                                .bg(c(BG_INPUT))
-                                                .border_1()
-                                                .border_color(c(BORDER_SUBTLE))
-                                                .flex()
-                                                .items_center()
-                                                .text_size(text_micro())
-                                                .text_color(c(TEXT_SECONDARY))
-                                                .child(format!("#{tag}"))
-                                        })),
-                                ),
-                        )
-                    })
-                    .when(!item.related_files.is_empty(), |body| {
-                        let count = item.related_files.len();
-                        body.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .child(
-                                    div()
+                                        .flex_shrink_0()
+                                        .pt_3()
+                                        .border_t_1()
+                                        .border_color(c(BORDER_SUBTLE))
                                         .flex()
                                         .items_center()
-                                        .gap_1p5()
-                                        .text_size(text_caption())
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(c(TEXT_SECONDARY))
-                                        .child(icon(IconName::FileText, 12.5).text_color(c(TEXT_MUTED)))
-                                        .child(format!("关联文件 ({count})")),
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(text_micro())
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(c(TEXT_MUTED))
+                                                .child("标签"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap_1p5()
+                                                .children(item.tags.iter().map(|tag| {
+                                                    div()
+                                                        .h(px(22.0))
+                                                        .px_2()
+                                                        .rounded(px(RADIUS_SM))
+                                                        .bg(c(BG_INPUT))
+                                                        .border_1()
+                                                        .border_color(c(BORDER_SUBTLE))
+                                                        .flex()
+                                                        .items_center()
+                                                        .text_size(text_micro())
+                                                        .text_color(c(TEXT_SECONDARY))
+                                                        .child(format!("#{tag}"))
+                                                })),
+                                        ),
                                 )
-                                .child(
+                            })
+                            .when(!item.related_files.is_empty(), |body| {
+                                let count = item.related_files.len();
+                                let last_idx = count.saturating_sub(1);
+                                body.child(
                                     div()
+                                        .flex_shrink_0()
+                                        .pt_3()
+                                        .border_t_1()
+                                        .border_color(c(BORDER_SUBTLE))
                                         .flex()
-                                        .flex_wrap()
-                                        .gap_1p5()
-                                        .children(item.related_files.iter().enumerate().map(
-                                            |(i, path)| {
-                                                let copy_path = path.clone();
-                                                div()
-                                                    .id(SharedString::from(format!(
-                                                        "todo-detail-file-{i}"
-                                                    )))
-                                                    .px_2()
-                                                    .py_1()
-                                                    .rounded(px(RADIUS_SM))
-                                                    .bg(c(BG_INPUT))
-                                                    .border_1()
-                                                    .border_color(c(BORDER_SUBTLE))
-                                                    .cursor_pointer()
-                                                    .hover(|s| {
-                                                        s.bg(c(BG_HOVER))
-                                                            .border_color(c(BORDER_STRONG))
-                                                            .text_color(c(TEXT_PRIMARY))
-                                                    })
-                                                    .tooltip(tip("点击复制文件路径"))
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        cx.write_to_clipboard(
-                                                            ClipboardItem::new_string(
-                                                                copy_path.clone(),
-                                                            ),
-                                                        );
-                                                        this.show_toast("已复制文件路径", cx);
-                                                    }))
-                                                    .font_family("JetBrains Mono")
-                                                    .text_size(text_micro())
-                                                    .text_color(c(TEXT_SECONDARY))
-                                                    .child(path.clone())
-                                            },
-                                        )),
-                                ),
-                        )
-                    }),
+                                        .flex_col()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .text_size(text_micro())
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(c(TEXT_MUTED))
+                                                .child(
+                                                    icon(IconName::FileText, 12.0)
+                                                        .text_color(c(TEXT_MUTED)),
+                                                )
+                                                .child(format!("关联文件 ({count})")),
+                                        )
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .rounded(px(RADIUS_MD))
+                                                .bg(c(BG_CARD))
+                                                .border_1()
+                                                .border_color(c(BORDER_SUBTLE))
+                                                .overflow_hidden()
+                                                .flex()
+                                                .flex_col()
+                                                .children(item.related_files.iter().enumerate().map(
+                                                    |(i, path)| {
+                                                        let copy_path = path.clone();
+                                                        let (dir_part, file_name) =
+                                                            split_display_file_path(path);
+                                                        let row_group = SharedString::from(format!(
+                                                            "todo-detail-file-grp-{i}"
+                                                        ));
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "todo-detail-file-{i}"
+                                                            )))
+                                                            .group(row_group.clone())
+                                                            .w_full()
+                                                            .h(px(30.0))
+                                                            .px_3()
+                                                            .when(i < last_idx, |r| {
+                                                                r.border_b_1()
+                                                                    .border_color(c(BORDER_SUBTLE))
+                                                            })
+                                                            .cursor_pointer()
+                                                            .hover(|s| s.bg(c(BG_HOVER)))
+                                                            .tooltip(tip("点击复制完整文件路径"))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    cx.write_to_clipboard(
+                                                                        ClipboardItem::new_string(
+                                                                            copy_path.clone(),
+                                                                        ),
+                                                                    );
+                                                                    this.show_toast(
+                                                                        "已复制文件路径",
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .gap_3()
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap_2()
+                                                                    .child(
+                                                                        icon(
+                                                                            IconName::FileText,
+                                                                            12.0,
+                                                                        )
+                                                                        .flex_shrink_0()
+                                                                        .text_color(c(TEXT_MUTED)),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .flex_shrink_0()
+                                                                            .font_family(
+                                                                                "JetBrains Mono",
+                                                                            )
+                                                                            .text_size(text_micro())
+                                                                            .font_weight(
+                                                                                gpui::FontWeight::MEDIUM,
+                                                                            )
+                                                                            .text_color(c(
+                                                                                TEXT_PRIMARY,
+                                                                            ))
+                                                                            .child(file_name),
+                                                                    )
+                                                                    .when(!dir_part.is_empty(), |r| {
+                                                                        r.child(
+                                                                            div()
+                                                                                .min_w_0()
+                                                                                .truncate()
+                                                                                .font_family(
+                                                                                    "JetBrains Mono",
+                                                                                )
+                                                                                .text_size(
+                                                                                    text_micro(),
+                                                                                )
+                                                                                .text_color(c(
+                                                                                    TEXT_MUTED,
+                                                                                ))
+                                                                                .child(dir_part),
+                                                                        )
+                                                                    }),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .flex_shrink_0()
+                                                                    .opacity(0.0)
+                                                                    .group_hover(row_group, |s| {
+                                                                        s.opacity(1.0)
+                                                                    })
+                                                                    .child(
+                                                                        icon(IconName::Copy, 12.0)
+                                                                            .text_color(c(
+                                                                                TEXT_MUTED,
+                                                                            )),
+                                                                    ),
+                                                            )
+                                                    },
+                                                )),
+                                        ),
+                                )
+                            }),
+                    ),
             )
             .child(
                 modal_footer()
