@@ -184,18 +184,16 @@ impl AioApp {
             }
             return false;
         }
-        if self.active_modal.is_none()
-            && self.todo_drawer.open
-            && self.todo_drawer.has_input_focus(window, cx)
-        {
+        if matches!(self.active_modal, Some(ActiveModal::TodoEditor { .. })) {
             if keystroke.key == "escape" {
-                if self.todo_drawer.editing_id.is_some() {
-                    self.todo_drawer.editing_id = None;
-                    cx.notify();
-                } else {
-                    window.blur(cx);
-                    cx.notify();
-                }
+                self.close_modal(cx);
+                return true;
+            }
+            if keystroke.key == "enter"
+                && (keystroke.modifiers.control || keystroke.modifiers.platform)
+                && !keystroke.modifiers.alt
+            {
+                self.confirm_todo_editor(window, cx);
                 return true;
             }
             return false;

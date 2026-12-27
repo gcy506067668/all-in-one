@@ -4,6 +4,7 @@ mod image_preview;
 mod palette;
 mod project;
 mod session;
+mod todo;
 pub mod vault_picker;
 
 pub use diagnostics::UsageActivityCache;
@@ -75,6 +76,9 @@ impl AioApp {
             ActiveModal::VaultPicker => self.render_vault_picker_modal(window, cx).into_any_element(),
             ActiveModal::ConfirmProdVaultForAgent { entry } => self
                 .render_confirm_prod_vault_modal(*entry, cx)
+                .into_any_element(),
+            ActiveModal::TodoEditor { editing_id } => self
+                .render_todo_editor_modal(editing_id, cx)
                 .into_any_element(),
         };
 

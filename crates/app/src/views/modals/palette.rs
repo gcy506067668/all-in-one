@@ -133,6 +133,7 @@ enum PaletteAction {
     NewSession,
     AddProject,
     ToggleTodoDrawer,
+    NewTodo,
     ToggleBotDock,
     OpenVaultPicker,
     ToggleTheme,
@@ -395,6 +396,9 @@ impl AioApp {
                 self.close_modal(cx);
                 self.toggle_todo_drawer(window, cx);
             }
+            PaletteAction::NewTodo => {
+                self.open_new_todo_modal(window, cx);
+            }
             PaletteAction::ToggleBotDock => {
                 self.close_modal(cx);
                 self.toggle_bot_dock(window, cx);
@@ -595,6 +599,15 @@ impl AioApp {
                 shortcut: Some(if is_macos { "⌘⇧T" } else { "Ctrl+Shift+T" }),
                 keywords: "todo backlog task inbox 需求池 待办 任务",
                 action: PaletteAction::ToggleTodoDrawer,
+            },
+            ActionDef {
+                id: "act-new-todo",
+                icon: IconName::Plus,
+                title: "新建待办需求",
+                subtitle: Some("通过弹窗填写标题、描述、项目与优先级"),
+                shortcut: None,
+                keywords: "new add todo backlog requirement 新建 添加 需求 待办",
+                action: PaletteAction::NewTodo,
             },
             ActionDef {
                 id: "act-bot",

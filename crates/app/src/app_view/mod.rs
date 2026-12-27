@@ -533,28 +533,24 @@ impl AioApp {
             InputState::new(window, cx).placeholder("搜索快捷键名称、说明或按键...")
         });
         let todo_drawer = crate::views::todo_drawer::TodoDrawerState::new(window, cx);
-        let sub_todo_quick = cx.subscribe_in(
-            &todo_drawer.quick_input,
+        let sub_todo_editor_title = cx.subscribe_in(
+            &todo_drawer.editor_title_input,
             window,
             |this, _state, event: &InputEvent, window, cx| match event {
-                InputEvent::PressEnter { .. } => {
-                    this.submit_quick_todo(window, cx);
-                }
-                InputEvent::Change | InputEvent::Focus | InputEvent::Blur => {
+                InputEvent::Change => {
+                    if this
+                        .modal_error
+                        .as_ref()
+                        .is_some_and(|e| e.field == ModalErrorField::TodoTitle)
+                    {
+                        this.modal_error = None;
+                    }
                     cx.notify();
                 }
-            },
-        );
-        let sub_todo_edit_title = cx.subscribe_in(
-            &todo_drawer.edit_title_input,
-            window,
-            |this, _state, event: &InputEvent, _window, cx| match event {
                 InputEvent::PressEnter { .. } => {
-                    this.save_edit_todo(cx);
+                    this.confirm_todo_editor(window, cx);
                 }
-                InputEvent::Change | InputEvent::Focus | InputEvent::Blur => {
-                    cx.notify();
-                }
+                _ => {}
             },
         );
         let rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("输入新名称"));
@@ -1018,8 +1014,7 @@ impl AioApp {
                 sub_sidebar_filter,
                 sub_shortcuts_search,
                 sub_rename,
-                sub_todo_quick,
-                sub_todo_edit_title,
+                sub_todo_editor_title,
                 sub_bot_dock_input,
                 sub_keys,
             ],
@@ -3200,7 +3195,7 @@ impl Render for AioApp {
                                 d.child(self.render_bot_dock(bot_dock_w, cx))
                             })
                             .when(self.todo_drawer.open, |d| {
-                                d.child(self.render_todo_drawer(bot_dock_w, window, cx))
+                                d.child(self.render_todo_drawer(bot_dock_w, cx))
                             })
                     })
             .when_some(self.toast_message.clone(), |d, msg| {

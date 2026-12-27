@@ -184,6 +184,9 @@ pub enum ActiveModal {
     ConfirmProdVaultForAgent {
         entry: Box<VaultEntry>,
     },
+    TodoEditor {
+        editing_id: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,6 +195,7 @@ pub enum ModalErrorField {
     ProjectPath,
     WorktreeRepos,
     RenameValue,
+    TodoTitle,
     General,
 }
 
