@@ -17,15 +17,14 @@ use gpui_component::text::TextView;
 
 use super::{VaultEvent, VaultView};
 use crate::theme::{
-    ACCENT_AMBER, ACCENT_BLUE, ACCENT_BLUE_TEXT, ACCENT_RED, ACCENT_RED_BG, BG_HOVER, BG_INPUT,
-    BG_PANEL, BORDER_SUBTLE, IconName, RADIUS_LG, RADIUS_MD, RADIUS_SM, SUBBAR_HEIGHT, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY, c, compact_danger_button, compact_primary_button, icon,
-    primary_button, text_caption, text_micro, tip,
+    ACCENT_AMBER, ACCENT_BLUE, ACCENT_RED, ACCENT_RED_BG, BG_ACTIVE, BG_HOVER, BG_INPUT, BG_PANEL,
+    BORDER_STRONG, BORDER_SUBTLE, IconName, RADIUS_LG, RADIUS_MD, SUBBAR_HEIGHT, TEXT_MUTED,
+    TEXT_PRIMARY, TEXT_SECONDARY, c, compact_button, compact_danger_button, compact_primary_button,
+    icon, primary_button, text_caption, text_micro, tip,
 };
 use crate::ui::{
-    BadgeTone, badge, control_inset_shadow, count_pill, ghost_pill_trigger, icon_action_trigger,
-    menu_danger_row, menu_divider, menu_item_row, menu_label, menu_panel, search_filter_input,
-    sidebar_selectable_row, subtle_chip, toolbar_group, toolbar_group_divider, toolbar_group_item,
+    BadgeTone, badge, control_inset_shadow, count_pill, icon_action_trigger, menu_divider,
+    menu_item_row, menu_panel, search_filter_input, sidebar_selectable_row, subtle_chip,
 };
 use crate::views::markdown_editor::{
     MarkdownEditorMode, render_markdown_code_canvas, render_markdown_mode_switcher,
@@ -854,16 +853,14 @@ impl VaultView {
                                 cx,
                             ))
                             .child(
-                                ghost_pill_trigger("capture-cancel", false)
-                                    .h(px(28.0))
-                                    .px_2p5()
-                                    .text_size(text_caption())
+                                compact_button("capture-cancel")
+                                    .px_3()
+                                    .label("取消")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.capture_open = false;
                                         this.capture_error = None;
                                         cx.notify();
-                                    }))
-                                    .child("取消"),
+                                    })),
                             )
                             .child(
                                 compact_primary_button("capture-save")
@@ -956,17 +953,35 @@ impl VaultView {
                                     .child(rel_path.clone()),
                             ),
                     )
-                    .child({
-                        let weak_vault_menu = cx.entity().downgrade();
-                        let copy_rel_path = rel_path.clone();
-                        let del_rel_path = rel_path.clone();
-                        let confirm_del_path = rel_path.clone();
-                        let ingest_path = rel_path.clone();
+                    .child(
                         div()
                             .flex_shrink_0()
                             .flex()
                             .items_center()
                             .gap_1p5()
+                            .when(is_raw && !self.doc_editing, |row| {
+                                let target_path = rel_path.clone();
+                                row.child(
+                                    compact_primary_button("wiki-ingest-current-raw")
+                                        .icon(IconName::Sparkles)
+                                        .label("AI 整理此素材")
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            cx.emit(VaultEvent::TriggerWikiIngest {
+                                                raw_paths: vec![target_path.clone()],
+                                            });
+                                        })),
+                                )
+                            })
+                            .when(!self.doc_editing, |row| {
+                                row.child(
+                                    compact_button("wiki-edit-doc-btn")
+                                        .icon(IconName::PenLine)
+                                        .label("编辑")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.begin_edit_active_doc(window, cx);
+                                        })),
+                                )
+                            })
                             .when(self.doc_editing, |row| {
                                 row.child(render_markdown_mode_switcher(
                                     "wiki-doc-mode",
@@ -975,16 +990,14 @@ impl VaultView {
                                     cx,
                                 ))
                                 .child(
-                                    ghost_pill_trigger("wiki-cancel-edit-btn", false)
-                                        .h(px(28.0))
-                                        .px_2p5()
-                                        .text_size(text_caption())
+                                    compact_button("wiki-cancel-edit-btn")
+                                        .px_3()
+                                        .label("取消")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.doc_editing = false;
                                             this.doc_dirty = false;
                                             cx.notify();
-                                        }))
-                                        .child("取消"),
+                                        })),
                                 )
                                 .child(
                                     compact_primary_button("wiki-save-doc-btn")
@@ -995,189 +1008,44 @@ impl VaultView {
                                         })),
                                 )
                             })
-                            .when(!self.doc_editing && confirm_del, |row| {
-                                row.child(
-                                    ghost_pill_trigger("wiki-cancel-del-btn", false)
-                                        .h(px(28.0))
-                                        .px_2p5()
-                                        .text_size(text_caption())
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.confirm_delete_doc = None;
-                                            cx.notify();
-                                        }))
-                                        .child("取消"),
-                                )
-                                .child(
-                                    compact_danger_button("wiki-confirm-del-btn")
-                                        .label("确认删除")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.delete_selected_wiki_doc(&confirm_del_path, cx);
-                                        })),
-                                )
+                            .when(!is_meta && !self.doc_editing, |row| {
+                                let del_path = rel_path.clone();
+                                if confirm_del {
+                                    row.child(
+                                        compact_danger_button("wiki-confirm-del-btn")
+                                            .label("确认删除")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.delete_selected_wiki_doc(&del_path, cx);
+                                            })),
+                                    )
+                                } else {
+                                    row.child(
+                                        icon_action_trigger("wiki-del-doc-btn", false)
+                                            .tooltip(tip("删除此文档"))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.confirm_delete_doc = Some(del_path.clone());
+                                                cx.notify();
+                                            }))
+                                            .child(icon(IconName::Trash, 14.0)),
+                                    )
+                                }
                             })
-                            .when(!self.doc_editing && !confirm_del, |row| {
-                                row.child(
-                                    toolbar_group()
-                                        .when(is_raw, |g| {
-                                            g.child(
-                                                toolbar_group_item("wiki-ingest-current-raw", false)
-                                                    .px_2()
-                                                    .tooltip(tip(
-                                                        "由 AI 助手整理此收件箱素材并归档到知识库",
-                                                    ))
-                                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                                        cx.emit(VaultEvent::TriggerWikiIngest {
-                                                            raw_paths: vec![ingest_path.clone()],
-                                                        });
-                                                    }))
-                                                    .child(
-                                                        icon(IconName::Sparkles, 13.0)
-                                                            .flex_shrink_0()
-                                                            .text_color(c(ACCENT_BLUE)),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_size(text_caption())
-                                                            .font_weight(FontWeight::MEDIUM)
-                                                            .text_color(c(ACCENT_BLUE_TEXT))
-                                                            .child("整理素材"),
-                                                    ),
-                                            )
-                                            .child(toolbar_group_divider())
-                                        })
-                                        .child(
-                                            toolbar_group_item("wiki-edit-doc-btn", false)
-                                                .px_2()
-                                                .tooltip(tip("编辑文档"))
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.begin_edit_active_doc(window, cx);
-                                                }))
-                                                .child(
-                                                    icon(IconName::PenLine, 13.0).flex_shrink_0(),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_size(text_caption())
-                                                        .child("编辑"),
-                                                ),
-                                        )
-                                        .child(toolbar_group_divider())
-                                        .child(
-                                            Popover::new("wiki-doc-more-pop")
-                                                .anchor(Anchor::TopRight)
-                                                .appearance(false)
-                                                .trigger(
-                                                    Button::new("wiki-doc-more-btn")
-                                                        .ghost()
-                                                        .xsmall()
-                                                        .h(px(22.0))
-                                                        .w(px(24.0))
-                                                        .rounded(px(RADIUS_SM))
-                                                        .icon(IconName::Ellipsis)
-                                                        .tooltip("更多操作"),
-                                                )
-                                                .content(move |_, _, cx| {
-                                                    let pop = cx.entity();
-                                                    let pop_copy = pop.clone();
-                                                    let pop_del = pop;
-                                                    let weak_copy = weak_vault_menu.clone();
-                                                    let weak_del = weak_vault_menu.clone();
-                                                    let copy_p = copy_rel_path.clone();
-                                                    let del_p = del_rel_path.clone();
-                                                    menu_panel()
-                                                        .min_w(px(164.0))
-                                                        .child(
-                                                            menu_item_row(
-                                                                "wiki-more-copy-path",
-                                                                false,
-                                                            )
-                                                            .on_click(move |_, window, cx| {
-                                                                pop_copy.update(cx, |st, cx| {
-                                                                    st.dismiss(window, cx);
-                                                                });
-                                                                cx.write_to_clipboard(
-                                                                    gpui::ClipboardItem::new_string(
-                                                                        copy_p.clone(),
-                                                                    ),
-                                                                );
-                                                                let _ = weak_copy.update(
-                                                                    cx,
-                                                                    |_, cx| {
-                                                                        cx.emit(VaultEvent::Toast(
-                                                                            "已复制文档路径"
-                                                                                .to_owned(),
-                                                                        ));
-                                                                    },
-                                                                );
-                                                            })
-                                                            .child(menu_label(
-                                                                IconName::Copy,
-                                                                TEXT_SECONDARY,
-                                                                "复制相对路径",
-                                                            )),
-                                                        )
-                                                        .when(!is_meta, |m| {
-                                                            m.child(menu_divider()).child(
-                                                                menu_danger_row(
-                                                                    "wiki-more-delete-doc",
-                                                                )
-                                                                .on_click(move |_, window, cx| {
-                                                                    pop_del.update(cx, |st, cx| {
-                                                                        st.dismiss(window, cx);
-                                                                    });
-                                                                    let _ = weak_del.update(
-                                                                        cx,
-                                                                        |this, cx| {
-                                                                            this.confirm_delete_doc =
-                                                                                Some(del_p.clone());
-                                                                            cx.notify();
-                                                                        },
-                                                                    );
-                                                                })
-                                                                .child(menu_label(
-                                                                    IconName::Trash,
-                                                                    ACCENT_RED,
-                                                                    "删除此文档",
-                                                                )),
-                                                            )
-                                                        })
-                                                }),
-                                        )
-                                        .child(toolbar_group_divider())
-                                        .child(
-                                            toolbar_group_item("wiki-toggle-ai-panel", ai_open)
-                                                .px_2()
-                                                .tooltip(tip(if ai_open {
-                                                    "收起右侧 AI 知识库助手"
-                                                } else {
-                                                    "打开右侧 AI 知识库助手"
-                                                }))
-                                                .on_click(cx.listener(|_, _, _, cx| {
-                                                    cx.emit(VaultEvent::ToggleWikiAiPanel);
-                                                }))
-                                                .child(
-                                                    icon(IconName::PanelRight, 13.0)
-                                                        .flex_shrink_0()
-                                                        .text_color(c(if ai_open {
-                                                            ACCENT_BLUE
-                                                        } else {
-                                                            TEXT_SECONDARY
-                                                        })),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_size(text_caption())
-                                                        .text_color(c(if ai_open {
-                                                            ACCENT_BLUE_TEXT
-                                                        } else {
-                                                            TEXT_SECONDARY
-                                                        }))
-                                                        .child("AI 助手"),
-                                                ),
-                                        ),
-                                )
-                            })
-                    }),
+                            .child(
+                                compact_button("wiki-toggle-ai-panel")
+                                    .when(ai_open, |b| {
+                                        b.bg(c(BG_ACTIVE)).border_color(c(BORDER_STRONG))
+                                    })
+                                    .icon(IconName::Sparkles)
+                                    .label(if ai_open {
+                                        "收起 AI"
+                                    } else {
+                                        "AI 助手"
+                                    })
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.emit(VaultEvent::ToggleWikiAiPanel);
+                                    })),
+                            ),
+                    ),
             )
             .child(if self.doc_editing {
                 render_markdown_code_canvas(
