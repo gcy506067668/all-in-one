@@ -48,8 +48,8 @@ impl WorkbenchRepo {
     pub fn list_projects(&self) -> Result<Vec<ProjectRecord>> {
         self.db.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, name, root_path, env_json, created_at, updated_at
-                 FROM projects ORDER BY updated_at DESC",
+                "SELECT id, name, root_path, env_json, pinned, created_at, updated_at
+                 FROM projects ORDER BY pinned DESC, updated_at DESC",
             )?;
             let rows = stmt.query_map([], |row| {
                 let env_json: String = row.get(3)?;
@@ -65,8 +65,9 @@ impl WorkbenchRepo {
                     name: row.get(1)?,
                     root_path: row.get(2)?,
                     env,
-                    created_at: row.get(4)?,
-                    updated_at: row.get(5)?,
+                    pinned: row.get::<_, i64>(4)? != 0,
+                    created_at: row.get(5)?,
+                    updated_at: row.get(6)?,
                 })
             })?;
             let mut out = Vec::new();
@@ -81,18 +82,20 @@ impl WorkbenchRepo {
         let env_json = serde_json::to_string(&project.env)?;
         self.db.with_conn(|conn| {
             conn.execute(
-                "INSERT INTO projects (id, name, root_path, env_json, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                "INSERT INTO projects (id, name, root_path, env_json, pinned, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                  ON CONFLICT(id) DO UPDATE SET
                    name = excluded.name,
                    root_path = excluded.root_path,
                    env_json = excluded.env_json,
+                   pinned = excluded.pinned,
                    updated_at = excluded.updated_at",
                 params![
                     project.id,
                     project.name,
                     project.root_path,
                     env_json,
+                    i64::from(project.pinned),
                     project.created_at,
                     project.updated_at
                 ],

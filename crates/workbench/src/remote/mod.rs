@@ -410,6 +410,7 @@ impl WorkbenchService {
                     name: "Bot 空间".to_owned(),
                     root_path,
                     env,
+                    pinned: false,
                     created_at: now.clone(),
                     updated_at: now,
                 };
@@ -1637,6 +1638,7 @@ mod bot_workspace_tests {
             name: "Bot 空间".to_owned(),
             root_path: bot_dir.to_string_lossy().into_owned(),
             env: ExecutionEnv::Local,
+            pinned: false,
             created_at: now.clone(),
             updated_at: now,
         };

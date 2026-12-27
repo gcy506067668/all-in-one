@@ -548,13 +548,20 @@ impl WorkbenchService {
     }
 
     pub fn list_projects(&self) -> Vec<ProjectRecord> {
-        self.projects
+        let mut list: Vec<ProjectRecord> = self
+            .projects
             .read()
             .expect("projects lock")
             .iter()
             .filter(|p| !crate::remote::is_internal_project_id(&p.id))
             .cloned()
-            .collect()
+            .collect();
+        list.sort_by(|a, b| {
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+        });
+        list
     }
 
     pub fn get_project(&self, project_id: &str) -> Option<ProjectRecord> {
@@ -578,6 +585,7 @@ impl WorkbenchService {
             name,
             root_path,
             env,
+            pinned: false,
             created_at: now.clone(),
             updated_at: now,
         };
@@ -604,6 +612,21 @@ impl WorkbenchService {
                 .ok_or_else(|| anyhow!("项目不存在"))?;
             proj.name = trimmed.to_string();
             proj.updated_at = now;
+            proj.clone()
+        };
+        self.repo.upsert_project(&updated)?;
+        let _ = self.events_tx.send(WorkbenchEvent::ProjectsChanged);
+        Ok(updated)
+    }
+
+    pub fn set_project_pinned(&self, project_id: &str, pinned: bool) -> Result<ProjectRecord> {
+        let updated = {
+            let mut guard = self.projects.write().expect("projects lock");
+            let proj = guard
+                .iter_mut()
+                .find(|p| p.id == project_id)
+                .ok_or_else(|| anyhow!("项目不存在"))?;
+            proj.pinned = pinned;
             proj.clone()
         };
         self.repo.upsert_project(&updated)?;
@@ -3304,5 +3327,42 @@ mod tests {
         let snap = svc.session_snapshot(&session.id).expect("snapshot");
         assert_eq!(snap.record.status, SessionStatus::Interrupted);
         assert!(!svc.in_flight_turns.lock().unwrap().contains_key(&session.id));
+    }
+
+    #[tokio::test]
+    async fn pins_and_unpins_projects_with_persistence_and_ordering() {
+        let db = Database::open_in_memory().expect("db");
+        let svc = WorkbenchService::new(db.clone(), tokio::runtime::Handle::current(), registry())
+            .expect("svc");
+        let p1 = svc
+            .add_project("alpha".into(), "/tmp/alpha".into(), ExecutionEnv::Local)
+            .expect("p1");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let p2 = svc
+            .add_project("beta".into(), "/tmp/beta".into(), ExecutionEnv::Local)
+            .expect("p2");
+
+        let initial = svc.list_projects();
+        assert_eq!(initial[0].id, p2.id);
+        assert_eq!(initial[1].id, p1.id);
+
+        let pinned = svc.set_project_pinned(&p1.id, true).expect("pin p1");
+        assert!(pinned.pinned);
+        let ordered = svc.list_projects();
+        assert_eq!(ordered[0].id, p1.id);
+        assert!(ordered[0].pinned);
+
+        // Reloading from SQLite preserves pinned flag and ordering.
+        let reloaded =
+            WorkbenchService::new(db, tokio::runtime::Handle::current(), registry()).expect("reload");
+        let persisted = reloaded.list_projects();
+        assert_eq!(persisted[0].id, p1.id);
+        assert!(persisted[0].pinned);
+
+        // Unpinning returns p1 below newer p2; nonexistent project ID errors cleanly.
+        let unpinned = reloaded.set_project_pinned(&p1.id, false).expect("unpin p1");
+        assert!(!unpinned.pinned);
+        assert_eq!(reloaded.list_projects()[0].id, p2.id);
+        assert!(reloaded.set_project_pinned("missing-id", true).is_err());
     }
 }

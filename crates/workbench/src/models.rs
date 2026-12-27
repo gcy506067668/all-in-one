@@ -14,6 +14,8 @@ pub struct ProjectRecord {
     pub name: String,
     pub root_path: String,
     pub env: ExecutionEnv,
+    #[serde(default)]
+    pub pinned: bool,
     pub created_at: String,
     pub updated_at: String,
 }

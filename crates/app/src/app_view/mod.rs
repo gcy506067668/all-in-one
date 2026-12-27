@@ -1638,6 +1638,18 @@ impl AioApp {
         cx.notify();
     }
 
+    pub fn toggle_pin_project(&mut self, project_id: String, cx: &mut Context<Self>) {
+        let next = self
+            .service
+            .get_project(&project_id)
+            .map(|p| !p.pinned)
+            .unwrap_or(true);
+        if let Err(err) = self.service.set_project_pinned(&project_id, next) {
+            self.banner_message = Some(format!("项目置顶操作失败: {err}"));
+        }
+        cx.notify();
+    }
+
     pub fn toggle_pin_session(&mut self, session_id: String, cx: &mut Context<Self>) {
         let next = self
             .service

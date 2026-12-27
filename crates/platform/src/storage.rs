@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, params};
 
-const SCHEMA_VERSION: i32 = 6;
+const SCHEMA_VERSION: i32 = 7;
 
 /// Single-writer SQLite wrapper (WAL mode) shared across workspace crates.
 /// Each domain owns its tables; cross-domain access flows through public APIs.
@@ -221,6 +221,34 @@ fn configure_and_migrate(conn: &Connection) -> Result<()> {
         migrate_v5_to_v6(conn)?;
     }
 
+    if current < 7 {
+        migrate_v6_to_v7(conn)?;
+    }
+
+    Ok(())
+}
+
+/// v7 migration:
+/// Adds `pinned` flag to `projects` so pinned workspaces stay at the top of project lists.
+fn migrate_v6_to_v7(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    let has_pinned = {
+        let mut stmt = tx.prepare("PRAGMA table_info(projects)")?;
+        let found = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .flatten()
+            .any(|c| c == "pinned");
+        drop(stmt);
+        found
+    };
+    if !has_pinned {
+        tx.execute(
+            "ALTER TABLE projects ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -646,6 +674,26 @@ mod tests {
                 |r| r.get(0),
             )?;
             assert_eq!(proj, None);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn v7_projects_adds_pinned_column_with_false_default() -> Result<()> {
+        let db = Database::open_in_memory()?;
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO projects (id, name, root_path, env_json, created_at, updated_at)
+                 VALUES ('p1', 'demo', '/tmp/demo', '{\"kind\":\"local\"}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [],
+            )?;
+            let pinned: i64 =
+                conn.query_row("SELECT pinned FROM projects WHERE id = 'p1'", [], |r| r.get(0))?;
+            assert_eq!(pinned, 0);
+            conn.execute("UPDATE projects SET pinned = 1 WHERE id = 'p1'", [])?;
+            let pinned_after: i64 =
+                conn.query_row("SELECT pinned FROM projects WHERE id = 'p1'", [], |r| r.get(0))?;
+            assert_eq!(pinned_after, 1);
             Ok(())
         })
     }

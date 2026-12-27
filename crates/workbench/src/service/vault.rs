@@ -253,6 +253,7 @@ impl WorkbenchService {
                     name: "AI 知识库".to_owned(),
                     root_path,
                     env,
+                    pinned: false,
                     created_at: now.clone(),
                     updated_at: now,
                 };
