@@ -187,6 +187,9 @@ pub enum ActiveModal {
     TodoEditor {
         editing_id: Option<String>,
     },
+    TodoDetail {
+        todo_id: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

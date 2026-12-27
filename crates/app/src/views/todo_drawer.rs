@@ -76,12 +76,12 @@ pub struct TodoDrawerState {
     pub scope: TodoDrawerScope,
     pub filter: TodoStatusFilter,
     pub priority_filter: Option<TodoPriority>,
-    pub expanded_id: Option<String>,
     pub editor_project_id: Option<String>,
     pub editor_priority: TodoPriority,
     pub editor_source_session_id: Option<String>,
     pub editor_title_input: Entity<InputState>,
     pub editor_detail_input: Entity<TextareaState>,
+    pub detail_md_cache: crate::views::markdown::MarkdownTextViewCache,
 }
 
 impl TodoDrawerState {
@@ -99,12 +99,12 @@ impl TodoDrawerState {
             scope: TodoDrawerScope::All,
             filter: TodoStatusFilter::Open,
             priority_filter: None,
-            expanded_id: None,
             editor_project_id: None,
             editor_priority: TodoPriority::Medium,
             editor_source_session_id: None,
             editor_title_input,
             editor_detail_input,
+            detail_md_cache: crate::views::markdown::MarkdownTextViewCache::default(),
         }
     }
 }
@@ -137,6 +137,12 @@ impl AioApp {
             self.todo_drawer.open = false;
             cx.notify();
         }
+    }
+
+    pub fn open_todo_detail_modal(&mut self, todo_id: String, cx: &mut Context<Self>) {
+        self.modal_error = None;
+        self.active_modal = Some(ActiveModal::TodoDetail { todo_id });
+        cx.notify();
     }
 
     pub fn open_new_todo_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -328,7 +334,7 @@ impl AioApp {
                     source_session_id,
                     related_files: Vec::new(),
                 }) {
-                    Ok(created) => {
+                    Ok(_) => {
                         if !self.todo_drawer.filter.matches(TodoStatus::Backlog) {
                             self.todo_drawer.filter = TodoStatusFilter::Open;
                         }
@@ -345,9 +351,6 @@ impl AioApp {
                                 self.todo_drawer.scope = TodoDrawerScope::All;
                             }
                             _ => {}
-                        }
-                        if !detail.is_empty() {
-                            self.todo_drawer.expanded_id = Some(created.id);
                         }
                         self.close_modal(cx);
                         self.show_toast("已添加到需求池", cx);
@@ -386,7 +389,7 @@ impl AioApp {
         }
     }
 
-    fn jump_to_todo_session(
+    pub(crate) fn jump_to_todo_session(
         &mut self,
         session_id: String,
         window: &mut Window,
@@ -407,7 +410,7 @@ impl AioApp {
 
     /// Creates a new Agent session pre-filled with the To-Do item's structured context,
     /// links `linked_session_id`, and transitions the item to `InProgress`.
-    fn start_todo_in_session(
+    pub(crate) fn start_todo_in_session(
         &mut self,
         todo_id: String,
         window: &mut Window,
@@ -992,7 +995,6 @@ impl AioApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_done = item.status == TodoStatus::Done;
-        let is_expanded = self.todo_drawer.expanded_id.as_deref() == Some(item.id.as_str());
         let (prio_col, prio_label) = priority_visual(item.priority);
         let proj_name = if show_project_badge {
             item.project_id
@@ -1011,92 +1013,84 @@ impl AioApp {
 
         let id_toggle = item.id.clone();
         let next_status = item.status.toggle_done();
-        let id_expand = item.id.clone();
-        let id_start = item.id.clone();
-        let id_delete = item.id.clone();
-        let item_for_edit = item.clone();
+        let id_open = item.id.clone();
+        let card_group = SharedString::from(format!("todo-card-grp-{}", item.id));
+        let file_count = item.related_files.len();
 
         div()
             .id(SharedString::from(format!("todo-card-{}", item.id)))
+            .group(card_group.clone())
             .w_full()
             .px_3()
             .py_2p5()
             .rounded(px(RADIUS_LG))
             .bg(c(BG_CARD))
             .border_1()
-            .border_color(c(if is_expanded {
-                BORDER_STRONG
-            } else {
-                BORDER_SUBTLE
-            }))
+            .border_color(c(BORDER_SUBTLE))
             .shadow(surface_shadow())
             .hover(|s| s.border_color(c(BORDER_STRONG)))
             .flex()
-            .flex_col()
-            .gap_1p5()
+            .items_start()
+            .gap_2()
             .child(
                 div()
+                    .id(SharedString::from(format!("todo-check-{}", item.id)))
+                    .mt(px(2.0))
+                    .size(px(16.0))
+                    .flex_shrink_0()
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(c(if is_done {
+                        ACCENT_GREEN
+                    } else {
+                        BORDER_STRONG
+                    }))
+                    .bg(c(if is_done { ACCENT_GREEN } else { BG_INPUT }))
+                    .cursor_pointer()
                     .flex()
-                    .items_start()
-                    .gap_2()
+                    .items_center()
+                    .justify_center()
+                    .tooltip(tip(if is_done {
+                        "重新打开"
+                    } else {
+                        "标记已完成"
+                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let _ = this.service.update_todo(
+                            &id_toggle,
+                            TodoPatch {
+                                status: Some(next_status),
+                                ..Default::default()
+                            },
+                        );
+                        cx.notify();
+                    }))
+                    .when(is_done, |d| {
+                        d.child(icon(IconName::Check, 11.0).text_color(c(CTA_FG)))
+                    }),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("todo-body-{}", item.id)))
+                    .flex_1()
+                    .min_w_0()
+                    .cursor_pointer()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_todo_detail_modal(id_open.clone(), cx);
+                    }))
                     .child(
                         div()
-                            .id(SharedString::from(format!("todo-check-{}", item.id)))
-                            .mt(px(2.0))
-                            .size(px(16.0))
-                            .flex_shrink_0()
-                            .rounded(px(4.0))
-                            .border_1()
-                            .border_color(c(if is_done {
-                                ACCENT_GREEN
-                            } else {
-                                BORDER_STRONG
-                            }))
-                            .bg(c(if is_done { ACCENT_GREEN } else { BG_INPUT }))
-                            .cursor_pointer()
                             .flex()
-                            .items_center()
-                            .justify_center()
-                            .tooltip(tip(if is_done {
-                                "重新打开"
-                            } else {
-                                "标记已完成"
-                            }))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let _ = this.service.update_todo(
-                                    &id_toggle,
-                                    TodoPatch {
-                                        status: Some(next_status),
-                                        ..Default::default()
-                                    },
-                                );
-                                cx.notify();
-                            }))
-                            .when(is_done, |d| {
-                                d.child(icon(IconName::Check, 11.0).text_color(c(CTA_FG)))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("todo-body-{}", item.id)))
-                            .flex_1()
-                            .min_w_0()
-                            .cursor_pointer()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if this.todo_drawer.expanded_id.as_deref()
-                                    == Some(id_expand.as_str())
-                                {
-                                    this.todo_drawer.expanded_id = None;
-                                } else {
-                                    this.todo_drawer.expanded_id = Some(id_expand.clone());
-                                }
-                                cx.notify();
-                            }))
+                            .items_start()
+                            .justify_between()
+                            .gap_2()
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .text_size(text_caption())
                                     .line_height(lh_caption())
                                     .font_weight(FontWeight::MEDIUM)
@@ -1108,173 +1102,82 @@ impl AioApp {
                                     .when(is_done, |d| d.line_through())
                                     .child(item.title.clone()),
                             )
-                            .when(!is_expanded && !item.detail.is_empty(), |col| {
-                                let preview = item
-                                    .detail
-                                    .lines()
-                                    .map(str::trim)
-                                    .find(|line| !line.is_empty())
-                                    .unwrap_or("")
-                                    .to_owned();
-                                col.child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(text_micro())
-                                        .text_color(c(TEXT_MUTED))
-                                        .child(preview),
-                                )
-                            })
+                            .child(
+                                div()
+                                    .mt(px(2.0))
+                                    .flex_shrink_0()
+                                    .text_color(c(TEXT_MUTED))
+                                    .opacity(0.45)
+                                    .group_hover(card_group, |s| {
+                                        s.opacity(1.0).text_color(c(TEXT_PRIMARY))
+                                    })
+                                    .child(icon(IconName::ChevronRight, 13.0)),
+                            ),
+                    )
+                    .when(!item.detail.is_empty(), |col| {
+                        let preview = item
+                            .detail
+                            .lines()
+                            .map(str::trim)
+                            .find(|line| !line.is_empty())
+                            .unwrap_or("")
+                            .to_owned();
+                        col.child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(text_micro())
+                                .text_color(c(TEXT_MUTED))
+                                .child(preview),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1p5()
+                            .child(badge(item.status.label(), status_tone))
                             .child(
                                 div()
                                     .flex()
-                                    .flex_wrap()
                                     .items_center()
-                                    .gap_1p5()
-                                    .child(badge(item.status.label(), status_tone))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .text_size(text_micro())
-                                            .text_color(c(TEXT_MUTED))
-                                            .child(
-                                                div().size(px(5.5)).rounded_full().bg(c(prio_col)),
-                                            )
-                                            .child(prio_label),
-                                    )
-                                    .when_some(proj_name, |row, pname| {
-                                        row.child(
-                                            subtle_chip()
-                                                .h(px(18.0))
-                                                .px_1p5()
-                                                .text_size(text_micro())
-                                                .child(pname),
-                                        )
-                                    })
-                                    .children(item.tags.iter().take(3).map(|tag| {
-                                        subtle_chip()
-                                            .h(px(18.0))
-                                            .px_1p5()
-                                            .text_size(text_micro())
-                                            .child(format!("#{tag}"))
-                                    })),
-                            ),
-                    ),
-            )
-            .when(is_expanded, |card| {
-                card.when(!item.detail.is_empty(), |c_div| {
-                    c_div.child(
-                        div()
-                            .pl(px(24.0))
-                            .text_size(text_micro())
-                            .line_height(px(17.0))
-                            .text_color(c(TEXT_SECONDARY))
-                            .child(item.detail.clone()),
-                    )
-                })
-                .when(!item.related_files.is_empty(), |c_div| {
-                    c_div.child(
-                        div()
-                            .pl(px(24.0))
-                            .flex()
-                            .flex_wrap()
-                            .gap_1()
-                            .children(item.related_files.iter().map(|f| {
+                                    .gap_1()
+                                    .text_size(text_micro())
+                                    .text_color(c(TEXT_MUTED))
+                                    .child(div().size(px(5.5)).rounded_full().bg(c(prio_col)))
+                                    .child(prio_label),
+                            )
+                            .when_some(proj_name, |row, pname| {
+                                row.child(
+                                    subtle_chip()
+                                        .h(px(18.0))
+                                        .px_1p5()
+                                        .text_size(text_micro())
+                                        .child(pname),
+                                )
+                            })
+                            .children(item.tags.iter().take(3).map(|tag| {
                                 subtle_chip()
                                     .h(px(18.0))
                                     .px_1p5()
                                     .text_size(text_micro())
-                                    .child(f.clone())
-                            })),
-                    )
-                })
-                .child(
-                    div()
-                        .pl(px(24.0))
-                        .pt_1()
-                        .border_t_1()
-                        .border_color(c(BORDER_SUBTLE))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .when(!is_done, |row| {
-                                    let has_linked = item.linked_session_id.is_some();
-                                    row.child(
-                                        compact_button(SharedString::from(format!(
-                                            "todo-start-{}",
-                                            item.id
-                                        )))
-                                        .icon(if has_linked {
-                                            IconName::ArrowUpRight
-                                        } else {
-                                            IconName::Play
-                                        })
-                                        .label(if has_linked {
-                                            "进入会话"
-                                        } else {
-                                            "开始实现"
-                                        })
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.start_todo_in_session(
-                                                id_start.clone(),
-                                                window,
-                                                cx,
-                                            );
-                                        })),
-                                    )
-                                })
-                                .when_some(item.source_session_id.clone(), |row, src_sid| {
-                                    row.child(
-                                        compact_ghost_button(SharedString::from(format!(
-                                            "todo-src-{}",
-                                            item.id
-                                        )))
-                                        .label("原对话")
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.jump_to_todo_session(src_sid.clone(), window, cx);
-                                        })),
-                                    )
-                                }),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .child(
-                                    icon_action_trigger(
-                                        SharedString::from(format!("todo-edit-btn-{}", item.id)),
-                                        false,
-                                    )
-                                    .tooltip(tip("编辑需求"))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.open_edit_todo_modal(&item_for_edit, window, cx);
-                                    }))
-                                    .child(icon(IconName::Pencil, 12.5)),
+                                    .child(format!("#{tag}"))
+                            }))
+                            .when(file_count > 0, |row| {
+                                row.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_0p5()
+                                        .text_size(text_micro())
+                                        .text_color(c(TEXT_MUTED))
+                                        .child(icon(IconName::FileText, 11.0))
+                                        .child(file_count.to_string()),
                                 )
-                                .child(
-                                    icon_action_trigger(
-                                        SharedString::from(format!("todo-del-btn-{}", item.id)),
-                                        false,
-                                    )
-                                    .tooltip(tip("删除待办"))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let _ = this.service.delete_todo(&id_delete);
-                                        cx.notify();
-                                    }))
-                                    .child(icon(IconName::Trash, 12.5)),
-                                ),
-                        ),
-                )
-            })
+                            }),
+                    ),
+            )
             .into_any_element()
     }
 }

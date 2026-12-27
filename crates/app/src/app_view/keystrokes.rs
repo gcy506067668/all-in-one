@@ -184,6 +184,20 @@ impl AioApp {
             }
             return false;
         }
+        if matches!(self.active_modal, Some(ActiveModal::TodoDetail { .. })) {
+            if keystroke.key == "escape" {
+                self.close_modal(cx);
+                return true;
+            }
+            if keystroke.key == "c"
+                && (keystroke.modifiers.control || keystroke.modifiers.platform)
+                && !keystroke.modifiers.shift
+                && self.try_copy_window_selection(window, cx)
+            {
+                return true;
+            }
+            return false;
+        }
         if matches!(self.active_modal, Some(ActiveModal::TodoEditor { .. })) {
             if keystroke.key == "escape" {
                 self.close_modal(cx);

@@ -80,6 +80,9 @@ impl AioApp {
             ActiveModal::TodoEditor { editing_id } => self
                 .render_todo_editor_modal(editing_id, cx)
                 .into_any_element(),
+            ActiveModal::TodoDetail { todo_id } => self
+                .render_todo_detail_modal(&todo_id, cx)
+                .into_any_element(),
         };
 
         let secondary_modal = if is_vault_picker {

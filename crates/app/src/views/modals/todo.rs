@@ -1,12 +1,13 @@
-use aio_workbench::TodoPriority;
+use aio_workbench::{TodoPatch, TodoPriority, TodoStatus};
 use gpui::{
-    Anchor, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder as _, px,
+    Anchor, ClipboardItem, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
     Sizable,
     button::{Button, ButtonVariants as _},
     popover::Popover,
+    text::TextView,
 };
 
 use super::{
@@ -15,14 +16,45 @@ use super::{
 };
 use crate::app_view::{AioApp, ModalErrorField};
 use crate::theme::{
-    ACCENT_AMBER, ACCENT_BLUE, ACCENT_RED, BG_INPUT, BG_PANEL, BORDER_SUBTLE, IconName, ModalSize,
-    RADIUS_LG, RADIUS_MD, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, c, compact_button, icon,
-    primary_button, text_caption, text_micro, text_ui, tip,
+    ACCENT_AMBER, ACCENT_BLUE, ACCENT_GREEN, ACCENT_RED, BG_HOVER, BG_INPUT, BG_PANEL,
+    BORDER_STRONG, BORDER_SUBTLE, CTA_FG, IconName, ModalSize, RADIUS_LG, RADIUS_MD, RADIUS_SM,
+    TEXT_MUTED, TEXT_PRIMARY, TEXT_PROSE, TEXT_SECONDARY, TypographyExt as _,
+    apply_prose_text_view, c, compact_button, icon, primary_button, text_caption, text_micro,
+    text_ui, tip,
 };
 use crate::ui::{
     control_inset_shadow, icon_action_trigger, icon_badge_box, menu_divider, menu_item_row,
-    menu_panel,
+    menu_panel, subtle_chip, surface_card,
 };
+
+const ALL_TODO_STATUSES: [TodoStatus; 4] = [
+    TodoStatus::Backlog,
+    TodoStatus::InProgress,
+    TodoStatus::Done,
+    TodoStatus::Archived,
+];
+
+fn status_dot_color(status: TodoStatus) -> u32 {
+    match status {
+        TodoStatus::Backlog => TEXT_MUTED,
+        TodoStatus::InProgress => ACCENT_BLUE,
+        TodoStatus::Done => ACCENT_GREEN,
+        TodoStatus::Archived => TEXT_MUTED,
+    }
+}
+
+fn detail_pill_trigger(id: &'static str) -> Button {
+    Button::new(id)
+        .xsmall()
+        .ghost()
+        .h(px(26.0))
+        .px_2()
+        .rounded(px(RADIUS_MD))
+        .bg(c(BG_INPUT))
+        .border_1()
+        .border_color(c(BORDER_SUBTLE))
+        .shadow(control_inset_shadow())
+}
 
 fn modal_priority_visual(priority: TodoPriority) -> (u32, &'static str) {
     match priority {
@@ -378,5 +410,522 @@ impl AioApp {
                             ),
                     ),
             )
+    }
+
+    pub(super) fn render_todo_detail_modal(
+        &self,
+        todo_id: &str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let Some(item) = self.service.get_todo(todo_id) else {
+            return modal_shell(ModalSize::Sm.width_px())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(self.render_modal_header("需求详情", None, "modal-close-todo-missing", cx))
+                .child(
+                    div()
+                        .p_5()
+                        .text_size(text_caption())
+                        .text_color(c(TEXT_MUTED))
+                        .child("该需求记录已不存在。"),
+                )
+                .into_any_element();
+        };
+
+        let is_done = item.status == TodoStatus::Done;
+        let has_linked = item.linked_session_id.is_some();
+        let (prio_dot, prio_label) = modal_priority_visual(item.priority);
+        let proj_name = item
+            .project_id
+            .as_deref()
+            .and_then(|pid| self.service.get_project(pid))
+            .map(|p| p.name);
+
+        let id_toggle = item.id.clone();
+        let next_status = item.status.toggle_done();
+        let id_delete = item.id.clone();
+        let id_start = item.id.clone();
+        let id_reopen = item.id.clone();
+        let item_for_edit = item.clone();
+
+        // Status switcher popover
+        let current_status = item.status;
+        let id_for_status = item.id.clone();
+        let app_for_status = cx.entity().downgrade();
+        let status_dropdown = Popover::new("todo-detail-status-popover")
+            .anchor(Anchor::TopLeft)
+            .appearance(false)
+            .trigger(
+                detail_pill_trigger("todo-detail-status-trigger")
+                    .tooltip("切换需求状态")
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .text_size(text_micro())
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(c(TEXT_PRIMARY))
+                            .child(
+                                div()
+                                    .size(px(6.0))
+                                    .rounded_full()
+                                    .bg(c(status_dot_color(current_status))),
+                            )
+                            .child(current_status.label())
+                            .child(icon(IconName::ChevronDown, 10.5).text_color(c(TEXT_MUTED))),
+                    ),
+            )
+            .content(move |_, _, cx| {
+                let pop = cx.entity();
+                menu_panel().w(px(140.0)).children(
+                    ALL_TODO_STATUSES.into_iter().map(|st| {
+                        let selected = st == current_status;
+                        let p = pop.clone();
+                        let app = app_for_status.clone();
+                        let tid = id_for_status.clone();
+                        menu_item_row(
+                            SharedString::from(format!("todo-detail-st-{st:?}")),
+                            selected,
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .size(px(6.0))
+                                        .rounded_full()
+                                        .bg(c(status_dot_color(st))),
+                                )
+                                .child(st.label()),
+                        )
+                        .when(selected, |row| {
+                            row.child(icon(IconName::Check, 12.5).text_color(c(ACCENT_BLUE)))
+                        })
+                        .on_click(move |_, window, cx| {
+                            p.update(cx, |s, cx| s.dismiss(window, cx));
+                            let _ = app.update(cx, |this, cx| {
+                                let _ = this.service.update_todo(
+                                    &tid,
+                                    TodoPatch {
+                                        status: Some(st),
+                                        ..Default::default()
+                                    },
+                                );
+                                cx.notify();
+                            });
+                        })
+                    }),
+                )
+            });
+
+        // Priority switcher popover
+        let current_prio = item.priority;
+        let id_for_prio = item.id.clone();
+        let app_for_prio = cx.entity().downgrade();
+        let prio_dropdown = Popover::new("todo-detail-priority-popover")
+            .anchor(Anchor::TopLeft)
+            .appearance(false)
+            .trigger(
+                detail_pill_trigger("todo-detail-priority-trigger")
+                    .tooltip("修改优先级")
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .text_size(text_micro())
+                            .text_color(c(TEXT_SECONDARY))
+                            .child(div().size(px(6.0)).rounded_full().bg(c(prio_dot)))
+                            .child(prio_label)
+                            .child(icon(IconName::ChevronDown, 10.5).text_color(c(TEXT_MUTED))),
+                    ),
+            )
+            .content(move |_, _, cx| {
+                let pop = cx.entity();
+                menu_panel().w(px(148.0)).children(
+                    TodoPriority::ALL.into_iter().map(|prio| {
+                        let selected = prio == current_prio;
+                        let (dot, label) = modal_priority_visual(prio);
+                        let p = pop.clone();
+                        let app = app_for_prio.clone();
+                        let tid = id_for_prio.clone();
+                        menu_item_row(
+                            SharedString::from(format!("todo-detail-prio-{prio:?}")),
+                            selected,
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(div().size(px(6.5)).rounded_full().bg(c(dot)))
+                                .child(label),
+                        )
+                        .when(selected, |row| {
+                            row.child(icon(IconName::Check, 12.5).text_color(c(ACCENT_BLUE)))
+                        })
+                        .on_click(move |_, window, cx| {
+                            p.update(cx, |s, cx| s.dismiss(window, cx));
+                            let _ = app.update(cx, |this, cx| {
+                                let _ = this.service.update_todo(
+                                    &tid,
+                                    TodoPatch {
+                                        priority: Some(prio),
+                                        ..Default::default()
+                                    },
+                                );
+                                cx.notify();
+                            });
+                        })
+                    }),
+                )
+            });
+
+        let detail_view = (!item.detail.trim().is_empty()).then(|| {
+            self.todo_drawer.detail_md_cache.get_or_update(
+                &format!("todo-detail-{}", item.id),
+                &item.detail,
+                cx,
+            )
+        });
+
+        let updated_hint = chrono::DateTime::parse_from_rfc3339(&item.updated_at)
+            .ok()
+            .map(|dt| {
+                dt.with_timezone(&chrono::Local)
+                    .format("更新于 %Y-%m-%d %H:%M")
+                    .to_string()
+            });
+
+        modal_shell(ModalSize::Md.width_px())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                // Header: completion checkbox + full title + delete/close triggers
+                div()
+                    .px_5()
+                    .py_3p5()
+                    .rounded_t(px(RADIUS_LG - 1.0))
+                    .bg(c(BG_PANEL))
+                    .border_b_1()
+                    .border_color(c(BORDER_SUBTLE))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_start()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_start()
+                            .gap_2p5()
+                            .child(
+                                div()
+                                    .id("todo-detail-check")
+                                    .mt(px(3.0))
+                                    .size(px(17.0))
+                                    .flex_shrink_0()
+                                    .rounded(px(4.5))
+                                    .border_1()
+                                    .border_color(c(if is_done {
+                                        ACCENT_GREEN
+                                    } else {
+                                        BORDER_STRONG
+                                    }))
+                                    .bg(c(if is_done { ACCENT_GREEN } else { BG_INPUT }))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .tooltip(tip(if is_done {
+                                        "重新打开"
+                                    } else {
+                                        "标记已完成"
+                                    }))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let _ = this.service.update_todo(
+                                            &id_toggle,
+                                            TodoPatch {
+                                                status: Some(next_status),
+                                                ..Default::default()
+                                            },
+                                        );
+                                        cx.notify();
+                                    }))
+                                    .when(is_done, |d| {
+                                        d.child(icon(IconName::Check, 11.5).text_color(c(CTA_FG)))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(text_ui())
+                                    .line_height(px(22.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(c(if is_done {
+                                        TEXT_MUTED
+                                    } else {
+                                        TEXT_PRIMARY
+                                    }))
+                                    .when(is_done, |d| d.line_through())
+                                    .child(item.title.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                icon_action_trigger("todo-detail-delete", false)
+                                    .tooltip(tip("删除需求"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let _ = this.service.delete_todo(&id_delete);
+                                        this.close_modal(cx);
+                                        this.show_toast("已删除需求", cx);
+                                    }))
+                                    .child(icon(IconName::Trash, 13.5)),
+                            )
+                            .child(
+                                icon_action_trigger("modal-close-todo-detail", false)
+                                    .tooltip(tip("关闭 (Esc)"))
+                                    .on_click(cx.listener(|this, _, _, cx| this.close_modal(cx)))
+                                    .child(icon(IconName::X, 14.0)),
+                            ),
+                    ),
+            )
+            .child(
+                // Metadata bar: status + priority dropdowns + project & tag chips
+                div()
+                    .px_5()
+                    .py_2p5()
+                    .border_b_1()
+                    .border_color(c(BORDER_SUBTLE))
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(status_dropdown)
+                    .child(prio_dropdown)
+                    .child(
+                        subtle_chip()
+                            .h(px(26.0))
+                            .px_2()
+                            .rounded(px(RADIUS_MD))
+                            .text_size(text_micro())
+                            .child(
+                                icon(
+                                    if proj_name.is_some() {
+                                        IconName::Folder
+                                    } else {
+                                        IconName::Globe
+                                    },
+                                    11.5,
+                                )
+                                .text_color(c(TEXT_MUTED)),
+                            )
+                            .child(proj_name.unwrap_or_else(|| "全局待办".to_owned())),
+                    )
+                    .children(item.tags.iter().map(|tag| {
+                        subtle_chip()
+                            .h(px(22.0))
+                            .px_2()
+                            .text_size(text_micro())
+                            .child(format!("#{tag}"))
+                    })),
+            )
+            .child(
+                // Scrollable reading body
+                div()
+                    .id("todo-detail-scroll")
+                    .max_h(px(460.0))
+                    .overflow_y_scroll()
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(match detail_view {
+                        Some(tv_state) => surface_card()
+                            .px_4()
+                            .py_3p5()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .typo_body()
+                                    .text_color(c(TEXT_PROSE))
+                                    .child(apply_prose_text_view(TextView::new(&tv_state)).selectable(true)),
+                            )
+                            .into_any_element(),
+                        None => div()
+                            .px_4()
+                            .py_5()
+                            .rounded(px(RADIUS_MD))
+                            .bg(c(BG_INPUT))
+                            .border_1()
+                            .border_color(c(BORDER_SUBTLE))
+                            .text_size(text_caption())
+                            .text_color(c(TEXT_MUTED))
+                            .child("暂无详细描述，点击下方「编辑」可补充背景说明或验收标准。")
+                            .into_any_element(),
+                    })
+                    .when(!item.related_files.is_empty(), |body| {
+                        let count = item.related_files.len();
+                        body.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .text_size(text_caption())
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(c(TEXT_SECONDARY))
+                                        .child(icon(IconName::FileText, 12.5).text_color(c(TEXT_MUTED)))
+                                        .child(format!("关联文件 ({count})")),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap_1p5()
+                                        .children(item.related_files.iter().enumerate().map(
+                                            |(i, path)| {
+                                                let copy_path = path.clone();
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "todo-detail-file-{i}"
+                                                    )))
+                                                    .px_2()
+                                                    .py_1()
+                                                    .rounded(px(RADIUS_SM))
+                                                    .bg(c(BG_INPUT))
+                                                    .border_1()
+                                                    .border_color(c(BORDER_SUBTLE))
+                                                    .cursor_pointer()
+                                                    .hover(|s| {
+                                                        s.bg(c(BG_HOVER))
+                                                            .border_color(c(BORDER_STRONG))
+                                                            .text_color(c(TEXT_PRIMARY))
+                                                    })
+                                                    .tooltip(tip("点击复制文件路径"))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.write_to_clipboard(
+                                                            ClipboardItem::new_string(
+                                                                copy_path.clone(),
+                                                            ),
+                                                        );
+                                                        this.show_toast("已复制文件路径", cx);
+                                                    }))
+                                                    .font_family("JetBrains Mono")
+                                                    .text_size(text_micro())
+                                                    .text_color(c(TEXT_SECONDARY))
+                                                    .child(path.clone())
+                                            },
+                                        )),
+                                ),
+                        )
+                    }),
+            )
+            .child(
+                modal_footer()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .when_some(item.source_session_id.clone(), |row, src_sid| {
+                                row.child(
+                                    compact_button("todo-detail-source-session")
+                                        .h(px(30.0))
+                                        .icon(IconName::MessageSquare)
+                                        .label("查看原对话")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.close_modal(cx);
+                                            this.jump_to_todo_session(src_sid.clone(), window, cx);
+                                        })),
+                                )
+                            })
+                            .when_some(updated_hint, |row, hint| {
+                                row.child(
+                                    div()
+                                        .text_size(text_micro())
+                                        .text_color(c(TEXT_MUTED))
+                                        .child(hint),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                compact_button("todo-detail-edit")
+                                    .h(px(32.0))
+                                    .px_3()
+                                    .icon(IconName::Pencil)
+                                    .label("编辑")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_edit_todo_modal(&item_for_edit, window, cx);
+                                    })),
+                            )
+                            .when(!is_done, |row| {
+                                row.child(
+                                    primary_button("todo-detail-start")
+                                        .h(px(32.0))
+                                        .px_3p5()
+                                        .icon(if has_linked {
+                                            IconName::ArrowUpRight
+                                        } else {
+                                            IconName::Play
+                                        })
+                                        .label(if has_linked {
+                                            "进入实现会话"
+                                        } else {
+                                            "开始实现"
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.close_modal(cx);
+                                            this.start_todo_in_session(
+                                                id_start.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            })
+                            .when(is_done, |row| {
+                                row.child(
+                                    compact_button("todo-detail-reopen")
+                                        .h(px(32.0))
+                                        .px_3()
+                                        .label("重新打开")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let _ = this.service.update_todo(
+                                                &id_reopen,
+                                                TodoPatch {
+                                                    status: Some(TodoStatus::Backlog),
+                                                    ..Default::default()
+                                                },
+                                            );
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
+                    ),
+            )
+            .into_any_element()
     }
 }
