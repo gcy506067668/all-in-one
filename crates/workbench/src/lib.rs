@@ -40,6 +40,7 @@ pub use service::{
 };
 pub use todo::{
     NewTodoInput, TodoItem, TodoPatch, TodoPriority, TodoStatus, build_todo_session_prompt,
+    build_todos_session_prompt,
 };
 pub use vault::{
     VaultEntry, VaultEntryDraft, VaultEntryKind, VaultEnv, VaultSecretField, VaultSecretPayload,

@@ -432,7 +432,10 @@ impl AioApp {
         };
 
         let is_done = item.status == TodoStatus::Done;
-        let has_linked = item.linked_session_id.is_some();
+        let linked_sid = item
+            .linked_session_id
+            .clone()
+            .filter(|sid| self.service.session_record(sid).is_some());
         let (prio_dot, prio_label) = modal_priority_visual(item.priority);
         let proj_name = item
             .project_id
@@ -443,7 +446,8 @@ impl AioApp {
         let id_toggle = item.id.clone();
         let next_status = item.status.toggle_done();
         let id_delete = item.id.clone();
-        let id_start = item.id.clone();
+        let id_dispatch = item.id.clone();
+        let item_project_id = item.project_id.clone();
         let id_reopen = item.id.clone();
         let item_for_edit = item.clone();
 
@@ -587,6 +591,44 @@ impl AioApp {
             self.todo_drawer.detail_md_cache.get_or_update(
                 &format!("todo-detail-{}", item.id),
                 &item.detail,
+                cx,
+            )
+        });
+
+        let dispatch_popover = (!is_done).then(|| {
+            let trigger = if linked_sid.is_some() {
+                compact_button("todo-detail-dispatch-trigger")
+                    .h(px(32.0))
+                    .px_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(icon(IconName::Play, 12.0))
+                            .child("派发到会话")
+                            .child(icon(IconName::ChevronDown, 11.5).text_color(c(TEXT_MUTED))),
+                    )
+            } else {
+                primary_button("todo-detail-dispatch-trigger")
+                    .h(px(32.0))
+                    .px_3p5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(icon(IconName::Play, 12.0))
+                            .child("派发到会话")
+                            .child(icon(IconName::ChevronDown, 11.5)),
+                    )
+            };
+            self.render_todo_dispatch_popover(
+                "todo-detail-dispatch-popover",
+                Anchor::BottomRight,
+                trigger,
+                vec![id_dispatch],
+                item_project_id,
                 cx,
             )
         });
@@ -923,28 +965,17 @@ impl AioApp {
                                         this.open_edit_todo_modal(&item_for_edit, window, cx);
                                     })),
                             )
-                            .when(!is_done, |row| {
+                            .when_some(dispatch_popover, |row, pop| row.child(pop))
+                            .when_some(linked_sid, |row, sid| {
                                 row.child(
-                                    primary_button("todo-detail-start")
+                                    primary_button("todo-detail-enter-linked")
                                         .h(px(32.0))
                                         .px_3p5()
-                                        .icon(if has_linked {
-                                            IconName::ArrowUpRight
-                                        } else {
-                                            IconName::Play
-                                        })
-                                        .label(if has_linked {
-                                            "进入实现会话"
-                                        } else {
-                                            "开始实现"
-                                        })
+                                        .icon(IconName::ArrowUpRight)
+                                        .label("进入实现会话")
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.close_modal(cx);
-                                            this.start_todo_in_session(
-                                                id_start.clone(),
-                                                window,
-                                                cx,
-                                            );
+                                            this.jump_to_todo_session(sid.clone(), window, cx);
                                         })),
                                 )
                             })

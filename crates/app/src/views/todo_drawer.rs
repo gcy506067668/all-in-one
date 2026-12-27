@@ -5,11 +5,12 @@
 //! the top navigation bar. Automatically reflects items created by Agents via the scoped
 //! `aio_todo_*` MCP tools.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use aio_workbench::{
     BOT_PROJECT_ID, NewTodoInput, PromptDelivery, PromptDispatchOutcome, SessionWorkdirSpec,
-    TimelineItem, TodoItem, TodoPatch, TodoPriority, TodoStatus, build_todo_session_prompt,
+    TimelineItem, TodoItem, TodoPatch, TodoPriority, TodoStatus, build_todos_session_prompt,
     is_internal_project_id,
 };
 use gpui::{
@@ -28,7 +29,7 @@ use crate::app_view::{ActiveModal, AioApp, DomainTab, ModalError, ModalErrorFiel
 use crate::theme::*;
 use crate::ui::{
     BadgeTone, badge, control_inset_shadow, icon_action_trigger, menu_divider, menu_item_row,
-    menu_panel, subtle_chip, surface_shadow,
+    menu_panel, menu_section_header, subtle_chip, surface_shadow,
 };
 use crate::views::agent_stage::TimelineSlot;
 
@@ -76,6 +77,8 @@ pub struct TodoDrawerState {
     pub scope: TodoDrawerScope,
     pub filter: TodoStatusFilter,
     pub priority_filter: Option<TodoPriority>,
+    pub batch_mode: bool,
+    pub selected_ids: HashSet<String>,
     pub editor_project_id: Option<String>,
     pub editor_priority: TodoPriority,
     pub editor_source_session_id: Option<String>,
@@ -99,6 +102,8 @@ impl TodoDrawerState {
             scope: TodoDrawerScope::All,
             filter: TodoStatusFilter::Open,
             priority_filter: None,
+            batch_mode: false,
+            selected_ids: HashSet::new(),
             editor_project_id: None,
             editor_priority: TodoPriority::Medium,
             editor_source_session_id: None,
@@ -106,6 +111,11 @@ impl TodoDrawerState {
             editor_detail_input,
             detail_md_cache: crate::views::markdown::MarkdownTextViewCache::default(),
         }
+    }
+
+    pub fn clear_batch_selection(&mut self) {
+        self.batch_mode = false;
+        self.selected_ids.clear();
     }
 }
 
@@ -135,6 +145,7 @@ impl AioApp {
     pub fn close_todo_drawer(&mut self, cx: &mut Context<Self>) {
         if self.todo_drawer.open {
             self.todo_drawer.open = false;
+            self.todo_drawer.clear_batch_selection();
             cx.notify();
         }
     }
@@ -408,28 +419,109 @@ impl AioApp {
         cx.notify();
     }
 
-    /// Creates a new Agent session pre-filled with the To-Do item's structured context,
-    /// links `linked_session_id`, and transitions the item to `InProgress`.
-    pub(crate) fn start_todo_in_session(
+    /// Dispatches one or multiple To-Do items into an existing Agent session's composer,
+    /// preserving any unsent draft, linking `linked_session_id`, and advancing `Backlog` items
+    /// to `InProgress`.
+    pub(crate) fn dispatch_todos_to_existing_session(
         &mut self,
-        todo_id: String,
+        todo_ids: Vec<String>,
+        target_session_id: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(item) = self.service.get_todo(&todo_id) else {
-            self.show_toast("待办已不存在", cx);
+        let Some(rec) = self.service.session_record(&target_session_id) else {
+            self.show_toast("目标会话已不存在", cx);
             return;
         };
-        if let Some(linked_sid) = item.linked_session_id.clone()
-            && self.service.session_record(&linked_sid).is_some()
-        {
-            self.jump_to_todo_session(linked_sid, window, cx);
+        let items: Vec<TodoItem> = todo_ids
+            .iter()
+            .filter_map(|id| self.service.get_todo(id))
+            .collect();
+        if items.is_empty() {
+            self.show_toast("未找到可派发的需求", cx);
             return;
         }
-        let project_id = item
-            .project_id
-            .clone()
-            .filter(|pid| self.service.get_project(pid).is_some())
+        let prompt = build_todos_session_prompt(&items);
+        let count = items.len();
+        for item in &items {
+            let next_status = (item.status == TodoStatus::Backlog).then_some(TodoStatus::InProgress);
+            let _ = self.service.update_todo(
+                &item.id,
+                TodoPatch {
+                    status: next_status,
+                    linked_session_id: Some(Some(rec.id.clone())),
+                    ..Default::default()
+                },
+            );
+        }
+
+        self.close_modal(cx);
+        self.todo_drawer.clear_batch_selection();
+        if self.domain == DomainTab::Ssh {
+            self.hosts.update(cx, |v, _| v.on_leave_domain());
+        }
+        self.domain = DomainTab::Agent;
+        if !is_internal_project_id(&rec.project_id) {
+            self.selected_project_id = Some(rec.project_id.clone());
+            self.expanded_projects.insert(rec.project_id.clone());
+        }
+        self.close_terminal_dock(cx);
+        self.set_selected_session_id(Some(rec.id.clone()), cx);
+        self.main_slot.input.update(cx, |st, cx| {
+            let existing = st.value().trim().to_owned();
+            let merged = if existing.is_empty() {
+                prompt
+            } else {
+                format!("{existing}\n\n{prompt}")
+            };
+            st.set_value(merged, window, cx);
+            st.focus(window, cx);
+        });
+        self.refresh_current_agent(false);
+        self.save_ui_prefs();
+        self.refresh_changed_files(cx);
+        let msg = if count == 1 {
+            format!("已将需求填入会话「{}」输入框，按 Enter 即可发送", rec.title)
+        } else {
+            format!(
+                "已将 {count} 项需求填入会话「{}」输入框，按 Enter 即可发送",
+                rec.title
+            )
+        };
+        self.show_toast(msg, cx);
+        cx.notify();
+    }
+
+    /// Creates a new Agent session pre-filled with one or multiple To-Do items' structured
+    /// context, links `linked_session_id` on every dispatched item, and advances `Backlog`
+    /// items to `InProgress`.
+    pub(crate) fn start_todos_in_new_session(
+        &mut self,
+        todo_ids: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let items: Vec<TodoItem> = todo_ids
+            .iter()
+            .filter_map(|id| self.service.get_todo(id))
+            .collect();
+        if items.is_empty() {
+            self.show_toast("未找到可派发的需求", cx);
+            return;
+        }
+        let project_id = items
+            .iter()
+            .find_map(|item| {
+                item.project_id
+                    .clone()
+                    .filter(|pid| self.service.get_project(pid).is_some())
+            })
+            .or_else(|| match &self.todo_drawer.scope {
+                TodoDrawerScope::Project(pid) if self.service.get_project(pid).is_some() => {
+                    Some(pid.clone())
+                }
+                _ => None,
+            })
             .or_else(|| self.active_non_internal_project_id())
             .or_else(|| self.service.list_projects().into_iter().next().map(|p| p.id));
         let Some(project_id) = project_id else {
@@ -441,12 +533,25 @@ impl AioApp {
             return;
         }
         self.creating_session = true;
+        self.close_modal(cx);
+        self.todo_drawer.clear_batch_selection();
         cx.notify();
 
         let svc = Arc::clone(&self.service);
         let kind = self.session_agent;
-        let title = Some(item.title.clone());
-        let prefill_prompt = build_todo_session_prompt(&item);
+        let count = items.len();
+        let title = if count == 1 {
+            Some(items[0].title.clone())
+        } else {
+            Some(format!(
+                "{} 等 {count} 项需求",
+                truncate_chars(&items[0].title, 18)
+            ))
+        };
+        let prefill_prompt = build_todos_session_prompt(&items);
+        let dispatch_ids: Vec<(String, TodoStatus)> =
+            items.iter().map(|i| (i.id.clone(), i.status)).collect();
+
         cx.spawn_in(window, async move |this, cx| {
             let rt = svc.runtime().clone();
             let pid_inner = project_id.clone();
@@ -471,15 +576,18 @@ impl AioApp {
                 app.creating_session = false;
                 match outcome {
                     Ok(Ok(rec)) => {
-                        let _ = app.service.update_todo(
-                            &todo_id,
-                            TodoPatch {
-                                status: Some(TodoStatus::InProgress),
-                                linked_session_id: Some(Some(rec.id.clone())),
-                                project_id: Some(Some(project_id.clone())),
-                                ..Default::default()
-                            },
-                        );
+                        for (tid, st) in &dispatch_ids {
+                            let next_status =
+                                (*st == TodoStatus::Backlog).then_some(TodoStatus::InProgress);
+                            let _ = app.service.update_todo(
+                                tid,
+                                TodoPatch {
+                                    status: next_status,
+                                    linked_session_id: Some(Some(rec.id.clone())),
+                                    ..Default::default()
+                                },
+                            );
+                        }
                         if app.domain == DomainTab::Ssh {
                             app.hosts.update(cx, |v, _| v.on_leave_domain());
                         }
@@ -495,7 +603,12 @@ impl AioApp {
                         app.refresh_current_agent(false);
                         app.save_ui_prefs();
                         app.refresh_changed_files(cx);
-                        app.show_toast("已创建实现会话并预填待办上下文，按 Enter 即可发送", cx);
+                        let msg = if count == 1 {
+                            "已新开实现会话并预填需求上下文，按 Enter 即可发送".to_owned()
+                        } else {
+                            format!("已新开实现会话并预填 {count} 项需求上下文，按 Enter 即可发送")
+                        };
+                        app.show_toast(msg, cx);
                     }
                     Ok(Err(err)) => {
                         app.show_toast(format!("创建实现会话失败：{err}"), cx);
@@ -508,6 +621,273 @@ impl AioApp {
             });
         })
         .detach();
+    }
+
+    /// Shared session-picker Popover for dispatching 1 or N To-Do items to either an
+    /// existing non-archived session or a newly created session.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_todo_dispatch_popover(
+        &self,
+        popover_id: &'static str,
+        anchor: Anchor,
+        trigger: Button,
+        todo_ids: Vec<String>,
+        preferred_project_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let count = todo_ids.len();
+        let app_weak = cx.entity().downgrade();
+        let preferred_pid = preferred_project_id.or_else(|| self.active_non_internal_project_id());
+        let active_sid = self.selected_session_id.clone();
+
+        Popover::new(popover_id)
+            .anchor(anchor)
+            .appearance(false)
+            .trigger(trigger)
+            .content(move |_, _, cx| {
+                let pop = cx.entity();
+                let Some(app_ent) = app_weak.upgrade() else {
+                    return menu_panel().w(px(300.0));
+                };
+                let (matching, others) = {
+                    let app = app_ent.read(cx);
+                    let projects = app.service.list_projects();
+                    let proj_names: HashMap<String, String> =
+                        projects.into_iter().map(|p| (p.id, p.name)).collect();
+                    let all_sessions: Vec<_> = app
+                        .service
+                        .list_sessions(None)
+                        .into_iter()
+                        .filter(|s| !s.archived && !is_internal_project_id(&s.project_id))
+                        .map(|s| {
+                            let proj_name = proj_names
+                                .get(&s.project_id)
+                                .cloned()
+                                .unwrap_or_default();
+                            let matches = preferred_pid.as_deref() == Some(s.project_id.as_str());
+                            let is_active = active_sid.as_deref() == Some(s.id.as_str());
+                            (s, proj_name, matches, is_active)
+                        })
+                        .collect();
+                    all_sessions
+                        .into_iter()
+                        .partition::<Vec<_>, _>(|(_, _, m, _)| *m)
+                };
+
+                let render_group =
+                    |group_label: &'static str,
+                     rows_data: &[(aio_workbench::SessionRecord, String, bool, bool)]| {
+                        let rows: Vec<_> = rows_data
+                            .iter()
+                            .map(|(sess, proj_name, _, is_active)| {
+                                let p = pop.clone();
+                                let app = app_weak.clone();
+                                let ids = todo_ids.clone();
+                                let sid = sess.id.clone();
+                                let subtitle = if proj_name.is_empty() {
+                                    sess.agent_kind.name().to_owned()
+                                } else {
+                                    format!("{proj_name} · {}", sess.agent_kind.name())
+                                };
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "{popover_id}-sess-{}",
+                                        sess.id
+                                    )))
+                                    .w_full()
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .rounded(px(RADIUS_MD))
+                                    .cursor_pointer()
+                                    .bg(if *is_active {
+                                        c(BG_ACTIVE)
+                                    } else {
+                                        gpui::transparent_black()
+                                    })
+                                    .hover(|s| s.bg(c(BG_HOVER)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .on_click(move |_, window, cx| {
+                                        p.update(cx, |st, cx| st.dismiss(window, cx));
+                                        let ids_click = ids.clone();
+                                        let sid_click = sid.clone();
+                                        let _ = app.update(cx, |this, cx| {
+                                            this.dispatch_todos_to_existing_session(
+                                                ids_click, sid_click, window, cx,
+                                            );
+                                        });
+                                    })
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .size(px(6.5))
+                                                    .rounded_full()
+                                                    .bg(status_color(sess.status)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .child(
+                                                        div()
+                                                            .truncate()
+                                                            .text_size(text_caption())
+                                                            .line_height(lh_caption())
+                                                            .font_weight(if *is_active {
+                                                                FontWeight::SEMIBOLD
+                                                            } else {
+                                                                FontWeight::NORMAL
+                                                            })
+                                                            .text_color(c(TEXT_PRIMARY))
+                                                            .child(sess.title.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .truncate()
+                                                            .text_size(text_micro())
+                                                            .text_color(c(TEXT_MUTED))
+                                                            .child(subtitle),
+                                                    ),
+                                            ),
+                                    )
+                                    .when(*is_active, |row| {
+                                        row.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px_1p5()
+                                                .py(px(1.0))
+                                                .rounded(px(4.0))
+                                                .bg(c(ACCENT_BLUE_BG))
+                                                .text_size(text_micro())
+                                                .text_color(c(ACCENT_BLUE))
+                                                .child("当前"),
+                                        )
+                                    })
+                            })
+                            .collect();
+
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(menu_section_header(group_label, None))
+                            .children(rows)
+                    };
+
+                let empty = matching.is_empty() && others.is_empty();
+                let pop_new = pop.clone();
+                let app_new = app_weak.clone();
+                let ids_new = todo_ids.clone();
+
+                menu_panel()
+                    .w(px(308.0))
+                    .child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .text_size(text_caption())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c(TEXT_PRIMARY))
+                                    .child(icon(IconName::Inbox, 12.0).text_color(c(ACCENT_BLUE)))
+                                    .child(if count == 1 {
+                                        "派发该需求".to_owned()
+                                    } else {
+                                        format!("派发 {count} 项需求")
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(text_micro())
+                                    .text_color(c(TEXT_MUTED))
+                                    .child("选择目标会话"),
+                            ),
+                    )
+                    .child(menu_divider())
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("{popover_id}-list")))
+                            .max_h(px(260.0))
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .when(!matching.is_empty(), |d| {
+                                d.child(render_group("当前项目会话", &matching))
+                            })
+                            .when(!others.is_empty(), |d| {
+                                d.child(render_group(
+                                    if matching.is_empty() {
+                                        "现存会话"
+                                    } else {
+                                        "其他项目会话"
+                                    },
+                                    &others,
+                                ))
+                            })
+                            .when(empty, |d| {
+                                d.child(
+                                    div()
+                                        .px_2p5()
+                                        .py_3()
+                                        .text_size(text_caption())
+                                        .text_color(c(TEXT_MUTED))
+                                        .child("暂无现存会话，可直接点击下方新开"),
+                                )
+                            }),
+                    )
+                    .child(menu_divider())
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("{popover_id}-new-session")))
+                            .w_full()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(px(RADIUS_MD))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(c(BG_HOVER)))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_size(text_caption())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c(ACCENT_BLUE))
+                            .on_click(move |_, window, cx| {
+                                pop_new.update(cx, |st, cx| st.dismiss(window, cx));
+                                let ids_click = ids_new.clone();
+                                let _ = app_new.update(cx, |this, cx| {
+                                    this.start_todos_in_new_session(ids_click, window, cx);
+                                });
+                            })
+                            .child(icon(IconName::Plus, 12.5).text_color(c(ACCENT_BLUE)))
+                            .child(if count == 1 {
+                                "新开会话实现".to_owned()
+                            } else {
+                                format!("新开会话并导入 {count} 项需求")
+                            }),
+                    )
+            })
+            .into_any_element()
     }
 
     pub fn render_todo_drawer(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
@@ -813,6 +1193,16 @@ impl AioApp {
                     }))
             });
 
+        let batch_mode = self.todo_drawer.batch_mode;
+        let visible_ids: Vec<String> = items.iter().map(|i| i.id.clone()).collect();
+        let selected_ordered_ids: Vec<String> = visible_ids
+            .iter()
+            .filter(|id| self.todo_drawer.selected_ids.contains(*id))
+            .cloned()
+            .collect();
+        let selected_count = selected_ordered_ids.len();
+        let all_visible_selected = !visible_ids.is_empty() && selected_count == visible_ids.len();
+
         let filter_bar = div()
             .px_3p5()
             .py_2()
@@ -862,7 +1252,168 @@ impl AioApp {
                             .child(f.label())
                     })),
             )
-            .child(prio_filter_dropdown);
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(prio_filter_dropdown)
+                    .child(
+                        div()
+                            .id("todo-batch-mode-toggle")
+                            .h(px(24.0))
+                            .px_2()
+                            .rounded(px(RADIUS_SM))
+                            .bg(c(if batch_mode { BG_ACTIVE } else { BG_INPUT }))
+                            .border_1()
+                            .border_color(c(if batch_mode {
+                                ACCENT_BLUE
+                            } else {
+                                BORDER_SUBTLE
+                            }))
+                            .shadow(control_inset_shadow())
+                            .cursor_pointer()
+                            .hover(|s| {
+                                s.bg(c(BG_HOVER))
+                                    .border_color(c(if batch_mode {
+                                        ACCENT_BLUE
+                                    } else {
+                                        BORDER_STRONG
+                                    }))
+                            })
+                            .flex()
+                            .items_center()
+                            .text_size(text_micro())
+                            .font_weight(if batch_mode {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(c(if batch_mode {
+                                ACCENT_BLUE
+                            } else {
+                                TEXT_SECONDARY
+                            }))
+                            .tooltip(tip(if batch_mode {
+                                "退出多选模式"
+                            } else {
+                                "多选需求并批量派发到现存或新建会话"
+                            }))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.todo_drawer.batch_mode {
+                                    this.todo_drawer.clear_batch_selection();
+                                } else {
+                                    this.todo_drawer.batch_mode = true;
+                                }
+                                cx.notify();
+                            }))
+                            .child(if batch_mode { "取消" } else { "多选" }),
+                    ),
+            );
+
+        let batch_preferred_pid = selected_ordered_ids
+            .iter()
+            .find_map(|id| self.service.get_todo(id).and_then(|t| t.project_id))
+            .or_else(|| match &self.todo_drawer.scope {
+                TodoDrawerScope::Project(pid) => Some(pid.clone()),
+                _ => None,
+            });
+        let batch_bar = batch_mode.then(|| {
+            let visible_for_toggle = visible_ids.clone();
+            let dispatch_control = if selected_count > 0 {
+                let trigger = primary_button("todo-batch-dispatch-trigger")
+                    .h(px(28.0))
+                    .px_2p5()
+                    .rounded(px(RADIUS_MD))
+                    .text_size(text_micro())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(icon(IconName::Play, 11.0))
+                            .child(format!("派发 ({selected_count})"))
+                            .child(icon(IconName::ChevronDown, 11.0)),
+                    );
+                self.render_todo_dispatch_popover(
+                    "todo-batch-dispatch-popover",
+                    Anchor::BottomRight,
+                    trigger,
+                    selected_ordered_ids.clone(),
+                    batch_preferred_pid.clone(),
+                    cx,
+                )
+            } else {
+                div()
+                    .h(px(28.0))
+                    .px_2p5()
+                    .rounded(px(RADIUS_MD))
+                    .bg(c(BG_INPUT))
+                    .border_1()
+                    .border_color(c(BORDER_SUBTLE))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .text_size(text_micro())
+                    .text_color(c(TEXT_MUTED))
+                    .child("请选择需求")
+                    .into_any_element()
+            };
+
+            div()
+                .px_3p5()
+                .py_2()
+                .flex_shrink_0()
+                .bg(c(BG_PANEL))
+                .border_t_1()
+                .border_color(c(BORDER_SUBTLE))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(text_micro())
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(c(if selected_count > 0 {
+                                    TEXT_PRIMARY
+                                } else {
+                                    TEXT_MUTED
+                                }))
+                                .child(format!("已选 {selected_count} 项")),
+                        )
+                        .when(!visible_ids.is_empty(), |row| {
+                            row.child(
+                                div()
+                                    .id("todo-batch-select-all")
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(px(RADIUS_SM))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(c(BG_HOVER)).text_color(c(TEXT_PRIMARY)))
+                                    .text_size(text_micro())
+                                    .text_color(c(ACCENT_BLUE))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if all_visible_selected {
+                                            this.todo_drawer.selected_ids.clear();
+                                        } else {
+                                            for id in &visible_for_toggle {
+                                                this.todo_drawer.selected_ids.insert(id.clone());
+                                            }
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(if all_visible_selected { "清空" } else { "全选" }),
+                            )
+                        }),
+                )
+                .child(dispatch_control)
+        });
 
         let body = if items.is_empty() {
             div()
@@ -928,7 +1479,8 @@ impl AioApp {
                 .flex_col()
                 .gap_2()
                 .children(items.into_iter().map(|item| {
-                    self.render_todo_card(item, show_project_badge, cx)
+                    let is_selected = self.todo_drawer.selected_ids.contains(&item.id);
+                    self.render_todo_card(item, show_project_badge, batch_mode, is_selected, cx)
                 }))
                 .into_any_element()
         };
@@ -947,7 +1499,8 @@ impl AioApp {
                     .when(resizing_this, |d| d.border_color(c(BORDER_STRONG)))
                     .child(header)
                     .child(filter_bar)
-                    .child(body),
+                    .child(body)
+                    .when_some(batch_bar, |frame, bar| frame.child(bar)),
             )
             .child(
                 div()
@@ -992,6 +1545,8 @@ impl AioApp {
         &self,
         item: TodoItem,
         show_project_badge: bool,
+        batch_mode: bool,
+        is_selected: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_done = item.status == TodoStatus::Done;
@@ -1013,9 +1568,75 @@ impl AioApp {
 
         let id_toggle = item.id.clone();
         let next_status = item.status.toggle_done();
-        let id_open = item.id.clone();
+        let id_select_chk = item.id.clone();
+        let id_body = item.id.clone();
         let card_group = SharedString::from(format!("todo-card-grp-{}", item.id));
         let file_count = item.related_files.len();
+
+        let left_box = if batch_mode {
+            div()
+                .id(SharedString::from(format!("todo-select-{}", item.id)))
+                .mt(px(2.0))
+                .size(px(16.0))
+                .flex_shrink_0()
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(c(if is_selected {
+                    ACCENT_BLUE
+                } else {
+                    BORDER_STRONG
+                }))
+                .bg(c(if is_selected { ACCENT_BLUE } else { BG_INPUT }))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !this.todo_drawer.selected_ids.remove(&id_select_chk) {
+                        this.todo_drawer.selected_ids.insert(id_select_chk.clone());
+                    }
+                    cx.notify();
+                }))
+                .when(is_selected, |d| {
+                    d.child(icon(IconName::Check, 11.0).text_color(c(CTA_FG)))
+                })
+        } else {
+            div()
+                .id(SharedString::from(format!("todo-check-{}", item.id)))
+                .mt(px(2.0))
+                .size(px(16.0))
+                .flex_shrink_0()
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(c(if is_done {
+                    ACCENT_GREEN
+                } else {
+                    BORDER_STRONG
+                }))
+                .bg(c(if is_done { ACCENT_GREEN } else { BG_INPUT }))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .tooltip(tip(if is_done {
+                    "重新打开"
+                } else {
+                    "标记已完成"
+                }))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let _ = this.service.update_todo(
+                        &id_toggle,
+                        TodoPatch {
+                            status: Some(next_status),
+                            ..Default::default()
+                        },
+                    );
+                    cx.notify();
+                }))
+                .when(is_done, |d| {
+                    d.child(icon(IconName::Check, 11.0).text_color(c(CTA_FG)))
+                })
+        };
 
         div()
             .id(SharedString::from(format!("todo-card-{}", item.id)))
@@ -1024,51 +1645,29 @@ impl AioApp {
             .px_3()
             .py_2p5()
             .rounded(px(RADIUS_LG))
-            .bg(c(BG_CARD))
+            .bg(c(if batch_mode && is_selected {
+                BG_ACTIVE
+            } else {
+                BG_CARD
+            }))
             .border_1()
-            .border_color(c(BORDER_SUBTLE))
+            .border_color(c(if batch_mode && is_selected {
+                ACCENT_BLUE
+            } else {
+                BORDER_SUBTLE
+            }))
             .shadow(surface_shadow())
-            .hover(|s| s.border_color(c(BORDER_STRONG)))
+            .hover(|s| {
+                s.border_color(c(if batch_mode && is_selected {
+                    ACCENT_BLUE
+                } else {
+                    BORDER_STRONG
+                }))
+            })
             .flex()
             .items_start()
             .gap_2()
-            .child(
-                div()
-                    .id(SharedString::from(format!("todo-check-{}", item.id)))
-                    .mt(px(2.0))
-                    .size(px(16.0))
-                    .flex_shrink_0()
-                    .rounded(px(4.0))
-                    .border_1()
-                    .border_color(c(if is_done {
-                        ACCENT_GREEN
-                    } else {
-                        BORDER_STRONG
-                    }))
-                    .bg(c(if is_done { ACCENT_GREEN } else { BG_INPUT }))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .tooltip(tip(if is_done {
-                        "重新打开"
-                    } else {
-                        "标记已完成"
-                    }))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let _ = this.service.update_todo(
-                            &id_toggle,
-                            TodoPatch {
-                                status: Some(next_status),
-                                ..Default::default()
-                            },
-                        );
-                        cx.notify();
-                    }))
-                    .when(is_done, |d| {
-                        d.child(icon(IconName::Check, 11.0).text_color(c(CTA_FG)))
-                    }),
-            )
+            .child(left_box)
             .child(
                 div()
                     .id(SharedString::from(format!("todo-body-{}", item.id)))
@@ -1079,7 +1678,14 @@ impl AioApp {
                     .flex_col()
                     .gap_1()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_todo_detail_modal(id_open.clone(), cx);
+                        if batch_mode {
+                            if !this.todo_drawer.selected_ids.remove(&id_body) {
+                                this.todo_drawer.selected_ids.insert(id_body.clone());
+                            }
+                            cx.notify();
+                        } else {
+                            this.open_todo_detail_modal(id_body.clone(), cx);
+                        }
                     }))
                     .child(
                         div()
@@ -1102,17 +1708,19 @@ impl AioApp {
                                     .when(is_done, |d| d.line_through())
                                     .child(item.title.clone()),
                             )
-                            .child(
-                                div()
-                                    .mt(px(2.0))
-                                    .flex_shrink_0()
-                                    .text_color(c(TEXT_MUTED))
-                                    .opacity(0.45)
-                                    .group_hover(card_group, |s| {
-                                        s.opacity(1.0).text_color(c(TEXT_PRIMARY))
-                                    })
-                                    .child(icon(IconName::ChevronRight, 13.0)),
-                            ),
+                            .when(!batch_mode, |row| {
+                                row.child(
+                                    div()
+                                        .mt(px(2.0))
+                                        .flex_shrink_0()
+                                        .text_color(c(TEXT_MUTED))
+                                        .opacity(0.45)
+                                        .group_hover(card_group, |s| {
+                                            s.opacity(1.0).text_color(c(TEXT_PRIMARY))
+                                        })
+                                        .child(icon(IconName::ChevronRight, 13.0)),
+                                )
+                            }),
                     )
                     .when(!item.detail.is_empty(), |col| {
                         let preview = item

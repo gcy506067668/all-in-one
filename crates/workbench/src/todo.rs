@@ -192,6 +192,40 @@ pub fn build_todo_session_prompt(item: &TodoItem) -> String {
     lines.join("\n")
 }
 
+/// Builds a structured prompt for dispatching one or multiple To-Do items into an existing
+/// or newly created Agent session.
+pub fn build_todos_session_prompt(items: &[TodoItem]) -> String {
+    match items {
+        [] => String::new(),
+        [single] => build_todo_session_prompt(single),
+        many => {
+            let mut lines = vec![format!(
+                "请协助统一规划并实现以下 {} 项需求池待办：",
+                many.len()
+            )];
+            for (idx, item) in many.iter().enumerate() {
+                lines.push(String::new());
+                lines.push(format!(
+                    "### {}. [{}优先级] {}",
+                    idx + 1,
+                    item.priority.label(),
+                    item.title
+                ));
+                if !item.detail.trim().is_empty() {
+                    lines.push(item.detail.trim().to_owned());
+                }
+                if !item.related_files.is_empty() {
+                    lines.push("相关文件：".to_owned());
+                    for f in &item.related_files {
+                        lines.push(format!("- {f}"));
+                    }
+                }
+            }
+            lines.join("\n")
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,5 +267,25 @@ mod tests {
         assert!(prompt.contains("优化登录重试提示"));
         assert!(prompt.contains("超时后需要明确展示错误码"));
         assert!(prompt.contains("crates/workbench/src/installer.rs"));
+
+        assert_eq!(build_todos_session_prompt(&[]), "");
+        assert_eq!(
+            build_todos_session_prompt(std::slice::from_ref(&item)),
+            prompt
+        );
+
+        let second = TodoItem {
+            id: "t2".into(),
+            title: "支持批量导出日志".into(),
+            detail: "导出为 JSONL 格式".into(),
+            priority: TodoPriority::Medium,
+            related_files: Vec::new(),
+            ..item.clone()
+        };
+        let batch_prompt = build_todos_session_prompt(&[item, second]);
+        assert!(batch_prompt.contains("2 项需求池待办"));
+        assert!(batch_prompt.contains("### 1. [高优先级] 优化登录重试提示"));
+        assert!(batch_prompt.contains("### 2. [中优先级] 支持批量导出日志"));
+        assert!(batch_prompt.contains("导出为 JSONL 格式"));
     }
 }
