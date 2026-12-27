@@ -67,21 +67,33 @@ fn main() -> anyhow::Result<()> {
             theme::apply_theme_mode(initial_prefs.theme_mode, cx);
 
             let installed = cx.text_system().all_font_names();
-            let preferred_ui_font = [
-                "Inter",
-                "PingFang SC",
-                "Segoe UI Variable Text",
-                "Segoe UI",
-                "Microsoft YaHei UI",
-                "Microsoft YaHei",
-                "Noto Sans SC",
+            // On macOS keep GPUI's native `.SystemUIFont` (`.AppleSystemUIFont`, SF Pro with
+            // CoreText's native PingFang SC CJK cascade) instead of overriding with a single font.
+            let preferred_ui_font = if cfg!(target_os = "macos") {
+                None
+            } else {
+                [
+                    "Inter",
+                    "PingFang SC",
+                    "Segoe UI Variable Text",
+                    "Segoe UI",
+                    "Microsoft YaHei UI",
+                    "Microsoft YaHei",
+                    "Noto Sans SC",
+                ]
+                .into_iter()
+                .find(|name| installed.iter().any(|f| f == name))
+            };
+
+            let preferred_mono_font = [
+                "JetBrains Mono",
+                "Fira Code",
+                "Cascadia Mono",
+                "SF Mono",
+                "Menlo",
             ]
             .into_iter()
             .find(|name| installed.iter().any(|f| f == name));
-
-            let preferred_mono_font = ["JetBrains Mono", "Fira Code", "Cascadia Mono"]
-                .into_iter()
-                .find(|name| installed.iter().any(|f| f == name));
 
             let initial_ui_font_size = initial_prefs
                 .ui_font_size
