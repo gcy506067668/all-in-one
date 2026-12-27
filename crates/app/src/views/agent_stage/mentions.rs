@@ -89,16 +89,14 @@ impl PendingContextRef {
     pub fn tooltip_text(&self) -> String {
         match self {
             Self::Todo(_) => "点击预览需求详情 · 发送时自动注入完整需求上下文".to_owned(),
-            Self::Session(_) => {
-                "发送时自动带入该历史会话上下文（超长会话将自动 AI 提炼并缓存）".to_owned()
-            }
-            Self::Host(_) => {
-                "发送时自动将主机 IP、端口、账号与认证凭据提供给 AI，聊天记录脱敏显示".to_owned()
-            }
-            Self::Database(_) => {
-                "发送时自动将数据库连接信息与凭据提供给 AI，聊天记录脱敏显示".to_owned()
-            }
-            Self::Terminal(t) => t.tooltip_preview(),
+            Self::Session(_) => "点击预览会话记录 · 发送时自动带入历史上下文".to_owned(),
+            Self::Host(_) => "点击预览主机信息 · 发送时注入连接与凭据，记录脱敏".to_owned(),
+            Self::Database(_) => "点击预览数据库信息 · 发送时注入连接与凭据，记录脱敏".to_owned(),
+            Self::Terminal(t) => format!(
+                "点击预览终端片段 · {} ({} 行)",
+                t.environment,
+                t.line_count()
+            ),
         }
     }
 
@@ -993,7 +991,7 @@ mod tests {
         );
         assert_eq!(term_ref.chip_label(), "WSL · Ubuntu-24.04 · 2行");
         assert_eq!(term_ref.masked_badge(), "终端: WSL · Ubuntu-24.04 (2行)");
-        assert!(term_ref.tooltip_text().contains("borrow of moved value"));
+        assert!(term_ref.tooltip_text().contains("点击预览终端片段"));
         assert!(term_ref.same_target(&term_ref.clone()));
     }
 }

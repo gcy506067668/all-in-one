@@ -10,7 +10,7 @@ use gpui::{
 use super::super::mentions::PendingContextRef;
 use super::super::single_line_preview;
 use super::super::timeline::TimelineSlot;
-use crate::app_view::AioApp;
+use crate::app_view::{AioApp, ContextRefPreviewKind};
 use crate::theme::{
     ACCENT_AMBER, ACCENT_AMBER_BG, ACCENT_AMBER_BORDER, ACCENT_BLUE, ACCENT_BLUE_BG, ACCENT_GREEN,
     ACCENT_GREEN_BG, ACCENT_RED, ACCENT_RED_BG, BG_CARD, BG_FLOAT, BG_HOVER, BG_INPUT, BG_PANEL,
@@ -640,10 +640,7 @@ impl AioApp {
                                     ACCENT_BLUE,
                                 ),
                             };
-                        let todo_preview_id = match ctx_ref {
-                            PendingContextRef::Todo(todo) => Some(todo.id.clone()),
-                            _ => None,
-                        };
+                        let ctx_for_click = ctx_ref.clone();
                         render_pending_ref_chip(
                             PendingRefChipSpec {
                                 id_prefix: format!("{prefix}-pending-ctx-ref"),
@@ -660,13 +657,36 @@ impl AioApp {
                             move |this, _, _, cx| this.remove_pending_context_ref_for(slot, idx, cx),
                             cx,
                         )
-                        .when_some(todo_preview_id, |chip, todo_id| {
-                            chip.cursor_pointer().on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.open_todo_detail_modal(todo_id.clone(), cx);
-                                },
-                            ))
-                        })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| match &ctx_for_click {
+                            PendingContextRef::Todo(todo) => {
+                                this.open_todo_detail_modal(todo.id.clone(), cx);
+                            }
+                            PendingContextRef::Session(sess) => {
+                                this.open_context_ref_preview_modal(
+                                    ContextRefPreviewKind::Session(sess.clone()),
+                                    cx,
+                                );
+                            }
+                            PendingContextRef::Host(host) => {
+                                this.open_context_ref_preview_modal(
+                                    ContextRefPreviewKind::Host(host.clone()),
+                                    cx,
+                                );
+                            }
+                            PendingContextRef::Database(db) => {
+                                this.open_context_ref_preview_modal(
+                                    ContextRefPreviewKind::Database(db.clone()),
+                                    cx,
+                                );
+                            }
+                            PendingContextRef::Terminal(payload) => {
+                                this.open_context_ref_preview_modal(
+                                    ContextRefPreviewKind::Terminal(payload.clone()),
+                                    cx,
+                                );
+                            }
+                        }))
                     }))
                     .when(show_clear_all, |row| {
                         row.child(render_clear_all_link(
@@ -690,6 +710,7 @@ impl AioApp {
                     .gap_1p5()
                     .children(pending_vault.iter().enumerate().map(|(idx, entry)| {
                         let is_encrypted = entry.kind == aio_workbench::VaultEntryKind::Secret;
+                        let entry_click = entry.clone();
                         let (bg_color, border_color, hover_border, icon_name, icon_color, tip_text) =
                             if is_encrypted {
                                 (
@@ -698,7 +719,7 @@ impl AioApp {
                                     ACCENT_AMBER,
                                     IconName::Lock,
                                     ACCENT_AMBER,
-                                    "发送时自动将完整凭证提供给 AI，聊天记录中脱敏显示",
+                                    "点击预览凭据信息 · 发送时提供给 AI，聊天记录脱敏",
                                 )
                             } else {
                                 (
@@ -707,7 +728,7 @@ impl AioApp {
                                     ACCENT_BLUE,
                                     IconName::Terminal,
                                     ACCENT_BLUE,
-                                    "发送时自动将常用片段内容提供给 AI",
+                                    "点击预览常用片段 · 发送时自动注入内容",
                                 )
                             };
                         render_pending_ref_chip(
@@ -726,6 +747,13 @@ impl AioApp {
                             move |this, _, _, cx| this.remove_pending_vault_ref_for(slot, idx, cx),
                             cx,
                         )
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_context_ref_preview_modal(
+                                ContextRefPreviewKind::Vault(entry_click.clone()),
+                                cx,
+                            );
+                        }))
                     }))
                     .when(show_clear_all, |row| {
                         row.child(render_clear_all_link(
@@ -748,6 +776,7 @@ impl AioApp {
                     .items_center()
                     .gap_1p5()
                     .children(pending_code.iter().enumerate().map(|(idx, snippet)| {
+                        let snippet_click = snippet.clone();
                         render_pending_ref_chip(
                             PendingRefChipSpec {
                                 id_prefix: format!("{prefix}-pending-code-ref"),
@@ -759,11 +788,18 @@ impl AioApp {
                                 hover_border_color: ACCENT_BLUE,
                                 max_width: 200.0,
                                 label: snippet.chip_label(),
-                                tooltip: snippet.tooltip_preview(),
+                                tooltip: format!("点击预览代码片段 · {}", snippet.file_path),
                             },
                             move |this, _, _, cx| this.remove_pending_code_ref(idx, cx),
                             cx,
                         )
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_context_ref_preview_modal(
+                                ContextRefPreviewKind::Code(snippet_click.clone()),
+                                cx,
+                            );
+                        }))
                     }))
                     .when(show_clear_all, |row| {
                         row.child(render_clear_all_link(

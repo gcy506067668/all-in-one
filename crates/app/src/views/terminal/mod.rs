@@ -83,7 +83,7 @@ struct BranchLookup {
 }
 
 /// Captured terminal text selection and runtime context for one-click AI troubleshooting.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerminalSelectionPayload {
     pub text: String,
     pub environment: String,
@@ -98,31 +98,6 @@ impl TerminalSelectionPayload {
 
     pub fn chip_label(&self) -> String {
         format!("{} · {}行", self.environment, self.line_count())
-    }
-
-    pub fn tooltip_preview(&self) -> String {
-        let mut header = format!("{} · {} 行", self.environment, self.line_count());
-        if let Some(cwd) = self.cwd.as_deref().filter(|s| !s.trim().is_empty()) {
-            header.push_str("\n目录: ");
-            header.push_str(cwd.trim());
-        }
-        let mut preview = String::new();
-        for (i, line) in self.text.lines().enumerate() {
-            if i >= 8 {
-                preview.push_str("\n…");
-                break;
-            }
-            if i > 0 {
-                preview.push('\n');
-            }
-            let mut chars = line.chars();
-            let clipped: String = chars.by_ref().take(100).collect();
-            preview.push_str(&clipped);
-            if chars.next().is_some() {
-                preview.push('…');
-            }
-        }
-        format!("{header}\n\n{preview}")
     }
 }
 

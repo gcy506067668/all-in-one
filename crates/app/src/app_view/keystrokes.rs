@@ -184,7 +184,10 @@ impl AioApp {
             }
             return false;
         }
-        if matches!(self.active_modal, Some(ActiveModal::TodoDetail { .. })) {
+        if matches!(
+            self.active_modal,
+            Some(ActiveModal::TodoDetail { .. } | ActiveModal::ContextRefPreview(_))
+        ) {
             if keystroke.key == "escape" {
                 self.close_modal(cx);
                 return true;

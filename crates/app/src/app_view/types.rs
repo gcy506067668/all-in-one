@@ -190,6 +190,18 @@ pub enum ActiveModal {
     TodoDetail {
         todo_id: String,
     },
+    ContextRefPreview(Box<ContextRefPreviewKind>),
+}
+
+/// Unified preview target for clickable `@` reference chips in the composer and timeline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContextRefPreviewKind {
+    Session(aio_workbench::SessionMentionInfo),
+    Host(aio_platform::ssh::Host),
+    Database(crate::views::agent_stage::DbMentionTarget),
+    Terminal(crate::views::terminal::TerminalSelectionPayload),
+    Vault(aio_workbench::VaultEntry),
+    Code(crate::views::code::CodeSnippetRef),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

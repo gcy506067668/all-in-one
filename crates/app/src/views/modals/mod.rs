@@ -1,4 +1,5 @@
 mod attach_image;
+mod context_preview;
 mod diagnostics;
 mod image_preview;
 mod palette;
@@ -82,6 +83,9 @@ impl AioApp {
                 .into_any_element(),
             ActiveModal::TodoDetail { todo_id } => self
                 .render_todo_detail_modal(&todo_id, cx)
+                .into_any_element(),
+            ActiveModal::ContextRefPreview(kind) => self
+                .render_context_ref_preview_modal(&kind, cx)
                 .into_any_element(),
         };
 

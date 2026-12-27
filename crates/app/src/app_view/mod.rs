@@ -6,9 +6,10 @@ mod types;
 mod wiki_bridge;
 
 pub use types::{
-    ActiveModal, AtMentionsMemo, CachedReplyMeta, CachedTimelineTextView, DomainTab, InspectorTab,
-    ModalError, ModalErrorField, NewSessionWorkdir, ReplyCacheKey, ResizeTarget, SettingsSection,
-    TimelineListSync, command_text, is_ui_meta_command, parse_preview_target,
+    ActiveModal, AtMentionsMemo, CachedReplyMeta, CachedTimelineTextView, ContextRefPreviewKind,
+    DomainTab, InspectorTab, ModalError, ModalErrorField, NewSessionWorkdir, ReplyCacheKey,
+    ResizeTarget, SettingsSection, TimelineListSync, command_text, is_ui_meta_command,
+    parse_preview_target,
 };
 pub(crate) use preview::resolve_attachment_host_path_for_env;
 pub(crate) use types::default_meta_commands;
