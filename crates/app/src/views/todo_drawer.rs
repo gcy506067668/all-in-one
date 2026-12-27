@@ -12,27 +12,30 @@ use aio_workbench::{
     build_todo_session_prompt, is_internal_project_id,
 };
 use gpui::{
-    AnyElement, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder as _, px,
+    Anchor, AnyElement, AppContext, Context, Entity, Focusable, FontWeight, InteractiveElement,
+    IntoElement, MouseButton, ParentElement, SharedString, StatefulInteractiveElement, Styled,
+    Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
     Sizable,
+    button::{Button, ButtonVariants},
     input::{Input, InputState, Textarea, TextareaState},
+    popover::Popover,
 };
 
 use crate::app_view::{AioApp, DomainTab, ResizeTarget};
 use crate::theme::*;
 use crate::ui::{
-    BadgeTone, badge, control_inset_shadow, icon_action_trigger, segmented_item, segmented_track,
-    subtle_chip, surface_shadow,
+    BadgeTone, badge, control_inset_shadow, icon_action_trigger, menu_divider, menu_item_row,
+    menu_panel, subtle_chip, surface_shadow,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+#[derive(Clone, PartialEq, Eq, Default, Debug)]
 pub enum TodoDrawerScope {
     #[default]
-    CurrentProject,
     All,
+    GlobalOnly,
+    Project(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
@@ -70,6 +73,7 @@ pub struct TodoDrawerState {
     pub open: bool,
     pub scope: TodoDrawerScope,
     pub filter: TodoStatusFilter,
+    pub priority_filter: Option<TodoPriority>,
     pub draft_priority: TodoPriority,
     pub expanded_id: Option<String>,
     pub editing_id: Option<String>,
@@ -93,8 +97,9 @@ impl TodoDrawerState {
         });
         Self {
             open: false,
-            scope: TodoDrawerScope::CurrentProject,
+            scope: TodoDrawerScope::All,
             filter: TodoStatusFilter::Open,
+            priority_filter: None,
             draft_priority: TodoPriority::Medium,
             expanded_id: None,
             editing_id: None,
@@ -120,7 +125,9 @@ impl AioApp {
             if self.bot_dock_open {
                 self.close_bot_dock(cx);
             }
-            if self.active_non_internal_project_id().is_none() {
+            if let TodoDrawerScope::Project(pid) = &self.todo_drawer.scope
+                && self.service.get_project(pid).is_none()
+            {
                 self.todo_drawer.scope = TodoDrawerScope::All;
             }
             self.todo_drawer.quick_input.update(cx, |st, cx| {
@@ -151,9 +158,10 @@ impl AioApp {
         if title.is_empty() {
             return;
         }
-        let project_id = match self.todo_drawer.scope {
-            TodoDrawerScope::CurrentProject => self.active_non_internal_project_id(),
-            TodoDrawerScope::All => None,
+        let project_id = match &self.todo_drawer.scope {
+            TodoDrawerScope::Project(pid) => Some(pid.clone()),
+            TodoDrawerScope::GlobalOnly => None,
+            TodoDrawerScope::All => self.active_non_internal_project_id(),
         };
         let source_session_id = self.selected_session_id.clone();
         let priority = self.todo_drawer.draft_priority;
@@ -172,6 +180,9 @@ impl AioApp {
                 });
                 if !self.todo_drawer.filter.matches(TodoStatus::Backlog) {
                     self.todo_drawer.filter = TodoStatusFilter::Open;
+                }
+                if self.todo_drawer.priority_filter.is_some_and(|p| p != priority) {
+                    self.todo_drawer.priority_filter = None;
                 }
                 cx.notify();
             }
@@ -361,25 +372,132 @@ impl AioApp {
         .detach();
     }
 
-    pub fn render_todo_drawer(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
-        let active_project_id = self.active_non_internal_project_id();
-        let active_project_name = active_project_id
-            .as_deref()
-            .and_then(|pid| self.service.get_project(pid))
-            .map(|p| p.name);
-        let project_filter = match self.todo_drawer.scope {
-            TodoDrawerScope::CurrentProject => active_project_id.as_deref(),
-            TodoDrawerScope::All => None,
+    pub fn render_todo_drawer(
+        &self,
+        width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let projects = self.service.list_projects();
+        let all_in_scope: Vec<TodoItem> = match &self.todo_drawer.scope {
+            TodoDrawerScope::All => self.service.list_todos(None),
+            TodoDrawerScope::GlobalOnly => self
+                .service
+                .list_todos(None)
+                .into_iter()
+                .filter(|item| item.project_id.is_none())
+                .collect(),
+            TodoDrawerScope::Project(pid) => self.service.list_todos(Some(pid)),
         };
-        let all_in_scope = self.service.list_todos(project_filter);
         let open_in_scope = all_in_scope.iter().filter(|i| i.status.is_open()).count();
         let items: Vec<TodoItem> = all_in_scope
             .into_iter()
             .filter(|i| self.todo_drawer.filter.matches(i.status))
+            .filter(|i| {
+                self.todo_drawer
+                    .priority_filter
+                    .is_none_or(|p| i.priority == p)
+            })
             .collect();
 
         let mcp_enabled = self.service.agent_settings().todo_mcp_enabled;
         let resizing_this = self.resizing == Some(ResizeTarget::BotDock);
+
+        // Project scope dropdown in header (replaces ambiguous segmented tab).
+        let scope_label = match &self.todo_drawer.scope {
+            TodoDrawerScope::All => "全部项目".to_owned(),
+            TodoDrawerScope::GlobalOnly => "全局待办".to_owned(),
+            TodoDrawerScope::Project(pid) => projects
+                .iter()
+                .find(|p| &p.id == pid)
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| "全部项目".to_owned()),
+        };
+        let app_for_scope = cx.entity().downgrade();
+        let current_scope = self.todo_drawer.scope.clone();
+        let projects_for_menu = projects.clone();
+        let scope_dropdown = Popover::new("todo-scope-popover")
+            .anchor(Anchor::TopRight)
+            .appearance(false)
+            .trigger(
+                todo_dropdown_trigger("todo-scope-trigger", 26.0, false)
+                    .tooltip("按项目筛选需求池")
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .text_size(text_micro())
+                            .text_color(c(TEXT_SECONDARY))
+                            .child(icon(IconName::FolderOpen, 12.0).text_color(c(TEXT_MUTED)))
+                            .child(div().max_w(px(108.0)).truncate().child(scope_label))
+                            .child(icon(IconName::ChevronDown, 11.0).text_color(c(TEXT_MUTED))),
+                    ),
+            )
+            .content(move |_, _, cx| {
+                let pop = cx.entity();
+                let make_scope_row =
+                    |id: SharedString, label: String, target: TodoDrawerScope| {
+                        let selected = current_scope == target;
+                        let p = pop.clone();
+                        let app = app_for_scope.clone();
+                        menu_item_row(id, selected)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .w(px(14.0))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .when(selected, |d| {
+                                                d.child(
+                                                    icon(IconName::Check, 12.5)
+                                                        .text_color(c(ACCENT_BLUE)),
+                                                )
+                                            }),
+                                    )
+                                    .child(div().min_w_0().truncate().child(label)),
+                            )
+                            .on_click(move |_, window, cx| {
+                                p.update(cx, |st, cx| st.dismiss(window, cx));
+                                let _ = app.update(cx, |this, cx| {
+                                    this.todo_drawer.scope = target.clone();
+                                    cx.notify();
+                                });
+                            })
+                    };
+
+                menu_panel()
+                    .w(px(188.0))
+                    .child(make_scope_row(
+                        "todo-scope-opt-all".into(),
+                        "全部项目".to_owned(),
+                        TodoDrawerScope::All,
+                    ))
+                    .child(make_scope_row(
+                        "todo-scope-opt-global".into(),
+                        "仅全局待办".to_owned(),
+                        TodoDrawerScope::GlobalOnly,
+                    ))
+                    .when(!projects_for_menu.is_empty(), |panel| {
+                        panel.child(menu_divider()).children(
+                            projects_for_menu.iter().enumerate().map(|(i, proj)| {
+                                make_scope_row(
+                                    SharedString::from(format!("todo-scope-opt-proj-{i}")),
+                                    proj.name.clone(),
+                                    TodoDrawerScope::Project(proj.id.clone()),
+                                )
+                            }),
+                        )
+                    })
+            });
 
         let header = div()
             .h(px(SUBBAR_HEIGHT))
@@ -409,9 +527,26 @@ impl AioApp {
                     )
                     .child(
                         subtle_chip()
+                            .id("todo-mcp-status-chip")
                             .h(px(20.0))
                             .px_1p5()
+                            .gap_1()
                             .text_size(text_micro())
+                            .tooltip(tip(if mcp_enabled {
+                                "对话 MCP 已启用 · 对话中可直接让智能体记录或更新需求池"
+                            } else {
+                                "对话 MCP 已关闭 · 可在「设置 → 智能体」中开启"
+                            }))
+                            .child(
+                                div()
+                                    .size(px(5.0))
+                                    .rounded_full()
+                                    .bg(c(if mcp_enabled {
+                                        ACCENT_GREEN
+                                    } else {
+                                        TEXT_MUTED
+                                    })),
+                            )
                             .child(format!("{open_in_scope} 待办")),
                     ),
             )
@@ -421,37 +556,7 @@ impl AioApp {
                     .flex()
                     .items_center()
                     .gap_1p5()
-                    .when(active_project_id.is_some(), |row| {
-                        row.child(
-                            segmented_track()
-                                .child(
-                                    segmented_item(
-                                        "todo-scope-project",
-                                        self.todo_drawer.scope == TodoDrawerScope::CurrentProject,
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.todo_drawer.scope = TodoDrawerScope::CurrentProject;
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        active_project_name
-                                            .clone()
-                                            .unwrap_or_else(|| "当前项目".to_owned()),
-                                    ),
-                                )
-                                .child(
-                                    segmented_item(
-                                        "todo-scope-all",
-                                        self.todo_drawer.scope == TodoDrawerScope::All,
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.todo_drawer.scope = TodoDrawerScope::All;
-                                        cx.notify();
-                                    }))
-                                    .child("全部"),
-                                ),
-                        )
-                    })
+                    .child(scope_dropdown)
                     .child(
                         icon_action_trigger("todo-drawer-close", false)
                             .tooltip(tip("收起需求池"))
@@ -462,8 +567,153 @@ impl AioApp {
                     ),
             );
 
+        // Quick-add Vibrancy recessed input + priority dropdown (Enter submits directly; no white block).
+        let quick_focused = self
+            .todo_drawer
+            .quick_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        let quick_focus_ent = self.todo_drawer.quick_input.clone();
+        let quick_blur_ent = self.todo_drawer.quick_input.clone();
+
         let draft_prio = self.todo_drawer.draft_priority;
-        let (prio_dot, prio_label) = priority_visual(draft_prio);
+        let (draft_dot, draft_label) = priority_visual(draft_prio);
+        let app_for_draft_prio = cx.entity().downgrade();
+        let draft_priority_dropdown = Popover::new("todo-draft-priority-popover")
+            .anchor(Anchor::TopRight)
+            .appearance(false)
+            .trigger(
+                todo_dropdown_trigger("todo-draft-priority-trigger", 32.0, false)
+                    .px_2p5()
+                    .tooltip("选择新待办优先级")
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .text_size(text_caption())
+                            .text_color(c(TEXT_SECONDARY))
+                            .child(div().size(px(6.0)).rounded_full().bg(c(draft_dot)))
+                            .child(draft_label)
+                            .child(icon(IconName::ChevronDown, 11.0).text_color(c(TEXT_MUTED))),
+                    ),
+            )
+            .content(move |_, _, cx| {
+                let pop = cx.entity();
+                menu_panel().w(px(140.0)).children(
+                    TodoPriority::ALL.into_iter().map(|prio| {
+                        let selected = prio == draft_prio;
+                        let (dot, label) = priority_visual(prio);
+                        let p = pop.clone();
+                        let app = app_for_draft_prio.clone();
+                        menu_item_row(SharedString::from(format!("todo-draft-prio-{prio:?}")), selected)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(div().size(px(6.5)).rounded_full().bg(c(dot)))
+                                    .child(format!("{label}优先级")),
+                            )
+                            .when(selected, |row| {
+                                row.child(icon(IconName::Check, 12.5).text_color(c(ACCENT_BLUE)))
+                            })
+                            .on_click(move |_, window, cx| {
+                                p.update(cx, |st, cx| st.dismiss(window, cx));
+                                let _ = app.update(cx, |this, cx| {
+                                    this.todo_drawer.draft_priority = prio;
+                                    cx.notify();
+                                });
+                            })
+                    }),
+                )
+            });
+
+        // Priority filter dropdown on the filter bar (`全部优先级` / `高` / `中` / `低`).
+        let prio_filter = self.todo_drawer.priority_filter;
+        let app_for_prio_filter = cx.entity().downgrade();
+        let prio_filter_dropdown = Popover::new("todo-priority-filter-popover")
+            .anchor(Anchor::TopRight)
+            .appearance(false)
+            .trigger(
+                todo_dropdown_trigger("todo-priority-filter-trigger", 24.0, prio_filter.is_some())
+                    .rounded(px(RADIUS_SM))
+                    .tooltip("按优先级筛选")
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .text_size(text_micro())
+                            .text_color(c(if prio_filter.is_some() {
+                                TEXT_PRIMARY
+                            } else {
+                                TEXT_SECONDARY
+                            }))
+                            .when_some(prio_filter, |d, p| {
+                                let (dot, _) = priority_visual(p);
+                                d.child(div().size(px(5.5)).rounded_full().bg(c(dot)))
+                            })
+                            .child(match prio_filter {
+                                Some(p) => format!("{}优先级", p.label()),
+                                None => "全部优先级".to_owned(),
+                            })
+                            .child(icon(IconName::ChevronDown, 10.5).text_color(c(TEXT_MUTED))),
+                    ),
+            )
+            .content(move |_, _, cx| {
+                let pop = cx.entity();
+                let all_selected = prio_filter.is_none();
+                let pop_all = pop.clone();
+                let app_all = app_for_prio_filter.clone();
+                menu_panel()
+                    .w(px(148.0))
+                    .child(
+                        menu_item_row("todo-prio-filter-all", all_selected)
+                            .child("全部优先级")
+                            .when(all_selected, |row| {
+                                row.child(icon(IconName::Check, 12.5).text_color(c(ACCENT_BLUE)))
+                            })
+                            .on_click(move |_, window, cx| {
+                                pop_all.update(cx, |st, cx| st.dismiss(window, cx));
+                                let _ = app_all.update(cx, |this, cx| {
+                                    this.todo_drawer.priority_filter = None;
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                    .child(menu_divider())
+                    .children(TodoPriority::ALL.into_iter().map(|prio| {
+                        let selected = prio_filter == Some(prio);
+                        let (dot, label) = priority_visual(prio);
+                        let p = pop.clone();
+                        let app = app_for_prio_filter.clone();
+                        menu_item_row(
+                            SharedString::from(format!("todo-prio-filter-{prio:?}")),
+                            selected,
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(div().size(px(6.5)).rounded_full().bg(c(dot)))
+                                .child(format!("{label}优先级")),
+                        )
+                        .when(selected, |row| {
+                            row.child(icon(IconName::Check, 12.5).text_color(c(ACCENT_BLUE)))
+                        })
+                        .on_click(move |_, window, cx| {
+                            p.update(cx, |st, cx| st.dismiss(window, cx));
+                            let _ = app.update(cx, |this, cx| {
+                                this.todo_drawer.priority_filter = Some(prio);
+                                cx.notify();
+                            });
+                        })
+                    }))
+            });
+
         let quick_add = div()
             .px_3p5()
             .py_2p5()
@@ -477,50 +727,57 @@ impl AioApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap_1p5()
+                    .gap_2()
                     .child(
                         div()
+                            .id("todo-quick-input-box")
                             .flex_1()
                             .min_w_0()
-                            .child(Input::new(&self.todo_drawer.quick_input).small()),
-                    )
-                    .child(
-                        div()
-                            .id("todo-draft-priority")
-                            .h(px(28.0))
-                            .px_2()
+                            .h(px(32.0))
+                            .px_2p5()
                             .rounded(px(RADIUS_MD))
-                            .bg(c(BG_INPUT))
+                            .bg(if quick_focused {
+                                c(BG_CARD)
+                            } else {
+                                c(BG_INPUT)
+                            })
                             .border_1()
-                            .border_color(c(BORDER_SUBTLE))
+                            .border_color(if quick_focused {
+                                c(BORDER_STRONG)
+                            } else {
+                                c(BORDER_SUBTLE)
+                            })
                             .shadow(control_inset_shadow())
-                            .cursor_pointer()
-                            .hover(|s| s.border_color(c(BORDER_STRONG)))
+                            .cursor_text()
                             .flex()
                             .items_center()
-                            .gap_1()
-                            .tooltip(tip("点击切换新待办优先级"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.todo_drawer.draft_priority =
-                                    this.todo_drawer.draft_priority.cycle_next();
-                                cx.notify();
-                            }))
-                            .child(div().size(px(6.0)).rounded_full().bg(c(prio_dot)))
+                            .gap_1p5()
+                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                if !quick_focus_ent.read(cx).focus_handle(cx).is_focused(window) {
+                                    quick_focus_ent.update(cx, |st, cx| st.focus(window, cx));
+                                }
+                            })
+                            .on_mouse_down_out(move |_, window, cx| {
+                                if quick_blur_ent.read(cx).focus_handle(cx).is_focused(window) {
+                                    window.blur(cx);
+                                }
+                            })
                             .child(
-                                div()
-                                    .text_size(text_micro())
-                                    .text_color(c(TEXT_SECONDARY))
-                                    .child(prio_label),
+                                icon(IconName::Plus, 13.0)
+                                    .flex_shrink_0()
+                                    .text_color(c(TEXT_MUTED)),
+                            )
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Input::new(&self.todo_drawer.quick_input)
+                                        .h(px(28.0))
+                                        .px_0()
+                                        .text_size(text_caption())
+                                        .appearance(false),
+                                ),
                             ),
                     )
-                    .child(
-                        compact_primary_button("todo-quick-submit")
-                            .px_2p5()
-                            .icon(IconName::Plus)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.submit_quick_todo(window, cx);
-                            })),
-                    ),
+                    .child(draft_priority_dropdown),
             )
             .child(
                 div()
@@ -537,7 +794,7 @@ impl AioApp {
                                 let active = self.todo_drawer.filter == f;
                                 div()
                                     .id(SharedString::from(format!("todo-filter-{f:?}")))
-                                    .h(px(22.0))
+                                    .h(px(24.0))
                                     .px_2()
                                     .rounded(px(RADIUS_SM))
                                     .cursor_pointer()
@@ -567,29 +824,7 @@ impl AioApp {
                                     .child(f.label())
                             })),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .text_size(text_micro())
-                            .text_color(c(TEXT_MUTED))
-                            .child(
-                                div()
-                                    .size(px(5.5))
-                                    .rounded_full()
-                                    .bg(c(if mcp_enabled {
-                                        ACCENT_GREEN
-                                    } else {
-                                        TEXT_MUTED
-                                    })),
-                            )
-                            .child(if mcp_enabled {
-                                "对话 MCP 已启用"
-                            } else {
-                                "对话 MCP 已关"
-                            }),
-                    ),
+                    .child(prio_filter_dropdown),
             );
 
         let body = if items.is_empty() {
@@ -636,7 +871,7 @@ impl AioApp {
                 )
                 .into_any_element()
         } else {
-            let show_project_badge = self.todo_drawer.scope == TodoDrawerScope::All;
+            let show_project_badge = matches!(self.todo_drawer.scope, TodoDrawerScope::All);
             div()
                 .id("todo-drawer-list")
                 .flex_1()
@@ -740,7 +975,61 @@ impl AioApp {
         let item_for_edit = item.clone();
 
         if is_editing {
-            let (ep_col, ep_label) = priority_visual(self.todo_drawer.edit_priority);
+            let edit_prio = self.todo_drawer.edit_priority;
+            let (ep_col, ep_label) = priority_visual(edit_prio);
+            let app_for_edit_prio = cx.entity().downgrade();
+            let edit_prio_dropdown = Popover::new("todo-edit-priority-popover")
+                .anchor(Anchor::TopLeft)
+                .appearance(false)
+                .trigger(
+                    todo_dropdown_trigger("todo-edit-priority", 26.0, false)
+                        .rounded(px(RADIUS_SM))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .text_size(text_micro())
+                                .text_color(c(TEXT_SECONDARY))
+                                .child(div().size(px(6.0)).rounded_full().bg(c(ep_col)))
+                                .child(format!("{ep_label}优先级"))
+                                .child(icon(IconName::ChevronDown, 10.5).text_color(c(TEXT_MUTED))),
+                        ),
+                )
+                .content(move |_, _, cx| {
+                    let pop = cx.entity();
+                    menu_panel().w(px(140.0)).children(
+                        TodoPriority::ALL.into_iter().map(|prio| {
+                            let selected = prio == edit_prio;
+                            let (dot, label) = priority_visual(prio);
+                            let p = pop.clone();
+                            let app = app_for_edit_prio.clone();
+                            menu_item_row(
+                                SharedString::from(format!("todo-edit-prio-{prio:?}")),
+                                selected,
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(div().size(px(6.5)).rounded_full().bg(c(dot)))
+                                    .child(format!("{label}优先级")),
+                            )
+                            .when(selected, |row| {
+                                row.child(icon(IconName::Check, 12.5).text_color(c(ACCENT_BLUE)))
+                            })
+                            .on_click(move |_, window, cx| {
+                                p.update(cx, |st, cx| st.dismiss(window, cx));
+                                let _ = app.update(cx, |this, cx| {
+                                    this.todo_drawer.edit_priority = prio;
+                                    cx.notify();
+                                });
+                            })
+                        }),
+                    )
+                });
+
             return div()
                 .id(SharedString::from(format!("todo-edit-{}", item.id)))
                 .w_full()
@@ -753,40 +1042,49 @@ impl AioApp {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(Input::new(&self.todo_drawer.edit_title_input).small())
-                .child(Textarea::new(&self.todo_drawer.edit_detail_input).small())
+                .child(
+                    div()
+                        .h(px(30.0))
+                        .px_2p5()
+                        .rounded(px(RADIUS_MD))
+                        .bg(c(BG_INPUT))
+                        .border_1()
+                        .border_color(c(BORDER_SUBTLE))
+                        .shadow(control_inset_shadow())
+                        .flex()
+                        .items_center()
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                Input::new(&self.todo_drawer.edit_title_input)
+                                    .h(px(26.0))
+                                    .px_0()
+                                    .text_size(text_caption())
+                                    .appearance(false),
+                            ),
+                        ),
+                )
+                .child(
+                    div()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded(px(RADIUS_MD))
+                        .bg(c(BG_INPUT))
+                        .border_1()
+                        .border_color(c(BORDER_SUBTLE))
+                        .shadow(control_inset_shadow())
+                        .child(
+                            Textarea::new(&self.todo_drawer.edit_detail_input)
+                                .small()
+                                .appearance(false),
+                        ),
+                )
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .child(
-                            div()
-                                .id("todo-edit-priority")
-                                .h(px(24.0))
-                                .px_2()
-                                .rounded(px(RADIUS_SM))
-                                .bg(c(BG_INPUT))
-                                .border_1()
-                                .border_color(c(BORDER_SUBTLE))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.todo_drawer.edit_priority =
-                                        this.todo_drawer.edit_priority.cycle_next();
-                                    cx.notify();
-                                }))
-                                .child(div().size(px(6.0)).rounded_full().bg(c(ep_col)))
-                                .child(
-                                    div()
-                                        .text_size(text_micro())
-                                        .text_color(c(TEXT_SECONDARY))
-                                        .child(format!("优先级：{ep_label}")),
-                                ),
-                        )
+                        .child(edit_prio_dropdown)
                         .child(
                             div()
                                 .flex()
@@ -812,11 +1110,6 @@ impl AioApp {
                 )
                 .into_any_element();
         }
-
-        let has_extra = !item.detail.is_empty()
-            || !item.related_files.is_empty()
-            || item.source_session_id.is_some()
-            || item.linked_session_id.is_some();
 
         div()
             .id(SharedString::from(format!("todo-card-{}", item.id)))
@@ -1060,12 +1353,25 @@ impl AioApp {
                         ),
                 )
             })
-            .when(!is_expanded && !has_extra && !is_done, |card| {
-                // Keep collapsed items ultra-clean; expanding reveals actions & details.
-                card
-            })
             .into_any_element()
     }
+}
+
+fn todo_dropdown_trigger(id: &'static str, height: f32, active: bool) -> Button {
+    Button::new(id)
+        .xsmall()
+        .ghost()
+        .h(px(height))
+        .px_2()
+        .rounded(px(RADIUS_MD))
+        .bg(c(if active { BG_ACTIVE } else { BG_INPUT }))
+        .border_1()
+        .border_color(c(if active {
+            BORDER_STRONG
+        } else {
+            BORDER_SUBTLE
+        }))
+        .shadow(control_inset_shadow())
 }
 
 fn priority_visual(priority: TodoPriority) -> (u32, &'static str) {

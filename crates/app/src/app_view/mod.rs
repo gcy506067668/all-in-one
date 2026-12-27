@@ -3193,7 +3193,7 @@ impl Render for AioApp {
                                 d.child(self.render_bot_dock(bot_dock_w, cx))
                             })
                             .when(self.todo_drawer.open, |d| {
-                                d.child(self.render_todo_drawer(bot_dock_w, cx))
+                                d.child(self.render_todo_drawer(bot_dock_w, window, cx))
                             })
                     })
             .when_some(self.toast_message.clone(), |d, msg| {
