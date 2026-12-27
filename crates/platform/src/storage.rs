@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, params};
 
-const SCHEMA_VERSION: i32 = 5;
+const SCHEMA_VERSION: i32 = 6;
 
 /// Single-writer SQLite wrapper (WAL mode) shared across workspace crates.
 /// Each domain owns its tables; cross-domain access flows through public APIs.
@@ -217,6 +217,46 @@ fn configure_and_migrate(conn: &Connection) -> Result<()> {
         migrate_v4_to_v5(conn)?;
     }
 
+    if current < 6 {
+        migrate_v5_to_v6(conn)?;
+    }
+
+    Ok(())
+}
+
+/// v6 migration:
+/// Introduces the `todo_items` backlog table backing the To-Do pool drawer and
+/// per-session `aio_todo_*` MCP tools. Foreign keys use `ON DELETE SET NULL` so
+/// deleting a project or session preserves the user's backlog items.
+fn migrate_v5_to_v6(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS todo_items (
+            id TEXT PRIMARY KEY,
+            project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+            title TEXT NOT NULL,
+            detail TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'backlog'
+                CHECK (status IN ('backlog', 'in_progress', 'done', 'archived')),
+            priority TEXT NOT NULL DEFAULT 'medium'
+                CHECK (priority IN ('low', 'medium', 'high')),
+            tags_json TEXT NOT NULL DEFAULT '[]',
+            source_session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+            linked_session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+            related_files_json TEXT NOT NULL DEFAULT '[]',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_todo_items_project_status
+            ON todo_items(project_id, status, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_todo_items_updated
+            ON todo_items(updated_at DESC);
+        ",
+    )?;
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -321,7 +361,7 @@ fn migrate_v4_to_v5(conn: &Connection) -> Result<()> {
             backfill_legacy_kv_tables(&tx)?;
         }
 
-        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        tx.pragma_update(None, "user_version", 5)?;
         tx.commit()?;
         Ok(())
     })();
@@ -507,7 +547,7 @@ mod tests {
         configure_and_migrate(&conn)?;
 
         let version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        assert_eq!(version, 5);
+        assert_eq!(version, SCHEMA_VERSION);
 
         // Existing session_events were NOT cascade-deleted during table rebuild!
         let event_count: i64 =
@@ -564,5 +604,49 @@ mod tests {
             db.get_kv("theme").expect("get updated"),
             Some("\"void\"".to_string())
         );
+    }
+
+    #[test]
+    fn v6_todo_items_enforces_closed_enums_and_preserves_items_on_session_delete() -> Result<()> {
+        let db = Database::open_in_memory()?;
+        db.with_conn(|conn| {
+            let ver: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            assert_eq!(ver, SCHEMA_VERSION);
+
+            conn.execute(
+                "INSERT INTO projects (id, name, root_path, env_json, created_at, updated_at)
+                 VALUES ('p1', 'demo', '/tmp/demo', '{\"kind\":\"local\"}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO todo_items (id, project_id, title, detail, status, priority, created_at, updated_at)
+                 VALUES ('t1', 'p1', 'Fix login retry', '', 'backlog', 'high', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [],
+            )?;
+            assert!(
+                conn.execute(
+                    "UPDATE todo_items SET status = 'invalid' WHERE id = 't1'",
+                    [],
+                )
+                .is_err()
+            );
+            assert!(
+                conn.execute(
+                    "UPDATE todo_items SET priority = 'urgent' WHERE id = 't1'",
+                    [],
+                )
+                .is_err()
+            );
+
+            // Deleting the parent project sets project_id to NULL rather than deleting the backlog item.
+            conn.execute("DELETE FROM projects WHERE id = 'p1'", [])?;
+            let proj: Option<String> = conn.query_row(
+                "SELECT project_id FROM todo_items WHERE id = 't1'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(proj, None);
+            Ok(())
+        })
     }
 }

@@ -45,6 +45,17 @@ impl AioApp {
             self.toggle_bot_dock(window, cx);
             return true;
         }
+        // Global Ctrl+Shift+T toggles the right-side To-Do / backlog pool drawer from any domain.
+        if (keystroke.modifiers.control || keystroke.modifiers.platform)
+            && keystroke.modifiers.shift
+            && !keystroke.modifiers.alt
+            && keystroke.key.eq_ignore_ascii_case("t")
+            && self.active_modal.is_none()
+            && !self.onboarding.visible
+        {
+            self.toggle_todo_drawer(window, cx);
+            return true;
+        }
         if self.active_modal.is_none()
             && self.machine_popover.is_open()
             && keystroke.key == "escape"

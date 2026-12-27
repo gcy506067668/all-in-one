@@ -6,19 +6,108 @@ use aio_platform::ssh::Host;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
+use super::McpTokenScope;
 use super::policy::{is_production_label, resolve_non_prod_secret};
 use crate::models::{SessionStatus, SessionViewSnapshot};
 use crate::remote::orchestrator::{
     InspectDetailLevel, build_l0_workspace_index, extract_session_content_for_bot,
 };
 use crate::service::{SwitchAgentOutcome, WorkbenchService};
+use crate::todo::{NewTodoInput, TodoPatch, TodoPriority, TodoStatus};
 use crate::vault::{VaultEntryKind, VaultEnv};
 use crate::wiki::{
     create_raw_capture, ensure_wiki_layout, list_wiki_documents, read_wiki_document, search_wiki,
 };
 
-pub(crate) fn tool_definitions() -> Value {
-    json!([
+fn todo_tool_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "aio_todo_add",
+            "description": "将当前讨论中暂不立即实施的想法、缺陷或优化项记录到 AIO 需求池（To-Do），默认自动关联当前项目与会话。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string", "description": "简明的需求/待办标题" },
+                    "detail": { "type": "string", "description": "可选，背景说明、方案要点或验收标准" },
+                    "priority": {
+                        "type": "string",
+                        "enum": ["low", "medium", "high"],
+                        "default": "medium",
+                        "description": "优先级"
+                    },
+                    "tags": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "可选标签列表"
+                    },
+                    "related_files": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "可选相关文件路径"
+                    },
+                    "global": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "为 true 时记录为不绑定项目的全局待办"
+                    },
+                    "project_id": {
+                        "type": "string",
+                        "description": "仅 Bot 总控可用：显式指定归属项目 ID"
+                    }
+                },
+                "required": ["title"]
+            }
+        }),
+        json!({
+            "name": "aio_todo_list",
+            "description": "查询 AIO 需求池（To-Do）中的待办事项，支持按当前项目或全局及状态筛选。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "scope": {
+                        "type": "string",
+                        "enum": ["current_project", "all"],
+                        "description": "默认普通会话为 current_project，Bot 总控为 all"
+                    },
+                    "status": {
+                        "type": "string",
+                        "enum": ["open", "backlog", "in_progress", "done", "archived", "all"],
+                        "default": "open",
+                        "description": "open 包含 backlog 与 in_progress"
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "aio_todo_update",
+            "description": "更新 AIO 需求池中某条待办的状态、标题、详情、优先级或标签。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "待办 ID（支持完整 ID 或唯一 6 位以上前缀）" },
+                    "status": { "type": "string", "enum": ["backlog", "in_progress", "done", "archived"] },
+                    "title": { "type": "string" },
+                    "detail": { "type": "string" },
+                    "priority": { "type": "string", "enum": ["low", "medium", "high"] },
+                    "tags": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["id"]
+            }
+        }),
+    ]
+}
+
+pub(crate) fn tool_definitions(scope: &McpTokenScope) -> Value {
+    if matches!(scope, McpTokenScope::SessionTodo { .. }) {
+        return Value::Array(todo_tool_definitions());
+    }
+    let mut tools = bot_tool_definitions();
+    tools.extend(todo_tool_definitions());
+    Value::Array(tools)
+}
+
+fn bot_tool_definitions() -> Vec<Value> {
+    let Value::Array(items) = json!([
         {
             "name": "aio_list_workspaces",
             "description": "查看 AIO 中所有开发项目、活跃会话、运行状态与待审批列表（L0 全局总览）。",
@@ -190,14 +279,24 @@ pub(crate) fn tool_definitions() -> Value {
                 "required": ["kind", "id"]
             }
         }
-    ])
+    ]) else {
+        unreachable!()
+    };
+    items
 }
 
 pub(super) async fn execute_mcp_tool(
     service: &Arc<WorkbenchService>,
+    scope: &McpTokenScope,
     tool_name: &str,
     args: &Value,
 ) -> Result<String> {
+    if let Some(res) = try_execute_todo_tool(service, scope, tool_name, args) {
+        return res;
+    }
+    if matches!(scope, McpTokenScope::SessionTodo { .. }) {
+        bail!("当前会话 MCP 仅开放需求池（aio_todo_*）工具，无权调用：{tool_name}");
+    }
     if let Some(res) = try_execute_workspace_tool(service, tool_name, args).await {
         return res;
     }
@@ -208,6 +307,181 @@ pub(super) async fn execute_mcp_tool(
         return res;
     }
     bail!("未知的 MCP 工具：{tool_name}")
+}
+
+fn try_execute_todo_tool(
+    service: &Arc<WorkbenchService>,
+    scope: &McpTokenScope,
+    tool_name: &str,
+    args: &Value,
+) -> Option<Result<String>> {
+    let res = match tool_name {
+        "aio_todo_add" => (|| {
+            let title = required_str(args, "title")?.to_owned();
+            let detail = args["detail"].as_str().unwrap_or_default().to_owned();
+            let priority = match args["priority"].as_str() {
+                Some(raw) => TodoPriority::parse_strict(raw)?,
+                None => TodoPriority::Medium,
+            };
+            let tags = string_array_arg(args, "tags");
+            let related_files = string_array_arg(args, "related_files");
+            let is_global = args["global"].as_bool().unwrap_or(false);
+            let (project_id, source_session_id) = match scope {
+                McpTokenScope::SessionTodo {
+                    session_id,
+                    project_id,
+                } => (
+                    (!is_global && !crate::remote::is_internal_project_id(project_id))
+                        .then(|| project_id.clone()),
+                    Some(session_id.clone()),
+                ),
+                McpTokenScope::BotOrchestrator => {
+                    let pid = (!is_global)
+                        .then(|| {
+                            args["project_id"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToOwned::to_owned)
+                        })
+                        .flatten();
+                    (pid, None)
+                }
+            };
+            let item = service.create_todo(NewTodoInput {
+                project_id,
+                title,
+                detail,
+                priority,
+                tags,
+                source_session_id,
+                related_files,
+            })?;
+            let scope_label = item
+                .project_id
+                .as_deref()
+                .and_then(|pid| service.get_project(pid))
+                .map(|p| format!("项目「{}」", p.name))
+                .unwrap_or_else(|| "全局".to_owned());
+            Ok(format!(
+                "已加入需求池（{} · 优先级：{}）\nid: `{}`\n标题：{}",
+                scope_label,
+                item.priority.label(),
+                &item.id[..8.min(item.id.len())],
+                item.title
+            ))
+        })(),
+        "aio_todo_list" => (|| {
+            let default_scope = match scope {
+                McpTokenScope::SessionTodo { .. } => "current_project",
+                McpTokenScope::BotOrchestrator => "all",
+            };
+            let scope_arg = args["scope"].as_str().unwrap_or(default_scope).trim();
+            let project_filter = match (scope_arg, scope) {
+                (
+                    "current_project",
+                    McpTokenScope::SessionTodo { project_id, .. },
+                ) if !crate::remote::is_internal_project_id(project_id) => {
+                    Some(project_id.as_str())
+                }
+                _ => None,
+            };
+            let status_filter = args["status"].as_str().unwrap_or("open").trim();
+            let items: Vec<_> = service
+                .list_todos(project_filter)
+                .into_iter()
+                .filter(|item| match status_filter {
+                    "all" => true,
+                    "open" => item.status.is_open(),
+                    other => TodoStatus::parse_strict(other)
+                        .map(|s| item.status == s)
+                        .unwrap_or(false),
+                })
+                .collect();
+            if !matches!(status_filter, "all" | "open") {
+                TodoStatus::parse_strict(status_filter)?;
+            }
+            if items.is_empty() {
+                return Ok("当前筛选条件下暂无待办记录。".to_owned());
+            }
+            let mut lines = vec![format!("需求池共 {} 条记录：", items.len())];
+            for item in items.iter().take(40) {
+                let short_id = &item.id[..8.min(item.id.len())];
+                let proj = item
+                    .project_id
+                    .as_deref()
+                    .and_then(|pid| service.get_project(pid))
+                    .map(|p| format!(" · {}", p.name))
+                    .unwrap_or_default();
+                let tags = if item.tags.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", item.tags.join(", "))
+                };
+                lines.push(format!(
+                    "- `{short_id}` [{} | 优先级:{}]{proj} {}{tags}",
+                    item.status.label(),
+                    item.priority.label(),
+                    item.title
+                ));
+                if !item.detail.is_empty() {
+                    let preview: String = item.detail.lines().next().unwrap_or_default().chars().take(120).collect();
+                    lines.push(format!("  {preview}"));
+                }
+            }
+            Ok(lines.join("\n"))
+        })(),
+        "aio_todo_update" => (|| {
+            let id_raw = required_str(args, "id")?;
+            let id = service.resolve_todo_id(id_raw)?;
+            let status = match args["status"].as_str() {
+                Some(raw) => Some(TodoStatus::parse_strict(raw)?),
+                None => None,
+            };
+            let priority = match args["priority"].as_str() {
+                Some(raw) => Some(TodoPriority::parse_strict(raw)?),
+                None => None,
+            };
+            let title = args["title"].as_str().map(ToOwned::to_owned);
+            let detail = args["detail"].as_str().map(ToOwned::to_owned);
+            let tags = args
+                .get("tags")
+                .and_then(Value::as_array)
+                .map(|_| string_array_arg(args, "tags"));
+            let updated = service.update_todo(
+                &id,
+                TodoPatch {
+                    title,
+                    detail,
+                    status,
+                    priority,
+                    tags,
+                    ..Default::default()
+                },
+            )?;
+            Ok(format!(
+                "已更新待办 `{}`：[{} | 优先级:{}] {}",
+                &updated.id[..8.min(updated.id.len())],
+                updated.status.label(),
+                updated.priority.label(),
+                updated.title
+            ))
+        })(),
+        _ => return None,
+    };
+    Some(res)
+}
+
+fn string_array_arg(args: &Value, key: &str) -> Vec<String> {
+    args.get(key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 async fn try_execute_workspace_tool(

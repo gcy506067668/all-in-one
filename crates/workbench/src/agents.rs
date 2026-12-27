@@ -86,6 +86,10 @@ fn default_handoff_auto_turns() -> usize {
     crate::AUTO_SUMMARIZE_TURN_THRESHOLD_DEFAULT
 }
 
+fn default_todo_mcp_enabled() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentSettings {
@@ -95,6 +99,10 @@ pub struct AgentSettings {
     pub handoff_mode: crate::HandoffMode,
     #[serde(default = "default_handoff_auto_turns")]
     pub handoff_auto_turns: usize,
+    /// Automatically mounts scoped `aio_todo_*` MCP tools on regular sessions so users can
+    /// ask Agents to capture, list, or update backlog items directly in conversation.
+    #[serde(default = "default_todo_mcp_enabled")]
+    pub todo_mcp_enabled: bool,
 }
 
 impl Default for AgentSettings {
@@ -116,6 +124,7 @@ impl Default for AgentSettings {
                 .collect(),
             handoff_mode: crate::HandoffMode::default(),
             handoff_auto_turns: default_handoff_auto_turns(),
+            todo_mcp_enabled: default_todo_mcp_enabled(),
         }
     }
 }

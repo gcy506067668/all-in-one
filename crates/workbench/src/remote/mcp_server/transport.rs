@@ -1,9 +1,10 @@
-use std::sync::Weak;
+use std::sync::{Arc, Weak};
 
 use anyhow::{Context, Result, bail};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+use super::McpTokenRegistry;
 use super::protocol::dispatch_mcp_http_payload;
 use crate::service::WorkbenchService;
 
@@ -85,7 +86,7 @@ srv.serve_forever()
 
 pub(super) async fn handle_http_connection(
     mut stream: TcpStream,
-    expected_token: &str,
+    registry: Arc<McpTokenRegistry>,
     weak_svc: Weak<WorkbenchService>,
 ) -> Result<()> {
     let mut header_buf = Vec::with_capacity(4096);
@@ -163,7 +164,7 @@ pub(super) async fn handle_http_connection(
     };
     let body = String::from_utf8_lossy(&body_bytes);
     let (status, resp_body) =
-        dispatch_mcp_http_payload(&auth_header, &body, expected_token, &weak_svc).await;
+        dispatch_mcp_http_payload(&auth_header, &body, &registry, &weak_svc).await;
     write_http_response(&mut stream, status, &resp_body).await?;
     Ok(())
 }

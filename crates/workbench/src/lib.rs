@@ -9,6 +9,7 @@ pub mod remote;
 pub mod repo;
 pub mod service;
 pub mod terminal;
+pub mod todo;
 pub mod vault;
 pub mod wiki;
 
@@ -36,6 +37,9 @@ pub use service::{
     CommandOutcome, ExistingWorktreeInfo, PromptDelivery, PromptDispatchOutcome, PromptRequest,
     SessionCommand, SessionWorkdirSpec, SwitchAgentOutcome, WorkbenchService, is_image_path,
     list_workspace_files, normalize_image_payload,
+};
+pub use todo::{
+    NewTodoInput, TodoItem, TodoPatch, TodoPriority, TodoStatus, build_todo_session_prompt,
 };
 pub use vault::{
     VaultEntry, VaultEntryDraft, VaultEntryKind, VaultEnv, VaultSecretField, VaultSecretPayload,

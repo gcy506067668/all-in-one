@@ -6,6 +6,7 @@ use rusqlite::params;
 use std::collections::BTreeSet;
 
 use crate::models::{ProjectRecord, SessionRecord, SessionStatus, TimelineItem, UiPrefs};
+use crate::todo::{TodoItem, TodoPriority, TodoStatus};
 use crate::vault::VaultEntry;
 
 const SETTINGS_KEY: &str = "workbench.agents";
@@ -542,6 +543,104 @@ impl WorkbenchRepo {
     pub fn save_vault_entries(&self, entries: &[VaultEntry]) -> Result<()> {
         let json = serde_json::to_string(entries)?;
         self.db.set_kv(VAULT_ENTRIES_KEY, &json)
+    }
+
+    pub fn list_todos(&self) -> Result<Vec<TodoItem>> {
+        self.db.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, project_id, title, detail, status, priority, tags_json,
+                        source_session_id, linked_session_id, related_files_json,
+                        created_at, updated_at
+                 FROM todo_items
+                 ORDER BY updated_at DESC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                let status_str: String = row.get(4)?;
+                let priority_str: String = row.get(5)?;
+                let tags_json: String = row.get(6)?;
+                let files_json: String = row.get(9)?;
+                let status = TodoStatus::parse_strict(&status_str).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        4,
+                        rusqlite::types::Type::Text,
+                        Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())),
+                    )
+                })?;
+                let priority = TodoPriority::parse_strict(&priority_str).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        5,
+                        rusqlite::types::Type::Text,
+                        Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())),
+                    )
+                })?;
+                Ok(TodoItem {
+                    id: row.get(0)?,
+                    project_id: row.get(1)?,
+                    title: row.get(2)?,
+                    detail: row.get(3)?,
+                    status,
+                    priority,
+                    tags: serde_json::from_str(&tags_json).unwrap_or_default(),
+                    source_session_id: row.get(7)?,
+                    linked_session_id: row.get(8)?,
+                    related_files: serde_json::from_str(&files_json).unwrap_or_default(),
+                    created_at: row.get(10)?,
+                    updated_at: row.get(11)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for item in rows {
+                out.push(item?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn upsert_todo(&self, item: &TodoItem) -> Result<()> {
+        let tags_json = serde_json::to_string(&item.tags)?;
+        let files_json = serde_json::to_string(&item.related_files)?;
+        self.db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO todo_items (
+                    id, project_id, title, detail, status, priority, tags_json,
+                    source_session_id, linked_session_id, related_files_json,
+                    created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 ON CONFLICT(id) DO UPDATE SET
+                    project_id = excluded.project_id,
+                    title = excluded.title,
+                    detail = excluded.detail,
+                    status = excluded.status,
+                    priority = excluded.priority,
+                    tags_json = excluded.tags_json,
+                    source_session_id = excluded.source_session_id,
+                    linked_session_id = excluded.linked_session_id,
+                    related_files_json = excluded.related_files_json,
+                    updated_at = excluded.updated_at",
+                params![
+                    item.id,
+                    item.project_id,
+                    item.title,
+                    item.detail,
+                    item.status.as_str(),
+                    item.priority.as_str(),
+                    tags_json,
+                    item.source_session_id,
+                    item.linked_session_id,
+                    files_json,
+                    item.created_at,
+                    item.updated_at,
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn delete_todo(&self, id: &str) -> Result<bool> {
+        self.db.with_conn(|conn| {
+            let affected = conn.execute("DELETE FROM todo_items WHERE id = ?1", params![id])?;
+            Ok(affected > 0)
+        })
     }
 }
 

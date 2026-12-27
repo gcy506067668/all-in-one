@@ -622,6 +622,7 @@ impl AioApp {
             .child(self.handoff_settings_card(
                 settings.handoff_mode,
                 settings.handoff_auto_turns,
+                settings.todo_mcp_enabled,
                 cx,
             ))
             .into_any_element()
@@ -882,6 +883,7 @@ impl AioApp {
         &self,
         current: HandoffMode,
         auto_turns: usize,
+        todo_mcp_enabled: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let turns = clamp_handoff_threshold(auto_turns);
@@ -979,6 +981,28 @@ impl AioApp {
                     .child(icon(IconName::Plus, 13.)),
             );
 
+        let todo_mcp_switch = Switch::new("settings-todo-mcp-enabled")
+            .small()
+            .accessibility_label("普通会话默认挂载需求池 MCP 工具")
+            .checked(todo_mcp_enabled)
+            .on_change(cx.listener(|this, enabled: &bool, _, cx| {
+                let mut s = this.service.agent_settings();
+                s.todo_mcp_enabled = *enabled;
+                if let Err(err) = this.service.save_agent_settings(s) {
+                    this.show_toast(format!("保存设置失败：{err}"), cx);
+                } else {
+                    this.show_toast(
+                        if *enabled {
+                            "已开启普通会话需求池 MCP 工具（新会话或重连后生效）"
+                        } else {
+                            "已关闭普通会话需求池 MCP 工具（新会话或重连后生效）"
+                        },
+                        cx,
+                    );
+                }
+                cx.notify();
+            }));
+
         surface_card()
             .child(setting_row("跨 Agent 上下文交接", None, switcher))
             .when(current == HandoffMode::Auto, |card| {
@@ -988,6 +1012,18 @@ impl AioApp {
                     threshold_stepper,
                 ))
             })
+            .child(row_divider())
+            .child(setting_row(
+                "对话默认挂载需求池 MCP（todo_*）",
+                Some(
+                    div()
+                        .text_size(text_micro())
+                        .text_color(c(TEXT_MUTED))
+                        .child("允许普通会话中的智能体直接记录、查询或更新需求池待办（新建或重连会话生效）")
+                        .into_any_element(),
+                ),
+                todo_mcp_switch,
+            ))
     }
 
     fn cli_path_row(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {

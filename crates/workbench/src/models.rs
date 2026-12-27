@@ -388,6 +388,7 @@ pub enum WorkbenchEvent {
     },
     CliHealthUpdated,
     VaultChanged,
+    TodosChanged,
     RemoteStatusChanged,
 }
 

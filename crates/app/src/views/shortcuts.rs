@@ -81,6 +81,12 @@ pub const SHORTCUT_CATALOG: &[ShortcutEntry] = &[
     },
     ShortcutEntry {
         category: ShortcutCategory::Global,
+        title: "展开 / 收起待办需求池",
+        description: "在任意工作域右侧打开轻量需求池，支持对话 MCP 自动记录、手动管理与一键开始实现",
+        keys: &["Ctrl+Shift+T"],
+    },
+    ShortcutEntry {
+        category: ShortcutCategory::Global,
         title: "知识库快捷调用",
         description: "随时秒搜密码、常用命令、笔记与链接，直输终端或脱敏引用给 AI",
         keys: &["Ctrl+Shift+K"],

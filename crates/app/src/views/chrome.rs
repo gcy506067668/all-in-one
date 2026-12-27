@@ -347,6 +347,8 @@ impl AioApp {
             aio_workbench::WeixinRemoteIndicator::None => None,
         };
         let bot_active = self.bot_dock_open;
+        let todo_active = self.todo_drawer.open;
+        let open_todos = self.service.open_todo_count();
         let settings_active = self.domain == DomainTab::Settings;
         let kbd_label = if is_macos { "⌘K" } else { "Ctrl K" };
 
@@ -386,6 +388,71 @@ impl AioApp {
                     }))
                     .child("命令面板")
                     .child(kbd_hint(kbd_label)),
+            )
+            .child(
+                div()
+                    .id("titlebar-todo-drawer-btn")
+                    .h(px(30.0))
+                    .px_2p5()
+                    .rounded(px(RADIUS_MD))
+                    .bg(if todo_active { c(BG_ACTIVE) } else { c(BG_INPUT) })
+                    .border_1()
+                    .border_color(if todo_active {
+                        c(BORDER_STRONG)
+                    } else {
+                        c(BORDER_SUBTLE)
+                    })
+                    .shadow(control_inset_shadow())
+                    .cursor_pointer()
+                    .hover(|s| {
+                        s.bg(if todo_active {
+                            c(BG_ACTIVE)
+                        } else {
+                            c(BG_CONTROL_HOVER)
+                        })
+                        .border_color(c(BORDER_STRONG))
+                        .text_color(c(TEXT_PRIMARY))
+                    })
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_size(crate::theme::text_caption())
+                    .text_color(c(if todo_active {
+                        TEXT_PRIMARY
+                    } else {
+                        TEXT_SECONDARY
+                    }))
+                    .tooltip(tip(if is_macos {
+                        "展开 / 收起待办需求池 (⌘⇧T)"
+                    } else {
+                        "展开 / 收起待办需求池 (Ctrl+Shift+T)"
+                    }))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_todo_drawer(window, cx);
+                    }))
+                    .child(
+                        icon(IconName::Inbox, 13.0).text_color(if todo_active {
+                            c(TEXT_PRIMARY)
+                        } else {
+                            c(TEXT_SECONDARY)
+                        }),
+                    )
+                    .child("需求池")
+                    .when(open_todos > 0, |d| {
+                        d.child(
+                            div()
+                                .px_1p5()
+                                .rounded_full()
+                                .bg(c(BG_CARD))
+                                .border_1()
+                                .border_color(c(BORDER_SUBTLE))
+                                .font_family("JetBrains Mono")
+                                .text_size(crate::theme::text_micro())
+                                .text_color(c(TEXT_SECONDARY))
+                                .child(open_todos.to_string()),
+                        )
+                    }),
             )
             .child(
                 div()

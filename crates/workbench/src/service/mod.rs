@@ -182,6 +182,7 @@ pub struct WorkbenchService {
     pub(crate) agents: Agents,
     vault_entries: RwLock<Vec<VaultEntry>>,
     vault_secrets: OsSecretStore,
+    todos: RwLock<Vec<crate::todo::TodoItem>>,
     pub(crate) remote: crate::remote::RemoteBridge,
     hosts_cache: RwLock<Option<Vec<aio_platform::ssh::Host>>>,
     pub(crate) persistence: persistence::SessionPersistence,
@@ -227,6 +228,7 @@ impl WorkbenchService {
 
         let projects = repo.list_projects()?;
         let vault_entries = repo.load_vault_entries().unwrap_or_default();
+        let todos = repo.list_todos().unwrap_or_default();
         let mut agent_threads = repo.load_session_agent_threads().unwrap_or_default();
         let session_ref_summaries = repo.load_session_ref_summaries().unwrap_or_default();
         let mut sessions_map = HashMap::new();
@@ -279,6 +281,7 @@ impl WorkbenchService {
             agents,
             vault_entries: RwLock::new(vault_entries),
             vault_secrets,
+            todos: RwLock::new(todos),
             remote,
             hosts_cache: RwLock::new(None),
             persistence: persistence::SessionPersistence::new(initial_revisions),
@@ -317,6 +320,163 @@ impl WorkbenchService {
         if let Err(err) = self.repo.save_ui_prefs(prefs) {
             tracing::warn!(%err, "failed to persist ui prefs");
         }
+    }
+
+    pub fn list_todos(&self, project_id: Option<&str>) -> Vec<crate::todo::TodoItem> {
+        let mut items: Vec<_> = self
+            .todos
+            .read()
+            .expect("todos lock")
+            .iter()
+            .filter(|item| match project_id {
+                Some(pid) => item.project_id.as_deref() == Some(pid),
+                None => true,
+            })
+            .cloned()
+            .collect();
+        items.sort_by(|a, b| {
+            a.status
+                .is_open()
+                .cmp(&b.status.is_open())
+                .reverse()
+                .then_with(|| a.priority.rank().cmp(&b.priority.rank()))
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+        });
+        items
+    }
+
+    pub fn open_todo_count(&self) -> usize {
+        self.todos
+            .read()
+            .expect("todos lock")
+            .iter()
+            .filter(|item| item.status.is_open())
+            .count()
+    }
+
+    pub fn get_todo(&self, id: &str) -> Option<crate::todo::TodoItem> {
+        self.todos
+            .read()
+            .expect("todos lock")
+            .iter()
+            .find(|item| item.id == id)
+            .cloned()
+    }
+
+    /// Resolves either an exact Todo ID or an unambiguous 6+ character prefix (convenient for MCP tool calls).
+    pub fn resolve_todo_id(&self, id_or_prefix: &str) -> Result<String> {
+        let needle = id_or_prefix.trim();
+        anyhow::ensure!(!needle.is_empty(), "待办 ID 不能为空");
+        let guard = self.todos.read().expect("todos lock");
+        if let Some(exact) = guard.iter().find(|item| item.id == needle) {
+            return Ok(exact.id.clone());
+        }
+        if needle.len() >= 6 {
+            let matches: Vec<&str> = guard
+                .iter()
+                .filter(|item| item.id.starts_with(needle))
+                .map(|item| item.id.as_str())
+                .collect();
+            match matches.as_slice() {
+                [only] => return Ok((*only).to_owned()),
+                [] => {}
+                _ => anyhow::bail!("待办 ID 前缀 '{needle}' 匹配到多条记录，请提供更完整的 ID"),
+            }
+        }
+        anyhow::bail!("未找到 ID 为 '{needle}' 的待办记录")
+    }
+
+    pub fn create_todo(&self, input: crate::todo::NewTodoInput) -> Result<crate::todo::TodoItem> {
+        let title = input.title.trim().to_owned();
+        anyhow::ensure!(!title.is_empty(), "待办标题不能为空");
+        let now = chrono::Utc::now().to_rfc3339();
+        let project_id = input
+            .project_id
+            .filter(|pid| !crate::remote::is_internal_project_id(pid) && self.get_project(pid).is_some());
+        let source_session_id = input
+            .source_session_id
+            .filter(|sid| self.sessions.read().expect("sessions lock").contains_key(sid));
+        let item = crate::todo::TodoItem {
+            id: uuid::Uuid::new_v4().to_string(),
+            project_id,
+            title,
+            detail: input.detail.trim().to_owned(),
+            status: crate::todo::TodoStatus::Backlog,
+            priority: input.priority,
+            tags: crate::todo::normalize_string_list(input.tags),
+            source_session_id,
+            linked_session_id: None,
+            related_files: crate::todo::normalize_string_list(input.related_files),
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        self.repo.upsert_todo(&item)?;
+        self.todos.write().expect("todos lock").insert(0, item.clone());
+        let _ = self.events_tx.send(WorkbenchEvent::TodosChanged);
+        Ok(item)
+    }
+
+    pub fn update_todo(
+        &self,
+        id: &str,
+        patch: crate::todo::TodoPatch,
+    ) -> Result<crate::todo::TodoItem> {
+        let mut updated = self
+            .get_todo(id)
+            .ok_or_else(|| anyhow::anyhow!("未找到待办记录：{id}"))?;
+        if let Some(title) = patch.title {
+            let trimmed = title.trim();
+            anyhow::ensure!(!trimmed.is_empty(), "待办标题不能为空");
+            updated.title = trimmed.to_owned();
+        }
+        if let Some(detail) = patch.detail {
+            updated.detail = detail.trim().to_owned();
+        }
+        if let Some(status) = patch.status {
+            updated.status = status;
+        }
+        if let Some(priority) = patch.priority {
+            updated.priority = priority;
+        }
+        if let Some(tags) = patch.tags {
+            updated.tags = crate::todo::normalize_string_list(tags);
+        }
+        if let Some(project_id) = patch.project_id {
+            updated.project_id = project_id.filter(|pid| {
+                !crate::remote::is_internal_project_id(pid) && self.get_project(pid).is_some()
+            });
+        }
+        if let Some(linked_session_id) = patch.linked_session_id {
+            updated.linked_session_id = linked_session_id
+                .filter(|sid| self.sessions.read().expect("sessions lock").contains_key(sid));
+        }
+        if let Some(related_files) = patch.related_files {
+            updated.related_files = crate::todo::normalize_string_list(related_files);
+        }
+        updated.updated_at = chrono::Utc::now().to_rfc3339();
+        self.repo.upsert_todo(&updated)?;
+        {
+            let mut guard = self.todos.write().expect("todos lock");
+            if let Some(slot) = guard.iter_mut().find(|item| item.id == updated.id) {
+                *slot = updated.clone();
+            } else {
+                guard.insert(0, updated.clone());
+            }
+        }
+        let _ = self.events_tx.send(WorkbenchEvent::TodosChanged);
+        Ok(updated)
+    }
+
+    pub fn delete_todo(&self, id: &str) -> Result<bool> {
+        let deleted = self.repo.delete_todo(id)?;
+        if deleted {
+            self.todos
+                .write()
+                .expect("todos lock")
+                .retain(|item| item.id != id);
+            let _ = self.events_tx.send(WorkbenchEvent::TodosChanged);
+        }
+        Ok(deleted)
     }
 
     /// Persists UI preferences off the UI thread with single-worker coalescing so rapid
@@ -1107,6 +1267,23 @@ impl WorkbenchService {
                     .injection_for_env(&project.env, self)
                     .await?,
             ]
+        } else if self.agent_settings().todo_mcp_enabled {
+            match self
+                .remote
+                .mcp_hub
+                .injection_for_session_todo(&project.env, self, &record.id, &record.project_id)
+                .await
+            {
+                Ok(inj) => vec![inj],
+                Err(err) => {
+                    tracing::warn!(
+                        session_id = %record.id,
+                        %err,
+                        "failed to mount session todo MCP; continuing without todo tools"
+                    );
+                    Vec::new()
+                }
+            }
         } else {
             Vec::new()
         };
@@ -1858,6 +2035,7 @@ impl WorkbenchService {
     }
 
     pub fn disconnect_session(&self, session_id: &str) -> Result<()> {
+        self.remote.mcp_hub.revoke_session(session_id);
         self.in_flight_turns.lock().unwrap().remove(session_id);
         self.cancel_requested_at.lock().unwrap().remove(session_id);
         let live = self.live.write().expect("live lock").remove(session_id);

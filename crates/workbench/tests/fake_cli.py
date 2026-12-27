@@ -20,8 +20,12 @@ if sys.argv[1:] == ["usage", "--json"]:
     send({"status": "SUCCESS", "command": {"data": {"groups": []}}})
     sys.exit()
 
-assert sys.argv[1:] in (["acp", "--stdio"], ["app-server", "--stdio"])
-is_acp = sys.argv[1] == "acp"
+argv = list(sys.argv[1:])
+# Codex injects per-process MCP overrides via leading `-c key=value` pairs before `app-server`.
+while len(argv) >= 2 and argv[0] == "-c":
+    argv = argv[2:]
+assert argv in (["acp", "--stdio"], ["app-server", "--stdio"]), f"unexpected argv: {sys.argv[1:]}"
+is_acp = argv[0] == "acp"
 is_initialized = False
 turn_number = 0
 loaded_thread = None

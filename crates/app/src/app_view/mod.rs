@@ -210,6 +210,7 @@ pub struct AioApp {
     pub rename_input: Entity<InputState>,
     pub feedback_input: Entity<InputState>,
     pub bot_dock_open: bool,
+    pub todo_drawer: crate::views::todo_drawer::TodoDrawerState,
     pub bot_session_id: Option<String>,
     pub attach_target_slot: crate::views::agent_stage::TimelineSlot,
     pub bot_dock_seen_timeline_len: usize,
@@ -531,6 +532,25 @@ impl AioApp {
         let shortcuts_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("搜索快捷键名称、说明或按键...")
         });
+        let todo_drawer = crate::views::todo_drawer::TodoDrawerState::new(window, cx);
+        let sub_todo_quick = cx.subscribe_in(
+            &todo_drawer.quick_input,
+            window,
+            |this, _state, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_quick_todo(window, cx);
+                }
+            },
+        );
+        let sub_todo_edit_title = cx.subscribe_in(
+            &todo_drawer.edit_title_input,
+            window,
+            |this, _state, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.save_edit_todo(cx);
+                }
+            },
+        );
         let rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("输入新名称"));
 
         let sub_project_path = cx.subscribe_in(
@@ -967,6 +987,7 @@ impl AioApp {
             feedback_input: cx
                 .new(|cx| InputState::new(window, cx).placeholder("描述你遇到的问题或建议")),
             bot_dock_open: false,
+            todo_drawer,
             bot_session_id: initial_bot_session_id,
             attach_target_slot: crate::views::agent_stage::TimelineSlot::Main,
             bot_dock_seen_timeline_len: initial_bot_seen_len,
@@ -990,6 +1011,8 @@ impl AioApp {
                 sub_sidebar_filter,
                 sub_shortcuts_search,
                 sub_rename,
+                sub_todo_quick,
+                sub_todo_edit_title,
                 sub_bot_dock_input,
                 sub_keys,
             ],
@@ -2688,7 +2711,7 @@ impl Render for AioApp {
                 let right_pad = f32::from(paddings.right);
                 let win_w = f32::from(window.viewport_size().width);
                 let full_workspace_width = win_w - left_pad - right_pad;
-                let bot_dock_reserved = if this.bot_dock_open {
+                let bot_dock_reserved = if this.bot_dock_open || this.todo_drawer.open {
                     let (b_min, b_max) =
                         RightPaneSize::Conversation.bounds_for_stage(full_workspace_width);
                     this.right_panes.conversation.clamp(b_min, b_max) + 12.0
@@ -2838,7 +2861,7 @@ impl Render for AioApp {
                         let (bot_min, bot_max) =
                             RightPaneSize::Conversation.bounds_for_stage(full_workspace_width);
                         let bot_dock_w = self.right_panes.conversation.clamp(bot_min, bot_max);
-                        let workspace_width = if self.bot_dock_open {
+                        let workspace_width = if self.bot_dock_open || self.todo_drawer.open {
                             (full_workspace_width - (bot_dock_w + 12.0)).max(320.0)
                         } else {
                             full_workspace_width
@@ -3168,6 +3191,9 @@ impl Render for AioApp {
                             )
                             .when(self.bot_dock_open, |d| {
                                 d.child(self.render_bot_dock(bot_dock_w, cx))
+                            })
+                            .when(self.todo_drawer.open, |d| {
+                                d.child(self.render_todo_drawer(bot_dock_w, cx))
                             })
                     })
             .when_some(self.toast_message.clone(), |d, msg| {

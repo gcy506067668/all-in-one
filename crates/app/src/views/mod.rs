@@ -18,5 +18,6 @@ pub mod shortcuts;
 pub mod sidebar;
 pub mod sql;
 pub mod terminal;
+pub mod todo_drawer;
 pub mod vault;
 pub mod workspace_sidebar;

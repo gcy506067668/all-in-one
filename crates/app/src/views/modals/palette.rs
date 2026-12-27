@@ -67,6 +67,7 @@ struct PaletteCacheKey {
     scope: PaletteScope,
     domain: DomainTab,
     bot_dock_open: bool,
+    todo_drawer_open: bool,
     sidebar_open: bool,
     light_theme: bool,
 }
@@ -131,6 +132,7 @@ enum PaletteAction {
     SwitchDomain(DomainTab),
     NewSession,
     AddProject,
+    ToggleTodoDrawer,
     ToggleBotDock,
     OpenVaultPicker,
     ToggleTheme,
@@ -296,6 +298,7 @@ impl AioApp {
             scope: self.palette.scope,
             domain: self.domain,
             bot_dock_open: self.bot_dock_open,
+            todo_drawer_open: self.todo_drawer.open,
             sidebar_open: self.sidebars.is_open(self.domain),
             light_theme: is_light_theme(),
         };
@@ -387,6 +390,10 @@ impl AioApp {
             }
             PaletteAction::AddProject => {
                 self.open_add_project_modal(window, cx);
+            }
+            PaletteAction::ToggleTodoDrawer => {
+                self.close_modal(cx);
+                self.toggle_todo_drawer(window, cx);
             }
             PaletteAction::ToggleBotDock => {
                 self.close_modal(cx);
@@ -545,6 +552,11 @@ impl AioApp {
         } else {
             "打开 Bot 助手"
         };
+        let todo_label = if self.todo_drawer.open {
+            "收起待办需求池"
+        } else {
+            "打开待办需求池"
+        };
 
         struct ActionDef {
             id: &'static str,
@@ -574,6 +586,15 @@ impl AioApp {
                 shortcut: None,
                 keywords: "add project repo workspace 项目 工作区",
                 action: PaletteAction::AddProject,
+            },
+            ActionDef {
+                id: "act-todo-drawer",
+                icon: IconName::Inbox,
+                title: todo_label,
+                subtitle: Some("记录待办需求或一键开启实现会话"),
+                shortcut: Some(if is_macos { "⌘⇧T" } else { "Ctrl+Shift+T" }),
+                keywords: "todo backlog task inbox 需求池 待办 任务",
+                action: PaletteAction::ToggleTodoDrawer,
             },
             ActionDef {
                 id: "act-bot",
