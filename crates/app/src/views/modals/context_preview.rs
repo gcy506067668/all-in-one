@@ -147,87 +147,91 @@ impl AioApp {
     /// `数据库: ...`, or Vault secret/snippet badge) back to its live item and opens
     /// the corresponding preview modal.
     pub(crate) fn preview_sent_context_badge(&mut self, badge: &str, cx: &mut Context<Self>) {
-        if let Some(needle) = badge.strip_prefix("需求: ") {
-            let stripped_title = needle.split_once("] ").map(|(_, t)| t).unwrap_or(needle);
-            let matched = self.service.list_todos(None).into_iter().find(|t| {
-                format!("[{}] {}", t.priority.label(), t.title) == needle
-                    || t.title == stripped_title
-            });
-            if let Some(todo) = matched {
-                self.open_todo_detail_modal(todo.id, cx);
-            } else {
-                self.show_toast("该需求已不存在于需求池", cx);
-            }
-            return;
-        }
-        if let Some(needle) = badge.strip_prefix("会话: ") {
-            let matched = self
-                .service
-                .list_mentionable_sessions(None)
-                .into_iter()
-                .find(|s| {
-                    let full = if s.project_name.is_empty() {
-                        format!("{} ({}轮)", s.title, s.turn_count)
-                    } else {
-                        format!("{} [{} · {}轮]", s.title, s.project_name, s.turn_count)
-                    };
-                    full == needle
-                        || needle
-                            .strip_prefix(s.title.as_str())
-                            .is_some_and(|rest| rest.starts_with(" [") || rest.starts_with(" ("))
+        use crate::views::agent_stage::{ContextBadgeKind, parse_context_badge};
+
+        let (kind, needle) = parse_context_badge(badge);
+        match kind {
+            ContextBadgeKind::Todo => {
+                let stripped_title = needle.split_once("] ").map(|(_, t)| t).unwrap_or(needle);
+                let matched = self.service.list_todos(None).into_iter().find(|t| {
+                    format!("[{}] {}", t.priority.label(), t.title) == needle
+                        || t.title == stripped_title
                 });
-            if let Some(sess) = matched {
-                self.open_context_ref_preview_modal(ContextRefPreviewKind::Session(sess), cx);
-            } else {
-                self.show_toast("该关联会话已不存在或已归档", cx);
+                if let Some(todo) = matched {
+                    self.open_todo_detail_modal(todo.id, cx);
+                } else {
+                    self.show_toast("该需求已不存在于需求池", cx);
+                }
             }
-            return;
-        }
-        if let Some(needle) = badge.strip_prefix("主机: ") {
-            let matched = self
-                .hosts
-                .read(cx)
-                .list_hosts()
-                .iter()
-                .find(|h| format!("{} ({})", h.name, h.endpoint()) == needle)
-                .cloned();
-            if let Some(host) = matched {
-                self.open_context_ref_preview_modal(ContextRefPreviewKind::Host(host), cx);
-            } else {
-                self.show_toast("该主机配置已不存在", cx);
+            ContextBadgeKind::Session => {
+                let matched = self
+                    .service
+                    .list_mentionable_sessions(None)
+                    .into_iter()
+                    .find(|s| {
+                        let full = if s.project_name.is_empty() {
+                            format!("{} ({}轮)", s.title, s.turn_count)
+                        } else {
+                            format!("{} [{} · {}轮]", s.title, s.project_name, s.turn_count)
+                        };
+                        full == needle
+                            || needle
+                                .strip_prefix(s.title.as_str())
+                                .is_some_and(|rest| rest.starts_with(" [") || rest.starts_with(" ("))
+                    });
+                if let Some(sess) = matched {
+                    self.open_context_ref_preview_modal(ContextRefPreviewKind::Session(sess), cx);
+                } else {
+                    self.show_toast("该关联会话已不存在或已归档", cx);
+                }
             }
-            return;
-        }
-        if let Some(needle) = badge.strip_prefix("数据库: ") {
-            let matched = self
-                .sql
-                .read(cx)
-                .list_mention_targets()
-                .into_iter()
-                .find(|d| {
-                    let expected = if d.endpoint.is_empty() {
-                        format!("[{}] {}", d.engine_label, d.name)
-                    } else {
-                        format!("[{}] {} ({})", d.engine_label, d.name, d.endpoint)
-                    };
-                    expected == needle
-                });
-            if let Some(db) = matched {
-                self.open_context_ref_preview_modal(ContextRefPreviewKind::Database(db), cx);
-            } else {
-                self.show_toast("该数据源配置已不存在", cx);
+            ContextBadgeKind::Host => {
+                let matched = self
+                    .hosts
+                    .read(cx)
+                    .list_hosts()
+                    .iter()
+                    .find(|h| format!("{} ({})", h.name, h.endpoint()) == needle)
+                    .cloned();
+                if let Some(host) = matched {
+                    self.open_context_ref_preview_modal(ContextRefPreviewKind::Host(host), cx);
+                } else {
+                    self.show_toast("该主机配置已不存在", cx);
+                }
             }
-            return;
-        }
-        let matched_vault = self
-            .service
-            .list_vault_entries()
-            .into_iter()
-            .find(|e| aio_workbench::format_vault_ref_badge(e) == badge || e.title == badge);
-        if let Some(entry) = matched_vault {
-            self.open_context_ref_preview_modal(ContextRefPreviewKind::Vault(entry), cx);
-        } else {
-            self.show_toast("该引用条目已不存在", cx);
+            ContextBadgeKind::Database => {
+                let matched = self
+                    .sql
+                    .read(cx)
+                    .list_mention_targets()
+                    .into_iter()
+                    .find(|d| {
+                        let expected = if d.endpoint.is_empty() {
+                            format!("[{}] {}", d.engine_label, d.name)
+                        } else {
+                            format!("[{}] {} ({})", d.engine_label, d.name, d.endpoint)
+                        };
+                        expected == needle
+                    });
+                if let Some(db) = matched {
+                    self.open_context_ref_preview_modal(ContextRefPreviewKind::Database(db), cx);
+                } else {
+                    self.show_toast("该数据源配置已不存在", cx);
+                }
+            }
+            ContextBadgeKind::Terminal => {}
+            ContextBadgeKind::Vault => {
+                let matched_vault = self
+                    .service
+                    .list_vault_entries()
+                    .into_iter()
+                    .find(|e| aio_workbench::format_vault_ref_badge(e) == needle || e.title == needle);
+                if let Some(entry) = matched_vault {
+                    self.open_context_ref_preview_modal(ContextRefPreviewKind::Vault(entry), cx);
+                } else {
+                    self.show_toast("该引用条目已不存在", cx);
+                }
+            }
         }
     }
 

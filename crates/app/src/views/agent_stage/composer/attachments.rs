@@ -12,10 +12,10 @@ use super::super::single_line_preview;
 use super::super::timeline::TimelineSlot;
 use crate::app_view::{AioApp, ContextRefPreviewKind};
 use crate::theme::{
-    ACCENT_AMBER, ACCENT_AMBER_BG, ACCENT_AMBER_BORDER, ACCENT_BLUE, ACCENT_BLUE_BG, ACCENT_GREEN,
-    ACCENT_GREEN_BG, ACCENT_RED, ACCENT_RED_BG, BG_CARD, BG_FLOAT, BG_HOVER, BG_INPUT, BG_PANEL,
-    BORDER_FLOAT, BORDER_STRONG, BORDER_SUBTLE, IconName, RADIUS_LG, RADIUS_MD, RADIUS_SM,
-    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, c, icon, text_micro, tip,
+    ACCENT_AMBER, ACCENT_AMBER_BG, ACCENT_AMBER_BORDER, ACCENT_BLUE, ACCENT_BLUE_BG, ACCENT_RED,
+    ACCENT_RED_BG, BG_CARD, BG_FLOAT, BG_HOVER, BG_INPUT, BG_PANEL, BORDER_FLOAT, BORDER_STRONG,
+    BORDER_SUBTLE, IconName, RADIUS_LG, RADIUS_MD, RADIUS_SM, TEXT_MUTED, TEXT_PRIMARY,
+    TEXT_SECONDARY, c, icon, text_micro, tip,
 };
 use crate::ui::{control_inset_shadow, count_pill, popover_shadow, surface_card};
 
@@ -770,54 +770,18 @@ impl AioApp {
             let mut ref_chips: Vec<AnyElement> = Vec::with_capacity(total_ref_chips + 1);
 
             for (idx, ctx_ref) in pending_ctx.iter().enumerate() {
-                let (icon_name, bg_color, border_color, hover_border, icon_color) = match ctx_ref {
-                    PendingContextRef::Todo(_) => (
-                        IconName::Inbox,
-                        ACCENT_BLUE_BG,
-                        crate::theme::ACCENT_BLUE_BORDER,
-                        ACCENT_BLUE,
-                        ACCENT_BLUE,
-                    ),
-                    PendingContextRef::Session(_) => (
-                        IconName::MessagesSquare,
-                        crate::theme::ACCENT_PURPLE_BG,
-                        crate::theme::ACCENT_PURPLE_BORDER,
-                        crate::theme::ACCENT_PURPLE,
-                        crate::theme::ACCENT_PURPLE,
-                    ),
-                    PendingContextRef::Host(_) => (
-                        IconName::Server,
-                        ACCENT_GREEN_BG,
-                        crate::theme::ACCENT_GREEN_BORDER,
-                        ACCENT_GREEN,
-                        ACCENT_GREEN,
-                    ),
-                    PendingContextRef::Database(_) => (
-                        IconName::Database,
-                        ACCENT_BLUE_BG,
-                        crate::theme::ACCENT_BLUE_BORDER,
-                        ACCENT_BLUE,
-                        ACCENT_BLUE,
-                    ),
-                    PendingContextRef::Terminal(_) => (
-                        IconName::Terminal,
-                        ACCENT_BLUE_BG,
-                        crate::theme::ACCENT_BLUE_BORDER,
-                        ACCENT_BLUE,
-                        ACCENT_BLUE,
-                    ),
-                };
+                let vis = ctx_ref.badge_kind().visual();
                 let ctx_for_click = ctx_ref.clone();
                 ref_chips.push(
                     render_pending_ref_chip(
                         PendingRefChipSpec {
                             id_prefix: format!("{prefix}-pending-ctx-ref"),
                             idx,
-                            icon_name,
-                            icon_color,
-                            bg_color,
-                            border_color,
-                            hover_border_color: hover_border,
+                            icon_name: vis.icon,
+                            icon_color: vis.fg,
+                            bg_color: vis.bg,
+                            border_color: vis.border,
+                            hover_border_color: vis.fg,
                             max_width: 240.0,
                             label: ctx_ref.chip_label(),
                             tooltip: ctx_ref.tooltip_text(),

@@ -10,6 +10,120 @@ use aio_platform::ssh::{Auth, Host};
 use aio_workbench::{SessionMentionInfo, TodoItem, VaultEntry, build_todos_session_prompt};
 use uuid::Uuid;
 
+use crate::theme::{
+    ACCENT_AMBER, ACCENT_AMBER_BG, ACCENT_AMBER_BORDER, ACCENT_BLUE, ACCENT_BLUE_BG,
+    ACCENT_BLUE_BORDER, ACCENT_GREEN, ACCENT_GREEN_BG, ACCENT_GREEN_BORDER, ACCENT_PURPLE,
+    ACCENT_PURPLE_BG, ACCENT_PURPLE_BORDER, IconName,
+};
+
+/// Closed taxonomy of `@` context badges shared by composer chips, persisted timeline badges,
+/// and sent-badge click-to-preview resolution (single source of truth for prefixes & styling).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextBadgeKind {
+    Todo,
+    Session,
+    Host,
+    Database,
+    Terminal,
+    Vault,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ContextBadgeVisual {
+    pub icon: IconName,
+    pub fg: u32,
+    pub bg: u32,
+    pub border: u32,
+}
+
+impl ContextBadgeKind {
+    pub const fn storage_prefix(self) -> Option<&'static str> {
+        match self {
+            Self::Todo => Some("需求: "),
+            Self::Session => Some("会话: "),
+            Self::Host => Some("主机: "),
+            Self::Database => Some("数据库: "),
+            Self::Terminal => Some("终端: "),
+            Self::Vault => None,
+        }
+    }
+
+    pub const fn display_prefix(self) -> &'static str {
+        match self {
+            Self::Todo => "需求 · ",
+            Self::Session => "会话 · ",
+            Self::Host => "主机 · ",
+            Self::Database => "数据库 · ",
+            Self::Terminal => "终端 · ",
+            Self::Vault => "已引用凭证 · ",
+        }
+    }
+
+    pub const fn is_previewable(self) -> bool {
+        !matches!(self, Self::Terminal)
+    }
+
+    pub const fn visual(self) -> ContextBadgeVisual {
+        match self {
+            Self::Todo => ContextBadgeVisual {
+                icon: IconName::Inbox,
+                fg: ACCENT_BLUE,
+                bg: ACCENT_BLUE_BG,
+                border: ACCENT_BLUE_BORDER,
+            },
+            Self::Session => ContextBadgeVisual {
+                icon: IconName::MessagesSquare,
+                fg: ACCENT_PURPLE,
+                bg: ACCENT_PURPLE_BG,
+                border: ACCENT_PURPLE_BORDER,
+            },
+            Self::Host => ContextBadgeVisual {
+                icon: IconName::Server,
+                fg: ACCENT_GREEN,
+                bg: ACCENT_GREEN_BG,
+                border: ACCENT_GREEN_BORDER,
+            },
+            Self::Database => ContextBadgeVisual {
+                icon: IconName::Database,
+                fg: ACCENT_BLUE,
+                bg: ACCENT_BLUE_BG,
+                border: ACCENT_BLUE_BORDER,
+            },
+            Self::Terminal => ContextBadgeVisual {
+                icon: IconName::Terminal,
+                fg: ACCENT_BLUE,
+                bg: ACCENT_BLUE_BG,
+                border: ACCENT_BLUE_BORDER,
+            },
+            Self::Vault => ContextBadgeVisual {
+                icon: IconName::Lock,
+                fg: ACCENT_AMBER,
+                bg: ACCENT_AMBER_BG,
+                border: ACCENT_AMBER_BORDER,
+            },
+        }
+    }
+}
+
+/// Parses a persisted masked timeline context badge into its strongly-typed [`ContextBadgeKind`]
+/// and stripped payload text.
+pub fn parse_context_badge(raw: &str) -> (ContextBadgeKind, &str) {
+    for kind in [
+        ContextBadgeKind::Todo,
+        ContextBadgeKind::Session,
+        ContextBadgeKind::Host,
+        ContextBadgeKind::Database,
+        ContextBadgeKind::Terminal,
+    ] {
+        if let Some(prefix) = kind.storage_prefix()
+            && let Some(rest) = raw.strip_prefix(prefix)
+        {
+            return (kind, rest);
+        }
+    }
+    (ContextBadgeKind::Vault, raw)
+}
+
 /// Read-only snapshot of a configured SQL or Redis data source for `@数据库` completion & AI context.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DbMentionTarget {
@@ -100,26 +214,37 @@ impl PendingContextRef {
         }
     }
 
+    pub const fn badge_kind(&self) -> ContextBadgeKind {
+        match self {
+            Self::Todo(_) => ContextBadgeKind::Todo,
+            Self::Session(_) => ContextBadgeKind::Session,
+            Self::Host(_) => ContextBadgeKind::Host,
+            Self::Database(_) => ContextBadgeKind::Database,
+            Self::Terminal(_) => ContextBadgeKind::Terminal,
+        }
+    }
+
     /// Safe masked badge persisted into the visible timeline (never includes passwords/keys).
     pub fn masked_badge(&self) -> String {
+        let prefix = self.badge_kind().storage_prefix().unwrap_or_default();
         match self {
-            Self::Todo(t) => format!("需求: [{}] {}", t.priority.label(), t.title),
+            Self::Todo(t) => format!("{prefix}[{}] {}", t.priority.label(), t.title),
             Self::Session(s) => {
                 if s.project_name.is_empty() {
-                    format!("会话: {} ({}轮)", s.title, s.turn_count)
+                    format!("{prefix}{} ({}轮)", s.title, s.turn_count)
                 } else {
-                    format!("会话: {} [{} · {}轮]", s.title, s.project_name, s.turn_count)
+                    format!("{prefix}{} [{} · {}轮]", s.title, s.project_name, s.turn_count)
                 }
             }
-            Self::Host(h) => format!("主机: {} ({})", h.name, h.endpoint()),
+            Self::Host(h) => format!("{prefix}{} ({})", h.name, h.endpoint()),
             Self::Database(d) => {
                 if d.endpoint.is_empty() {
-                    format!("数据库: [{}] {}", d.engine_label, d.name)
+                    format!("{prefix}[{}] {}", d.engine_label, d.name)
                 } else {
-                    format!("数据库: [{}] {} ({})", d.engine_label, d.name, d.endpoint)
+                    format!("{prefix}[{}] {} ({})", d.engine_label, d.name, d.endpoint)
                 }
             }
-            Self::Terminal(t) => format!("终端: {} ({}行)", t.environment, t.line_count()),
+            Self::Terminal(t) => format!("{prefix}{} ({}行)", t.environment, t.line_count()),
         }
     }
 }
@@ -993,5 +1118,51 @@ mod tests {
         assert_eq!(term_ref.masked_badge(), "终端: WSL · Ubuntu-24.04 (2行)");
         assert!(term_ref.tooltip_text().contains("点击预览终端片段"));
         assert!(term_ref.same_target(&term_ref.clone()));
+
+        // Round-trip contract: every PendingContextRef masked_badge parses back to its exact kind.
+        let todo_item = TodoItem {
+            id: "t1".into(),
+            project_id: None,
+            title: "支持批量派发".into(),
+            detail: String::new(),
+            status: aio_workbench::TodoStatus::Backlog,
+            priority: aio_workbench::TodoPriority::High,
+            tags: Vec::new(),
+            source_session_id: None,
+            linked_session_id: None,
+            related_files: Vec::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let session_info = SessionMentionInfo {
+            id: "s1".into(),
+            project_id: "p1".into(),
+            project_name: "aio".into(),
+            title: "性能优化".into(),
+            agent_kind: aio_agent::AgentKind::Codex,
+            worktree_branch: None,
+            turn_count: 4,
+            pinned: false,
+            updated_at: String::new(),
+        };
+        for (ctx_ref, expected_kind) in [
+            (PendingContextRef::Todo(todo_item), ContextBadgeKind::Todo),
+            (
+                PendingContextRef::Session(session_info),
+                ContextBadgeKind::Session,
+            ),
+            (PendingContextRef::Host(host), ContextBadgeKind::Host),
+            (PendingContextRef::Database(db), ContextBadgeKind::Database),
+            (term_ref, ContextBadgeKind::Terminal),
+        ] {
+            let badge = ctx_ref.masked_badge();
+            let (parsed_kind, payload) = parse_context_badge(&badge);
+            assert_eq!(parsed_kind, expected_kind);
+            assert!(!payload.is_empty());
+        }
+        assert_eq!(
+            parse_context_badge("生产 Redis Token"),
+            (ContextBadgeKind::Vault, "生产 Redis Token")
+        );
     }
 }

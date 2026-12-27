@@ -464,58 +464,17 @@ impl AioApp {
                                     .gap_1p5()
                                     .children(vault_refs.iter().enumerate().map(|(bi, badge)| {
                                         let badge_raw = badge.clone();
-                                        let is_previewable = !badge.starts_with("终端: ");
-                                        let (badge_icon, fg, bg, border, label) =
-                                            if let Some(rest) = badge.strip_prefix("需求: ") {
-                                                (
-                                                    IconName::Inbox,
-                                                    ACCENT_BLUE,
-                                                    crate::theme::ACCENT_BLUE_BG,
-                                                    crate::theme::ACCENT_BLUE_BORDER,
-                                                    format!("需求 · {rest}"),
-                                                )
-                                            } else if let Some(rest) = badge.strip_prefix("会话: ") {
-                                                (
-                                                    IconName::MessagesSquare,
-                                                    crate::theme::ACCENT_PURPLE,
-                                                    crate::theme::ACCENT_PURPLE_BG,
-                                                    crate::theme::ACCENT_PURPLE_BORDER,
-                                                    format!("会话 · {rest}"),
-                                                )
-                                            } else if let Some(rest) = badge.strip_prefix("主机: ") {
-                                                (
-                                                    IconName::Server,
-                                                    ACCENT_GREEN,
-                                                    crate::theme::ACCENT_GREEN_BG,
-                                                    crate::theme::ACCENT_GREEN_BORDER,
-                                                    format!("主机 · {rest}"),
-                                                )
-                                            } else if let Some(rest) = badge.strip_prefix("数据库: ")
-                                            {
-                                                (
-                                                    IconName::Database,
-                                                    ACCENT_BLUE,
-                                                    crate::theme::ACCENT_BLUE_BG,
-                                                    crate::theme::ACCENT_BLUE_BORDER,
-                                                    format!("数据库 · {rest}"),
-                                                )
-                                            } else if let Some(rest) = badge.strip_prefix("终端: ") {
-                                                (
-                                                    IconName::Terminal,
-                                                    ACCENT_BLUE,
-                                                    crate::theme::ACCENT_BLUE_BG,
-                                                    crate::theme::ACCENT_BLUE_BORDER,
-                                                    format!("终端 · {rest}"),
-                                                )
-                                            } else {
-                                                (
-                                                    IconName::Lock,
-                                                    ACCENT_AMBER,
-                                                    crate::theme::ACCENT_AMBER_BG,
-                                                    crate::theme::ACCENT_AMBER_BORDER,
-                                                    format!("已引用凭证 · {badge}"),
-                                                )
-                                            };
+                                        let (badge_kind, rest) =
+                                            super::mentions::parse_context_badge(badge);
+                                        let vis = badge_kind.visual();
+                                        let is_previewable = badge_kind.is_previewable();
+                                        let (badge_icon, fg, bg, border, label) = (
+                                            vis.icon,
+                                            vis.fg,
+                                            vis.bg,
+                                            vis.border,
+                                            format!("{}{rest}", badge_kind.display_prefix()),
+                                        );
                                         div()
                                             .id(SharedString::from(format!(
                                                 "{}-user-badge-{idx}-{bi}",

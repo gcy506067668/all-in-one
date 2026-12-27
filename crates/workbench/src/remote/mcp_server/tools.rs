@@ -1,13 +1,15 @@
 use std::sync::Arc;
 
 use aio_agent::AgentKind;
-use aio_db::{DbKernel, DbPreset, RedisDeployMode, SqlWorkbenchStoreState};
+use aio_db::{DbPreset, RedisDeployMode, SqlWorkbenchStoreState};
 use aio_platform::ssh::Host;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use super::McpTokenScope;
-use super::policy::{is_production_label, resolve_non_prod_secret};
+use super::policy::{
+    is_production_label, is_vault_entry_prod, resolve_non_prod_secret, shared_db_kernel,
+};
 use crate::models::SessionStatus;
 use crate::remote::orchestrator::{InspectDetailLevel, extract_session_content_for_bot};
 use crate::service::{SwitchAgentOutcome, WorkbenchService};
@@ -312,11 +314,25 @@ pub(super) async fn execute_mcp_tool(
     tool_name: &str,
     args: &Value,
 ) -> Result<String> {
-    if let Some(res) = try_execute_todo_tool(service, scope, tool_name, args) {
-        return res;
+    if matches!(tool_name, "aio_todo_add" | "aio_todo_list" | "aio_todo_update") {
+        let svc = Arc::clone(service);
+        let scope = scope.clone();
+        let name = tool_name.to_owned();
+        let args = args.clone();
+        return tokio::task::spawn_blocking(move || {
+            try_execute_todo_tool(&svc, &scope, &name, &args)
+                .unwrap_or_else(|| Err(anyhow::anyhow!("未知的 MCP 工具：{name}")))
+        })
+        .await
+        .context("执行需求池 MCP 工具任务失败")?;
     }
     if tool_name == "aio_wiki_save_raw" {
-        return execute_wiki_save_raw(service, scope, args);
+        let svc = Arc::clone(service);
+        let scope = scope.clone();
+        let args = args.clone();
+        return tokio::task::spawn_blocking(move || execute_wiki_save_raw(&svc, &scope, &args))
+            .await
+            .context("执行知识库保存 MCP 工具任务失败")?;
     }
     if matches!(scope, McpTokenScope::SessionTodo { .. }) {
         bail!("当前会话 MCP 仅开放需求池（aio_todo_*）与知识归档（aio_wiki_save_raw）工具，无权调用：{tool_name}");
@@ -324,11 +340,29 @@ pub(super) async fn execute_mcp_tool(
     if let Some(res) = try_execute_workspace_tool(service, tool_name, args).await {
         return res;
     }
-    if let Some(res) = try_execute_wiki_tool(service, tool_name, args) {
-        return res;
-    }
-    if let Some(res) = try_execute_infra_tool(service, tool_name, args) {
-        return res;
+    if matches!(
+        tool_name,
+        "aio_wiki_list"
+            | "aio_wiki_search"
+            | "aio_wiki_read"
+            | "aio_vault_search"
+            | "aio_list_hosts_and_databases"
+            | "aio_get_secret"
+    ) {
+        let svc = Arc::clone(service);
+        let name = tool_name.to_owned();
+        let args = args.clone();
+        return tokio::task::spawn_blocking(move || {
+            if let Some(res) = try_execute_wiki_tool(&svc, &name, &args) {
+                return res;
+            }
+            if let Some(res) = try_execute_infra_tool(&svc, &name, &args) {
+                return res;
+            }
+            bail!("未知的 MCP 工具：{name}")
+        })
+        .await
+        .context("执行阻塞型 MCP 工具任务失败")?;
     }
     bail!("未知的 MCP 工具：{tool_name}")
 }
@@ -401,30 +435,38 @@ fn try_execute_todo_tool(
                 McpTokenScope::BotOrchestrator => "all",
             };
             let scope_arg = args["scope"].as_str().unwrap_or(default_scope).trim();
-            let project_filter = match (scope_arg, scope) {
-                (
-                    "current_project",
-                    McpTokenScope::SessionTodo { project_id, .. },
-                ) if !crate::remote::is_internal_project_id(project_id) => {
-                    Some(project_id.as_str())
-                }
-                _ => None,
+            let project_filter = match scope_arg {
+                "current_project" => match scope {
+                    McpTokenScope::SessionTodo { project_id, .. }
+                        if !crate::remote::is_internal_project_id(project_id) =>
+                    {
+                        Some(project_id.as_str())
+                    }
+                    _ => None,
+                },
+                "all" => None,
+                other => bail!("不支持的 scope 参数：{other}（仅支持 current_project / all）"),
             };
             let status_filter = args["status"].as_str().unwrap_or("open").trim();
+            enum TodoStatusQuery {
+                All,
+                Open,
+                Exact(TodoStatus),
+            }
+            let parsed_status = match status_filter {
+                "all" => TodoStatusQuery::All,
+                "open" => TodoStatusQuery::Open,
+                other => TodoStatusQuery::Exact(TodoStatus::parse_strict(other)?),
+            };
             let items: Vec<_> = service
                 .list_todos(project_filter)
                 .into_iter()
-                .filter(|item| match status_filter {
-                    "all" => true,
-                    "open" => item.status.is_open(),
-                    other => TodoStatus::parse_strict(other)
-                        .map(|s| item.status == s)
-                        .unwrap_or(false),
+                .filter(|item| match parsed_status {
+                    TodoStatusQuery::All => true,
+                    TodoStatusQuery::Open => item.status.is_open(),
+                    TodoStatusQuery::Exact(s) => item.status == s,
                 })
                 .collect();
-            if !matches!(status_filter, "all" | "open") {
-                TodoStatus::parse_strict(status_filter)?;
-            }
             if items.is_empty() {
                 return Ok("当前筛选条件下暂无待办记录。".to_owned());
             }
@@ -517,10 +559,13 @@ async fn try_execute_workspace_tool(
         "aio_list_workspaces" => Ok(service.workspace_l0_index(None, None)),
         "aio_inspect_session" => (|| {
             let sid = required_str(args, "session_id")?;
-            let level = match args["detail_level"].as_str().unwrap_or("summary") {
+            let level = match args["detail_level"].as_str().unwrap_or("summary").trim() {
+                "summary" => InspectDetailLevel::Summary,
                 "raw_recent" => InspectDetailLevel::RawRecent,
                 "full_last_reply" => InspectDetailLevel::FullLastReply,
-                _ => InspectDetailLevel::Summary,
+                other => bail!(
+                    "不支持的 detail_level 参数：{other}（仅支持 summary / raw_recent / full_last_reply）"
+                ),
             };
             let snap = service
                 .session_snapshot(sid)
@@ -567,10 +612,16 @@ async fn try_execute_workspace_tool(
                 let project = service
                     .get_project(project_id)
                     .with_context(|| format!("找不到项目：{project_id}"))?;
-                let kind = args["agent"]
+                let kind = match args["agent"]
                     .as_str()
-                    .and_then(AgentKind::from_id)
-                    .unwrap_or_else(|| service.agent_settings().default);
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(raw) => AgentKind::from_id(raw).with_context(|| {
+                        format!("不支持的 CLI：{raw}（仅支持 agy / codex）")
+                    })?,
+                    None => service.preferred_enabled_agent(),
+                };
                 let title = args["title"]
                     .as_str()
                     .map(str::trim)
@@ -733,18 +784,20 @@ fn try_execute_wiki_tool(
 ) -> Option<Result<String>> {
     let res = match tool_name {
         "aio_wiki_list" => (|| {
+            let section_filter = args["section"].as_str().unwrap_or("all").trim();
+            let target_section = match section_filter {
+                "all" => None,
+                "wiki" => Some(crate::wiki::WikiSection::Wiki),
+                "raw" => Some(crate::wiki::WikiSection::Raw),
+                "meta" => Some(crate::wiki::WikiSection::Meta),
+                other => bail!("不支持的 section 参数：{other}（仅支持 all / wiki / raw / meta）"),
+            };
             let root = service.wiki_root();
             ensure_wiki_layout(&root)?;
-            let section_filter = args["section"].as_str().unwrap_or("all");
             let docs = list_wiki_documents(&root)?;
             let filtered: Vec<_> = docs
                 .into_iter()
-                .filter(|d| match section_filter {
-                    "wiki" => d.section == crate::wiki::WikiSection::Wiki,
-                    "raw" => d.section == crate::wiki::WikiSection::Raw,
-                    "meta" => d.section == crate::wiki::WikiSection::Meta,
-                    _ => true,
-                })
+                .filter(|d| target_section.is_none_or(|sec| d.section == sec))
                 .collect();
             if filtered.is_empty() {
                 return Ok("知识库中暂无匹配文档。".to_owned());
@@ -846,7 +899,7 @@ fn try_execute_infra_tool(
     args: &Value,
 ) -> Option<Result<String>> {
     let res = match tool_name {
-        "aio_vault_search" => Ok(execute_vault_search(service, args)),
+        "aio_vault_search" => execute_vault_search(service, args),
         "aio_list_hosts_and_databases" => Ok(execute_list_hosts_and_databases(service, args)),
         "aio_get_secret" => (|| {
             let kind = required_str(args, "kind")?;
@@ -858,25 +911,26 @@ fn try_execute_infra_tool(
     Some(res)
 }
 
-fn execute_vault_search(service: &Arc<WorkbenchService>, args: &Value) -> String {
+fn execute_vault_search(service: &Arc<WorkbenchService>, args: &Value) -> Result<String> {
     let query = args["query"]
         .as_str()
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
-    let kind_filter = args["kind"].as_str().unwrap_or("all");
+    let kind_filter = args["kind"].as_str().unwrap_or("all").trim();
+    let target_kind = match kind_filter {
+        "all" => None,
+        "secret" => Some(VaultEntryKind::Secret),
+        "command" => Some(VaultEntryKind::Command),
+        "note" => Some(VaultEntryKind::Note),
+        "link" => Some(VaultEntryKind::Link),
+        other => bail!("不支持的 kind 参数：{other}（仅支持 all / secret / command / note / link）"),
+    };
     let entries = service.list_vault_entries();
     let matched: Vec<_> = entries
         .into_iter()
         .filter(|e| {
-            let kind_ok = match kind_filter {
-                "secret" => e.kind == VaultEntryKind::Secret,
-                "command" => e.kind == VaultEntryKind::Command,
-                "note" => e.kind == VaultEntryKind::Note,
-                "link" => e.kind == VaultEntryKind::Link,
-                _ => true,
-            };
-            if !kind_ok {
+            if target_kind.is_some_and(|k| e.kind != k) {
                 return false;
             }
             if query.is_empty() {
@@ -890,7 +944,7 @@ fn execute_vault_search(service: &Arc<WorkbenchService>, args: &Value) -> String
         })
         .collect();
     if matched.is_empty() {
-        return "片段与凭据库中未找到匹配条目。".to_owned();
+        return Ok("片段与凭据库中未找到匹配条目。".to_owned());
     }
     let mut out = vec![format!("片段与凭据库（共 {} 条）：", matched.len())];
     for e in matched.iter().take(40) {
@@ -911,7 +965,7 @@ fn execute_vault_search(service: &Arc<WorkbenchService>, args: &Value) -> String
             } else {
                 format!(" target={}", e.target)
             };
-            let prod_note = if e.env == Some(VaultEnv::Prod) {
+            let prod_note = if is_vault_entry_prod(e) {
                 " [PROD·禁MCP取密]"
             } else {
                 ""
@@ -936,7 +990,7 @@ fn execute_vault_search(service: &Arc<WorkbenchService>, args: &Value) -> String
             ));
         }
     }
-    out.join("\n")
+    Ok(out.join("\n"))
 }
 
 fn execute_list_hosts_and_databases(service: &Arc<WorkbenchService>, args: &Value) -> String {
@@ -987,7 +1041,7 @@ fn execute_list_hosts_and_databases(service: &Arc<WorkbenchService>, args: &Valu
 
     // SQL & Redis Databases (masked metadata only)
     let db_store = SqlWorkbenchStoreState::load(service.database());
-    let kernel = DbKernel::new(DbKernel::default_data_dir());
+    let kernel = shared_db_kernel();
     let sql_sources = kernel.manager().sources().unwrap_or_default();
     let mut db_lines = Vec::new();
     for s in &sql_sources {

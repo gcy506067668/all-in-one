@@ -1,11 +1,25 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use aio_db::{DbKernel, DbPreset, SqlWorkbenchStoreState};
 use anyhow::{Context, Result, bail};
 use uuid::Uuid;
 
 use crate::service::WorkbenchService;
-use crate::vault::{VaultEntryKind, VaultEnv};
+use crate::vault::{VaultEntry, VaultEntryKind, VaultEnv};
+
+static SHARED_DB_KERNEL: OnceLock<Arc<DbKernel>> = OnceLock::new();
+
+/// Lazily initializes and reuses one process-wide `DbKernel` across MCP calls instead of
+/// constructing a cold kernel and re-reading metadata on every tool invocation.
+pub(super) fn shared_db_kernel() -> Arc<DbKernel> {
+    Arc::clone(SHARED_DB_KERNEL.get_or_init(|| Arc::new(DbKernel::new(DbKernel::default_data_dir()))))
+}
+
+/// Single source of truth for whether a Vault entry is treated as production and blocked from
+/// Bot MCP secret retrieval / flagged as `[PROD·禁MCP取密]` in search results.
+pub(super) fn is_vault_entry_prod(entry: &VaultEntry) -> bool {
+    entry.env == Some(VaultEnv::Prod) || is_production_label(&entry.title, "", &entry.tags)
+}
 
 const SECRET_HYGIENE_WARNING: &str =
     "\n\n⚠ 安全约束：严禁将此明文凭据发送到微信，严禁写入 MEMORY.md / NOTES.md / 知识库或任何源码文件。";
@@ -41,7 +55,7 @@ fn resolve_vault_secret(service: &Arc<WorkbenchService>, id: &str) -> Result<Str
     let entry = service
         .get_vault_entry(id)
         .with_context(|| format!("找不到凭据条目：{id}"))?;
-    if entry.env == Some(VaultEnv::Prod) || is_production_label(&entry.title, "", &entry.tags) {
+    if is_vault_entry_prod(&entry) {
         bail!(
             "安全策略拦截：凭据「{}」属于生产环境，禁止通过 Bot MCP 读取明文。请在桌面端使用 @凭据 手动确认授权。",
             entry.title
@@ -116,7 +130,7 @@ fn resolve_host_secret(service: &Arc<WorkbenchService>, id: &str) -> Result<Stri
 
 fn resolve_database_secret(service: &Arc<WorkbenchService>, id: &str) -> Result<String> {
     let db_store = SqlWorkbenchStoreState::load(service.database());
-    let kernel = DbKernel::new(DbKernel::default_data_dir());
+    let kernel = shared_db_kernel();
     let sql_sources = kernel.manager().sources().unwrap_or_default();
 
     if let Some(src) = sql_sources.iter().find(|s| s.id == id) {

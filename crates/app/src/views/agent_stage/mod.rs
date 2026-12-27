@@ -7,8 +7,9 @@ mod tools;
 
 pub(crate) use composer::ComposerContext;
 pub use mentions::{
-    AtMentionSuggestion, DbMentionTarget, PendingContextRef, build_at_mention_suggestions,
-    format_database_for_agent, format_host_for_agent, format_todos_for_agent,
+    AtMentionSuggestion, ContextBadgeKind, DbMentionTarget, PendingContextRef,
+    build_at_mention_suggestions, format_database_for_agent, format_host_for_agent,
+    format_todos_for_agent, parse_context_badge,
 };
 pub use quote_popover::{
     QuoteBubbleBounds, QuoteSessionItem, QuoteSessionLoader, QuoteSessionPopoverSpec,

@@ -3,10 +3,8 @@
 //! - Derived in-process SQLite FTS5/BM25 + CJK fallback search index (`.aio-wiki-index.sqlite`)
 //! - Bidirectional `[[wikilink]]` graph & YAML frontmatter parser
 //! - Secret-Lint write gate blocking plaintext API keys / private keys / passwords from Markdown
-//! - Staging-mirror sandbox + line-by-line Diff Proposal queue so AI edits never touch `wiki/`
-//!   until the user reviews and accepts them.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -15,7 +13,6 @@ use anyhow::{Context, Result, bail, ensure};
 use chrono::Local;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 /// Reserved internal project ID binding the Knowledge Base local directory (`wiki_root`)
 /// to the standard Coding Agent session engine while keeping it hidden from user dev project lists.
@@ -114,51 +111,6 @@ pub struct WikiSearchHit {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum WikiChangeKind {
-    Create,
-    Modify,
-    Delete,
-}
-
-impl WikiChangeKind {
-    pub fn label_zh(self) -> &'static str {
-        match self {
-            Self::Create => "新增",
-            Self::Modify => "修改",
-            Self::Delete => "删除",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DiffLineKind {
-    Context,
-    Added,
-    Removed,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WikiDiffLine {
-    pub kind: DiffLineKind,
-    pub text: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WikiChangeProposal {
-    pub id: String,
-    pub rel_path: String,
-    pub kind: WikiChangeKind,
-    pub old_content: String,
-    pub new_content: String,
-    pub added_lines: usize,
-    pub removed_lines: usize,
-    pub diff_lines: Vec<WikiDiffLine>,
-    pub secret_warnings: Vec<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum WikiAiTaskKind {
     Ingest,
     Query,
@@ -175,28 +127,6 @@ impl WikiAiTaskKind {
             Self::Custom => "自定义指令",
         }
     }
-
-    pub fn log_verb(self) -> &'static str {
-        match self {
-            Self::Ingest => "ingest",
-            Self::Query => "query",
-            Self::Lint => "lint",
-            Self::Custom => "edit",
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub enum WikiAiStreamEvent {
-    Status(String),
-    Delta(String),
-    ToolActivity(String),
-    Completed {
-        answer: String,
-        proposals: Vec<WikiChangeProposal>,
-        staging_dir: PathBuf,
-    },
-    Failed(String),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -832,21 +762,6 @@ pub fn delete_wiki_document(root: &Path, rel_path: &str) -> Result<()> {
     Ok(())
 }
 
-/// Appends a timestamped entry to `log.md`.
-pub fn append_log_entry(root: &Path, kind: WikiAiTaskKind, detail: &str) -> Result<()> {
-    ensure_wiki_layout(root)?;
-    let log_path = root.join("log.md");
-    let mut existing = fs::read_to_string(&log_path).unwrap_or_else(|_| DEFAULT_LOG_MD.to_owned());
-    if !existing.ends_with('\n') {
-        existing.push('\n');
-    }
-    let ts = Local::now().format("%Y-%m-%d %H:%M");
-    let verb = kind.log_verb();
-    existing.push_str(&format!("\n## [{ts}] {verb} | {}\n", detail.trim()));
-    fs::write(&log_path, existing)?;
-    Ok(())
-}
-
 /// Searches the local SQLite FTS5/BM25 index (with automatic CJK substring fallback).
 pub fn search_wiki(root: &Path, query: &str, limit: usize) -> Result<Vec<WikiSearchHit>> {
     let q = query.trim();
@@ -929,147 +844,8 @@ pub fn search_wiki(root: &Path, query: &str, limit: usize) -> Result<Vec<WikiSea
     Ok(hits)
 }
 
-/// Copies the live wiki Markdown files into an isolated staging directory so an AI Agent
-/// can read/edit freely with native file tools while `real_root` remains 100% untouched.
-pub fn prepare_staging_mirror(real_root: &Path, staging_base: &Path) -> Result<PathBuf> {
-    ensure_wiki_layout(real_root)?;
-    fs::create_dir_all(staging_base)?;
-    let run_dir = staging_base.join(format!("run-{}", Uuid::new_v4()));
-    fs::create_dir_all(&run_dir)?;
-
-    let files = collect_markdown_files(real_root)?;
-    for (rel_path, abs_path) in files {
-        let dest = run_dir.join(&rel_path);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::copy(&abs_path, &dest)?;
-    }
-    ensure_wiki_layout(&run_dir)?;
-    Ok(run_dir)
-}
-
-/// Compares `staging_root` against `real_root` and builds reviewable diff proposals.
-/// Enforces two hard invariants:
-/// 1. `raw/` is strictly immutable for AI (any AI change under `raw/` is silently dropped).
-/// 2. Every created/modified file is scanned by the Secret-Lint gate.
-pub fn collect_staging_proposals(
-    real_root: &Path,
-    staging_root: &Path,
-) -> Result<Vec<WikiChangeProposal>> {
-    let real_map: BTreeMap<String, String> = collect_markdown_files(real_root)?
-        .into_iter()
-        .filter_map(|(rel, abs)| fs::read_to_string(abs).ok().map(|body| (rel, body)))
-        .collect();
-    let staging_map: BTreeMap<String, String> = collect_markdown_files(staging_root)?
-        .into_iter()
-        .filter_map(|(rel, abs)| fs::read_to_string(abs).ok().map(|body| (rel, body)))
-        .collect();
-
-    let mut all_paths: BTreeSet<String> = BTreeSet::new();
-    all_paths.extend(real_map.keys().cloned());
-    all_paths.extend(staging_map.keys().cloned());
-
-    let mut proposals = Vec::new();
-    for rel_path in all_paths {
-        // Hard invariant: AI must never mutate raw/ or SCHEMA.md.
-        if rel_path.starts_with("raw/") || rel_path == "SCHEMA.md" {
-            continue;
-        }
-        match (real_map.get(&rel_path), staging_map.get(&rel_path)) {
-            (None, Some(new_body)) => {
-                let diff_lines = compute_line_diff("", new_body);
-                let added_lines = diff_lines
-                    .iter()
-                    .filter(|l| l.kind == DiffLineKind::Added)
-                    .count();
-                let secret_warnings = scan_plaintext_secrets(new_body);
-                proposals.push(WikiChangeProposal {
-                    id: Uuid::new_v4().to_string(),
-                    rel_path,
-                    kind: WikiChangeKind::Create,
-                    old_content: String::new(),
-                    new_content: new_body.clone(),
-                    added_lines,
-                    removed_lines: 0,
-                    diff_lines,
-                    secret_warnings,
-                });
-            }
-            (Some(old_body), Some(new_body)) if old_body != new_body => {
-                let diff_lines = compute_line_diff(old_body, new_body);
-                let added_lines = diff_lines
-                    .iter()
-                    .filter(|l| l.kind == DiffLineKind::Added)
-                    .count();
-                let removed_lines = diff_lines
-                    .iter()
-                    .filter(|l| l.kind == DiffLineKind::Removed)
-                    .count();
-                let secret_warnings = scan_plaintext_secrets(new_body);
-                proposals.push(WikiChangeProposal {
-                    id: Uuid::new_v4().to_string(),
-                    rel_path,
-                    kind: WikiChangeKind::Modify,
-                    old_content: old_body.clone(),
-                    new_content: new_body.clone(),
-                    added_lines,
-                    removed_lines,
-                    diff_lines,
-                    secret_warnings,
-                });
-            }
-            (Some(old_body), None) => {
-                if matches!(rel_path.as_str(), "index.md" | "log.md") {
-                    continue;
-                }
-                let diff_lines = compute_line_diff(old_body, "");
-                let removed_lines = diff_lines
-                    .iter()
-                    .filter(|l| l.kind == DiffLineKind::Removed)
-                    .count();
-                proposals.push(WikiChangeProposal {
-                    id: Uuid::new_v4().to_string(),
-                    rel_path,
-                    kind: WikiChangeKind::Delete,
-                    old_content: old_body.clone(),
-                    new_content: String::new(),
-                    added_lines: 0,
-                    removed_lines,
-                    diff_lines,
-                    secret_warnings: Vec::new(),
-                });
-            }
-            _ => {}
-        }
-    }
-
-    Ok(proposals)
-}
-
-/// Commits one approved AI diff proposal into the live wiki directory.
-pub fn apply_proposal(root: &Path, proposal: &WikiChangeProposal) -> Result<()> {
-    let clean = normalize_wiki_rel_path(&proposal.rel_path)?;
-    ensure!(!clean.starts_with("raw/"), "禁止覆写只读 raw/ 目录");
-    match proposal.kind {
-        WikiChangeKind::Create | WikiChangeKind::Modify => {
-            if !proposal.secret_warnings.is_empty() {
-                bail!(
-                    "该变更包含疑似明文密钥，已阻止落盘：{}",
-                    proposal.secret_warnings.join("；")
-                );
-            }
-            write_wiki_document(root, &clean, &proposal.new_content, false)?;
-        }
-        WikiChangeKind::Delete => {
-            delete_wiki_document(root, &clean)?;
-        }
-    }
-    Ok(())
-}
-
 /// Builds a focused LLM Wiki prompt instructing the coding agent how to operate inside
-/// the staging workspace for `Ingest`, `Query`, `Lint`, or `Custom`.
+/// the wiki workspace for `Ingest`, `Query`, `Lint`, or `Custom`.
 pub fn build_wiki_ai_prompt(
     kind: WikiAiTaskKind,
     user_input: &str,
@@ -1410,161 +1186,6 @@ pub fn extract_secret_refs(content: &str) -> Vec<String> {
     }
 
     out
-}
-
-/// Computes a compact line-level unified diff with 2-line context windows around changes.
-pub fn compute_line_diff(old_text: &str, new_text: &str) -> Vec<WikiDiffLine> {
-    let old_lines: Vec<&str> = old_text.lines().collect();
-    let new_lines: Vec<&str> = new_text.lines().collect();
-
-    if old_lines.is_empty() {
-        return new_lines
-            .into_iter()
-            .map(|l| WikiDiffLine {
-                kind: DiffLineKind::Added,
-                text: l.to_owned(),
-            })
-            .collect();
-    }
-    if new_lines.is_empty() {
-        return old_lines
-            .into_iter()
-            .map(|l| WikiDiffLine {
-                kind: DiffLineKind::Removed,
-                text: l.to_owned(),
-            })
-            .collect();
-    }
-
-    // Trim common prefix and suffix to keep LCS fast even for long Markdown documents.
-    let mut prefix = 0usize;
-    while prefix < old_lines.len()
-        && prefix < new_lines.len()
-        && old_lines[prefix] == new_lines[prefix]
-    {
-        prefix += 1;
-    }
-    let mut suffix = 0usize;
-    while suffix + prefix < old_lines.len()
-        && suffix + prefix < new_lines.len()
-        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
-    {
-        suffix += 1;
-    }
-
-    let old_mid = &old_lines[prefix..old_lines.len() - suffix];
-    let new_mid = &new_lines[prefix..new_lines.len() - suffix];
-
-    let mut full: Vec<WikiDiffLine> = Vec::with_capacity(old_lines.len() + new_lines.len());
-    for &l in &old_lines[..prefix] {
-        full.push(WikiDiffLine {
-            kind: DiffLineKind::Context,
-            text: l.to_owned(),
-        });
-    }
-
-    // Fall back to direct replace when middle block is huge (> 800 lines) to bound O(M*N).
-    if old_mid.len().saturating_mul(new_mid.len()) > 250_000 {
-        for &l in old_mid {
-            full.push(WikiDiffLine {
-                kind: DiffLineKind::Removed,
-                text: l.to_owned(),
-            });
-        }
-        for &l in new_mid {
-            full.push(WikiDiffLine {
-                kind: DiffLineKind::Added,
-                text: l.to_owned(),
-            });
-        }
-    } else {
-        let m = old_mid.len();
-        let n = new_mid.len();
-        let mut dp = vec![vec![0u32; n + 1]; m + 1];
-        for i in (0..m).rev() {
-            for j in (0..n).rev() {
-                dp[i][j] = if old_mid[i] == new_mid[j] {
-                    dp[i + 1][j + 1] + 1
-                } else {
-                    dp[i + 1][j].max(dp[i][j + 1])
-                };
-            }
-        }
-        let (mut i, mut j) = (0usize, 0usize);
-        while i < m && j < n {
-            if old_mid[i] == new_mid[j] {
-                full.push(WikiDiffLine {
-                    kind: DiffLineKind::Context,
-                    text: old_mid[i].to_owned(),
-                });
-                i += 1;
-                j += 1;
-            } else if dp[i + 1][j] >= dp[i][j + 1] {
-                full.push(WikiDiffLine {
-                    kind: DiffLineKind::Removed,
-                    text: old_mid[i].to_owned(),
-                });
-                i += 1;
-            } else {
-                full.push(WikiDiffLine {
-                    kind: DiffLineKind::Added,
-                    text: new_mid[j].to_owned(),
-                });
-                j += 1;
-            }
-        }
-        while i < m {
-            full.push(WikiDiffLine {
-                kind: DiffLineKind::Removed,
-                text: old_mid[i].to_owned(),
-            });
-            i += 1;
-        }
-        while j < n {
-            full.push(WikiDiffLine {
-                kind: DiffLineKind::Added,
-                text: new_mid[j].to_owned(),
-            });
-            j += 1;
-        }
-    }
-
-    for &l in &old_lines[old_lines.len() - suffix..] {
-        full.push(WikiDiffLine {
-            kind: DiffLineKind::Context,
-            text: l.to_owned(),
-        });
-    }
-
-    // Keep only changed lines plus 2 lines of surrounding context.
-    let mut keep = vec![false; full.len()];
-    for (idx, line) in full.iter().enumerate() {
-        if line.kind != DiffLineKind::Context {
-            let start = idx.saturating_sub(2);
-            let end = (idx + 3).min(full.len());
-            for slot in &mut keep[start..end] {
-                *slot = true;
-            }
-        }
-    }
-
-    let mut compact = Vec::new();
-    let mut skipping = false;
-    for (idx, line) in full.into_iter().enumerate() {
-        if keep[idx] {
-            if skipping && !compact.is_empty() {
-                compact.push(WikiDiffLine {
-                    kind: DiffLineKind::Context,
-                    text: "···".to_owned(),
-                });
-            }
-            skipping = false;
-            compact.push(line);
-        } else {
-            skipping = true;
-        }
-    }
-    compact
 }
 
 fn collect_markdown_files(root: &Path) -> Result<Vec<(String, PathBuf)>> {
@@ -1922,35 +1543,6 @@ mod tests {
         let unsafe_md = "token: ghp_1234567890abcdef1234567890\npassword: MySuperSecret99";
         let warns = scan_plaintext_secrets(unsafe_md);
         assert!(warns.len() >= 2);
-    }
-
-    #[test]
-    fn staging_mirror_ignores_raw_mutations_and_produces_clean_proposals() {
-        let real = tempfile::tempdir().unwrap();
-        let stage_base = tempfile::tempdir().unwrap();
-        ensure_wiki_layout(real.path()).unwrap();
-        let raw_path = create_raw_capture(real.path(), "原始笔记", "内容 A").unwrap();
-
-        let staging = prepare_staging_mirror(real.path(), stage_base.path()).unwrap();
-        // Attempt unauthorized edit to raw/ -> must be ignored!
-        fs::write(staging.join(&raw_path), "TAMPERED").unwrap();
-        // Legitimate AI edit to wiki/ & index.md -> must appear in proposals.
-        fs::write(
-            staging.join("wiki/summary.md"),
-            "# 汇总\n\n由 AI 编译。\n",
-        )
-        .unwrap();
-
-        let proposals = collect_staging_proposals(real.path(), &staging).unwrap();
-        assert_eq!(proposals.len(), 1);
-        assert_eq!(proposals[0].rel_path, "wiki/summary.md");
-        assert_eq!(proposals[0].kind, WikiChangeKind::Create);
-        assert!(proposals[0].secret_warnings.is_empty());
-
-        apply_proposal(real.path(), &proposals[0]).unwrap();
-        assert!(real.path().join("wiki/summary.md").exists());
-        // Original raw file remained untouched!
-        assert!(fs::read_to_string(real.path().join(&raw_path)).unwrap().contains("内容 A"));
     }
 
     #[test]

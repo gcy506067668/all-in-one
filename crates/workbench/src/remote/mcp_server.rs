@@ -515,5 +515,37 @@ mod tests {
         let v: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["result"]["isError"], false);
         assert_eq!(svc.open_todo_count(), 0);
+
+        // Strict closed-enum validation rejects unknown scope/detail_level/section/kind/agent.
+        let auth_bot = "Bearer bot-secret";
+        for (tool, arguments) in [
+            ("aio_todo_list", serde_json::json!({ "scope": "invalid_scope" })),
+            (
+                "aio_inspect_session",
+                serde_json::json!({ "session_id": "s1", "detail_level": "everything" }),
+            ),
+            (
+                "aio_create_session",
+                serde_json::json!({ "project_id": proj.id, "agent": "unknown_cli" }),
+            ),
+            ("aio_wiki_list", serde_json::json!({ "section": "secret_dir" })),
+            ("aio_vault_search", serde_json::json!({ "kind": "password" })),
+        ] {
+            let req = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": { "name": tool, "arguments": arguments }
+            })
+            .to_string();
+            let (status, body) =
+                dispatch_mcp_http_payload(auth_bot, &req, &registry, &weak).await;
+            assert_eq!(status, 200, "tool={tool}");
+            let v: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(
+                v["result"]["isError"], true,
+                "expected strict rejection for tool={tool}, body={body}"
+            );
+        }
     }
 }
