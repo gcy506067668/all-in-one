@@ -8,8 +8,9 @@
 use std::sync::Arc;
 
 use aio_workbench::{
-    NewTodoInput, SessionWorkdirSpec, TodoItem, TodoPatch, TodoPriority, TodoStatus,
-    build_todo_session_prompt, is_internal_project_id,
+    BOT_PROJECT_ID, NewTodoInput, PromptDelivery, PromptDispatchOutcome, SessionWorkdirSpec,
+    TimelineItem, TodoItem, TodoPatch, TodoPriority, TodoStatus, build_todo_session_prompt,
+    is_internal_project_id,
 };
 use gpui::{
     Anchor, AnyElement, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
@@ -29,6 +30,7 @@ use crate::ui::{
     BadgeTone, badge, control_inset_shadow, icon_action_trigger, menu_divider, menu_item_row,
     menu_panel, subtle_chip, surface_shadow,
 };
+use crate::views::agent_stage::TimelineSlot;
 
 #[derive(Clone, PartialEq, Eq, Default, Debug)]
 pub enum TodoDrawerScope {
@@ -157,31 +159,76 @@ impl AioApp {
         );
     }
 
-    /// Opens the "新建需求" modal pre-filled from an assistant reply in `session_id`.
-    pub fn open_new_todo_modal_from_message(
+    /// Dispatches a structured prompt asking the session's Agent to summarize the target
+    /// assistant reply and insert it into the To-Do pool via the scoped `aio_todo_add` MCP tool.
+    pub(crate) fn convert_reply_to_todo_for(
         &mut self,
+        slot: TimelineSlot,
         session_id: &str,
-        markdown: &str,
-        window: &mut Window,
+        reply_idx: usize,
         cx: &mut Context<Self>,
     ) {
-        let project_id = self
-            .service
-            .session_record(session_id)
-            .map(|r| r.project_id)
-            .filter(|pid| !is_internal_project_id(pid) && self.service.get_project(pid).is_some())
-            .or_else(|| self.active_non_internal_project_id());
-        let (title, detail) = extract_todo_draft_from_markdown(markdown);
-        self.open_todo_editor_with_draft(
-            None,
-            project_id,
-            Some(session_id.to_owned()),
-            TodoPriority::Medium,
-            title,
-            detail,
-            window,
-            cx,
+        let Some(snap) = self.service.session_snapshot(session_id) else {
+            return;
+        };
+        let Some(TimelineItem::AssistantMessage { text, .. }) =
+            snap.timeline.get(reply_idx).map(AsRef::as_ref)
+        else {
+            return;
+        };
+        let is_bot_session = snap.record.project_id == BOT_PROJECT_ID;
+        let agent_settings = self.service.agent_settings();
+        if !is_bot_session && !agent_settings.todo_mcp_enabled {
+            self.show_toast(
+                "需求池 MCP 未开启，请先在「设置 → 智能体」启用后再使用转需求",
+                cx,
+            );
+            return;
+        }
+        if !agent_settings.is_enabled(snap.record.agent_kind) {
+            self.show_toast("当前 Agent 已停用，请在设置中启用后再使用", cx);
+            return;
+        }
+        if self.command_busy.contains(session_id) {
+            self.show_toast("请等待当前指令完成", cx);
+            return;
+        }
+
+        let is_latest_reply = snap
+            .timeline
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(i, item)| {
+                matches!(item.as_ref(), TimelineItem::AssistantMessage { .. }).then_some(i)
+            })
+            == Some(reply_idx);
+
+        let (display_text, wire_text) = build_convert_reply_to_todo_prompt(text, is_latest_reply);
+        if slot == TimelineSlot::Main {
+            self.banner_message = None;
+        }
+        let outcome = self.service.spawn_send_prompt_with_sessions(
+            session_id.to_owned(),
+            display_text,
+            wire_text,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            PromptDelivery::QueueIfBusy,
         );
+        if slot == TimelineSlot::Bot {
+            self.sync_bot_dock_seen();
+        }
+        match outcome {
+            PromptDispatchOutcome::Sent => {
+                self.show_toast("已交由智能体总结并写入需求池", cx);
+            }
+            other => {
+                self.notify_prompt_dispatch_outcome(other, cx);
+            }
+        }
+        self.scroll_timeline_to_bottom_for(slot, cx);
     }
 
     pub fn open_edit_todo_modal(
@@ -1257,48 +1304,62 @@ fn priority_visual(priority: TodoPriority) -> (u32, &'static str) {
     }
 }
 
-/// Extracts a concise `(title, detail)` draft from an assistant Markdown reply
-/// so "转需求" pre-fills the modal cleanly without losing any context.
-pub(crate) fn extract_todo_draft_from_markdown(markdown: &str) -> (String, String) {
-    let trimmed = markdown.trim();
-    if trimmed.is_empty() {
-        return (String::new(), String::new());
-    }
-
-    let lines: Vec<&str> = trimmed.lines().collect();
-    let Some((first_idx, first_line)) = lines
-        .iter()
-        .enumerate()
-        .find(|(_, line)| {
-            let l = line.trim();
-            !l.is_empty() && !l.chars().all(|ch| matches!(ch, '-' | '*' | '_' | '=' | ' '))
-        })
-    else {
-        return (String::new(), trimmed.to_owned());
+/// Builds `(display_text, wire_text)` instructing the session's Agent to summarize
+/// an assistant reply and persist it via `aio_todo_add` MCP without modifying project files.
+pub(crate) fn build_convert_reply_to_todo_prompt(
+    reply_text: &str,
+    is_latest_reply: bool,
+) -> (String, String) {
+    let label = extract_reply_short_label(reply_text);
+    let display_text = if is_latest_reply {
+        "将上一条回复总结并录入需求池".to_owned()
+    } else if label.is_empty() {
+        "将选定回复总结并录入需求池".to_owned()
+    } else {
+        format!("将回复「{label}」总结并录入需求池")
     };
 
+    let target_clause = if is_latest_reply {
+        "请结合当前对话上下文，把你上一条回复的核心内容整理为一条结构化待办需求，并直接调用 `aio_todo_add` MCP 工具写入需求池：".to_owned()
+    } else {
+        let excerpt = truncate_chars(reply_text.trim(), 600);
+        format!(
+            "请结合当前对话上下文，把下面这条历史回复的核心内容整理为一条结构化待办需求，并直接调用 `aio_todo_add` MCP 工具写入需求池：\n\n<target_reply>\n{excerpt}\n</target_reply>\n\n字段要求："
+        )
+    };
+
+    let wire_text = format!(
+        "{target_clause}\n\
+         - `title`：简洁明确的需求标题（一句话概括核心目标，不要带 Markdown 标记）；\n\
+         - `detail`：精炼的需求说明，按「背景/目标、核心要点、验收标准」整理，去除寒暄与冗余铺垫；\n\
+         - `priority`：根据重要程度选择 `high` / `medium` / `low`；\n\
+         - `tags` / `related_files`：如有明确涉及的模块标签或文件路径可一并填写。\n\n\
+         请直接调用 `aio_todo_add` 完成入池，不要改动项目代码；写入成功后简要回复已录入的需求标题与优先级即可。"
+    );
+
+    (display_text, wire_text)
+}
+
+fn extract_reply_short_label(markdown: &str) -> String {
+    let trimmed = markdown.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let Some(first_line) = trimmed.lines().find(|line| {
+        let l = line.trim();
+        !l.is_empty() && !l.chars().all(|ch| matches!(ch, '-' | '*' | '_' | '=' | ' '))
+    }) else {
+        return String::new();
+    };
     let first_trimmed = first_line.trim();
-    let rest = lines[first_idx + 1..].join("\n").trim().to_owned();
-
-    // Case 1: Markdown heading (`# Title`, `## Title`, etc.) -> heading becomes title, rest becomes detail.
     let hashes = first_trimmed.bytes().take_while(|&b| b == b'#').count();
-    if (1..=6).contains(&hashes) && first_trimmed.as_bytes().get(hashes) == Some(&b' ') {
-        let heading = strip_inline_md_wrappers(first_trimmed[hashes + 1..].trim());
-        if !heading.is_empty() {
-            return (truncate_chars(&heading, 80), rest);
-        }
-    }
-
-    // Case 2: Non-heading first line. Strip leading list/quote/bold markers.
-    let cleaned = strip_inline_md_wrappers(strip_leading_list_marker(first_trimmed));
-    if !cleaned.is_empty() && cleaned.chars().count() <= 60 && !rest.is_empty() {
-        return (cleaned, rest);
-    }
-
-    // Case 3: Single paragraph or long lead sentence -> synthesize a crisp title and keep full body.
-    let sentence = first_sentence(&cleaned);
-    let title = truncate_chars(sentence, 48);
-    (title, trimmed.to_owned())
+    let base = if (1..=6).contains(&hashes) && first_trimmed.as_bytes().get(hashes) == Some(&b' ') {
+        first_trimmed[hashes + 1..].trim()
+    } else {
+        strip_leading_list_marker(first_trimmed)
+    };
+    let cleaned = strip_inline_md_wrappers(base);
+    truncate_chars(first_sentence(&cleaned), 24)
 }
 
 fn strip_leading_list_marker(line: &str) -> &str {
@@ -1364,29 +1425,29 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::extract_todo_draft_from_markdown;
+    use super::build_convert_reply_to_todo_prompt;
 
     #[test]
-    fn extracts_markdown_heading_as_title_and_keeps_body() {
-        let md = "# WorkHub 全站自适应布局设计与实现方案\n\n假设我们正在设计一个综合工作平台。\n\n包含多端适配。";
-        let (title, detail) = extract_todo_draft_from_markdown(md);
-        assert_eq!(title, "WorkHub 全站自适应布局设计与实现方案");
-        assert!(detail.starts_with("假设我们正在设计一个综合工作平台。"));
-        assert!(!detail.contains("# WorkHub"));
+    fn latest_reply_prompt_targets_previous_message_and_aio_todo_add() {
+        let (display, wire) = build_convert_reply_to_todo_prompt(
+            "# WorkHub 全站自适应布局设计与实现方案\n\n详细内容...",
+            true,
+        );
+        assert_eq!(display, "将上一条回复总结并录入需求池");
+        assert!(wire.contains("aio_todo_add"));
+        assert!(wire.contains("不要改动项目代码"));
+        assert!(!wire.contains("<target_reply>"));
     }
 
     #[test]
-    fn extracts_short_lead_line_and_long_paragraph_safely() {
-        let (t1, d1) = extract_todo_draft_from_markdown("**支持导出 CSV 报表**\n需要兼容 UTF-8 BOM。");
-        assert_eq!(t1, "支持导出 CSV 报表");
-        assert_eq!(d1, "需要兼容 UTF-8 BOM。");
-
-        let long = "我们需要重构整个认证模块以支持多租户 SSO 登录与细粒度权限校验，并在所有终端同步生效。其余细节见下方说明。";
-        let (t2, d2) = extract_todo_draft_from_markdown(long);
-        assert_eq!(
-            t2,
-            "我们需要重构整个认证模块以支持多租户 SSO 登录与细粒度权限校验，并在所有终端同步生效"
+    fn historical_reply_prompt_embeds_excerpt_and_concise_display_label() {
+        let (display, wire) = build_convert_reply_to_todo_prompt(
+            "# 支持导出 CSV 报表\n\n需要兼容 UTF-8 BOM 并支持筛选列。",
+            false,
         );
-        assert_eq!(d2, long);
+        assert_eq!(display, "将回复「支持导出 CSV 报表」总结并录入需求池");
+        assert!(wire.contains("<target_reply>"));
+        assert!(wire.contains("需要兼容 UTF-8 BOM"));
+        assert!(wire.contains("aio_todo_add"));
     }
 }
