@@ -710,12 +710,6 @@ impl AioApp {
         let full_cwd = snap.record.cwd.clone();
         let sid_open_code = snap.record.id.clone();
         let sid_open_diff = snap.record.id.clone();
-        let sid_multi_select = snap.record.id.clone();
-        let is_multi_selecting = self.is_timeline_selecting(&snap.record.id);
-        let has_selectable_msgs = !crate::views::todo_drawer::collect_selectable_message_indices(
-            &snap.timeline,
-        )
-        .is_empty();
         let changed_count = self.changed_files.len();
         let wt_branch_label = snap.record.worktree_branch.clone();
         let cwd_copied = self.copied_key.as_deref() == Some("subbar-cwd");
@@ -1279,60 +1273,6 @@ impl AioApp {
                                 .gap_1p5()
                                 .child(
                                     crate::ui::toolbar_group()
-                                        .when(has_selectable_msgs, |g| {
-                                            g.child(
-                                                crate::ui::toolbar_group_item(
-                                                    "subbar-multi-select",
-                                                    is_multi_selecting,
-                                                )
-                                                .px_2()
-                                                .gap_1()
-                                                .tooltip(tip(if is_multi_selecting {
-                                                    "退出多选模式 (Esc)"
-                                                } else {
-                                                    "多选多轮问答，综合转需求或转知识库"
-                                                }))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if this.is_timeline_selecting(&sid_multi_select)
-                                                    {
-                                                        this.exit_timeline_selection(cx);
-                                                    } else {
-                                                        this.enter_timeline_selection(
-                                                            &sid_multi_select,
-                                                            None,
-                                                            cx,
-                                                        );
-                                                    }
-                                                }))
-                                                .child(
-                                                    icon(
-                                                        if is_multi_selecting {
-                                                            IconName::Check
-                                                        } else {
-                                                            IconName::Square
-                                                        },
-                                                        13.0,
-                                                    )
-                                                    .flex_shrink_0()
-                                                    .text_color(c(if is_multi_selecting {
-                                                        crate::theme::ACCENT_BLUE
-                                                    } else {
-                                                        TEXT_SECONDARY
-                                                    })),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_size(crate::theme::text_caption())
-                                                        .text_color(c(if is_multi_selecting {
-                                                            crate::theme::ACCENT_BLUE_TEXT
-                                                        } else {
-                                                            TEXT_SECONDARY
-                                                        }))
-                                                        .child("多选"),
-                                                ),
-                                            )
-                                            .child(crate::ui::toolbar_group_divider())
-                                        })
                                         .child(self.terminal_toggle(cx))
                                         .child(crate::ui::toolbar_group_divider())
                                         .child({
