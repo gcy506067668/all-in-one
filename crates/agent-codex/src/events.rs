@@ -21,6 +21,20 @@ pub struct Stream {
 }
 
 impl Stream {
+    pub fn active_turn(&self) -> Option<String> {
+        self.turn.clone()
+    }
+
+    pub fn is_starting(&self) -> bool {
+        self.starting
+    }
+
+    pub fn record_started_turn_if_missing(&mut self, turn_id: &str) {
+        if self.starting && self.turn.is_none() && !turn_id.is_empty() {
+            self.turn = Some(turn_id.to_owned());
+        }
+    }
+
     pub fn start_compaction(&mut self) {
         self.starting = true;
         self.compacting = true;

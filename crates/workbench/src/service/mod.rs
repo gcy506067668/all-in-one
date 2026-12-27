@@ -2640,7 +2640,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn steer_immediate_bypasses_queue_for_agy_and_prioritizes_for_codex() {
+    async fn steer_immediate_bypasses_queue_for_both_agy_and_codex() {
         let db = Database::open_in_memory().expect("db");
         let svc =
             WorkbenchService::new(db, tokio::runtime::Handle::current(), registry()).expect("svc");
@@ -2648,7 +2648,7 @@ mod tests {
             .add_project("demo".into(), "/tmp/demo".into(), ExecutionEnv::Local)
             .expect("add project");
 
-        // Agy supports live steering: SteerImmediate must NOT queue behind active turn.
+        // Agy supports live steering: SteerImmediate bypasses queue while QueueIfBusy queues.
         let agy_session = svc
             .create_session(&project.id, AgentKind::Agy, None, false, None, Vec::new())
             .await
@@ -2660,13 +2660,15 @@ mod tests {
             .lock()
             .unwrap()
             .insert(agy_session.id.clone(), 1);
-        let outcome = svc.spawn_send_prompt_with_delivery(
-            agy_session.id.clone(),
-            "先只改接口层".into(),
-            Vec::new(),
-            PromptDelivery::SteerImmediate,
+        assert_eq!(
+            svc.spawn_send_prompt_with_delivery(
+                agy_session.id.clone(),
+                "先只改接口层".into(),
+                Vec::new(),
+                PromptDelivery::SteerImmediate,
+            ),
+            PromptDispatchOutcome::Steered
         );
-        assert_eq!(outcome, PromptDispatchOutcome::Steered);
         assert!(
             svc.session_snapshot(&agy_session.id)
                 .expect("snap")
@@ -2674,7 +2676,8 @@ mod tests {
                 .is_empty()
         );
 
-        // Codex does not support concurrent steering: SteerImmediate places at front of queue.
+        // Codex App Server v2 also supports live steering (`turn/steer`): QueueIfBusy queues,
+        // SteerImmediate steers directly without queueing.
         let mut settings = svc.agent_settings();
         settings.agents.get_mut(&AgentKind::Codex).unwrap().enabled = true;
         svc.save_agent_settings(settings).expect("enable codex");
@@ -2692,6 +2695,10 @@ mod tests {
         svc.mutate_session(&codex_session.id, |s| {
             s.record.status = SessionStatus::Running;
         });
+        svc.in_flight_turns
+            .lock()
+            .unwrap()
+            .insert(codex_session.id.clone(), 1);
         assert_eq!(
             svc.spawn_send_prompt_with_delivery(
                 codex_session.id.clone(),
@@ -2704,19 +2711,18 @@ mod tests {
         assert_eq!(
             svc.spawn_send_prompt_with_delivery(
                 codex_session.id.clone(),
-                "优先插队".into(),
+                "运行中直接插话".into(),
                 Vec::new(),
                 PromptDelivery::SteerImmediate,
             ),
-            PromptDispatchOutcome::PrioritizedInQueue
+            PromptDispatchOutcome::Steered
         );
         let queued = svc
             .session_snapshot(&codex_session.id)
             .expect("snap")
             .queued_prompts;
-        assert_eq!(queued.len(), 2);
-        assert_eq!(queued[0].text, "优先插队");
-        assert_eq!(queued[1].text, "普通排队");
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].text, "普通排队");
     }
 
     #[tokio::test]
@@ -2800,7 +2806,8 @@ mod tests {
         assert_eq!(texts, vec!["D", "B", "A"]);
         assert!(svc.steer_queued_prompt(&agy_session.id, &ids[2]).is_none());
 
-        // On non-live-steer agent (Codex), steering a later item promotes it to the front.
+        // Codex also supports live steering via `turn/steer`: steering a later item removes it
+        // from the queue and dispatches immediately while preserving remaining queued items.
         let mut settings = svc.agent_settings();
         settings.agents.get_mut(&AgentKind::Codex).unwrap().enabled = true;
         svc.save_agent_settings(settings).expect("enable codex");
@@ -2818,6 +2825,10 @@ mod tests {
         svc.mutate_session(&codex_session.id, |s| {
             s.record.status = SessionStatus::Running;
         });
+        svc.in_flight_turns
+            .lock()
+            .unwrap()
+            .insert(codex_session.id.clone(), 1);
         for text in ["一", "二", "三"] {
             svc.spawn_send_prompt_with_delivery(
                 codex_session.id.clone(),
@@ -2834,7 +2845,7 @@ mod tests {
             .clone();
         assert_eq!(
             svc.steer_queued_prompt(&codex_session.id, &third_id),
-            Some(PromptDispatchOutcome::PrioritizedInQueue)
+            Some(PromptDispatchOutcome::Steered)
         );
         let texts: Vec<String> = svc
             .session_snapshot(&codex_session.id)
@@ -2843,7 +2854,7 @@ mod tests {
             .into_iter()
             .map(|q| q.text)
             .collect();
-        assert_eq!(texts, vec!["三", "一", "二"]);
+        assert_eq!(texts, vec!["一", "二"]);
     }
 
     #[test]
