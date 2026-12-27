@@ -93,6 +93,19 @@ pub(super) fn render_agent_speaker_header(kind: AgentKind) -> gpui::Div {
         )
 }
 
+fn is_turn_activity_item(item: &TimelineItem) -> bool {
+    matches!(item, TimelineItem::Thought { .. } | TimelineItem::ToolCall(_))
+}
+
+fn is_turn_segment_item(item: &TimelineItem) -> bool {
+    matches!(
+        item,
+        TimelineItem::Thought { .. }
+            | TimelineItem::ToolCall(_)
+            | TimelineItem::AssistantMessage { .. }
+    )
+}
+
 pub(super) fn build_timeline_blocks<T: AsRef<TimelineItem>>(
     timeline: &[T],
     is_running: bool,
@@ -104,61 +117,86 @@ pub(super) fn build_timeline_blocks<T: AsRef<TimelineItem>>(
     let mut turn_header_shown = false;
     let mut i = 0;
     while i < timeline.len() {
-        if matches!(
-            timeline[i].as_ref(),
-            TimelineItem::Thought { .. } | TimelineItem::ToolCall(_)
-        ) {
-            let block_start = i;
-            while i < timeline.len()
-                && matches!(
-                    timeline[i].as_ref(),
-                    TimelineItem::Thought { .. } | TimelineItem::ToolCall(_)
-                )
-            {
-                i += 1;
+        if is_turn_segment_item(timeline[i].as_ref()) {
+            let seg_start = i;
+            let mut seg_end = i;
+            let mut last_activity: Option<usize> = None;
+            while seg_end < timeline.len() && is_turn_segment_item(timeline[seg_end].as_ref()) {
+                let item = timeline[seg_end].as_ref();
+                if let TimelineItem::AssistantMessage {
+                    agent_kind: Some(kind),
+                    ..
+                } = item
+                {
+                    current_agent = *kind;
+                }
+                if is_turn_activity_item(item) {
+                    last_activity = Some(seg_end);
+                }
+                seg_end += 1;
             }
-            let collapsed_len = collapsible_activity_prefix_len(&timeline[block_start..i]);
-            let speaker_header = if !turn_header_shown {
-                turn_header_shown = true;
-                Some(peek_turn_agent(timeline, i, current_agent))
+
+            // Fold all pre-reply thoughts, tool calls, and mid-turn progress narrations into
+            // a single execution-process block directly under the speaker icon, keeping only
+            // the trailing final reply(ies) below it.
+            let reply_start = if let Some(last_act_idx) = last_activity {
+                let block_end = last_act_idx + 1;
+                let collapsed_len =
+                    collapsible_activity_prefix_len(&timeline[seg_start..block_end]);
+                let speaker_header = if !turn_header_shown {
+                    turn_header_shown = true;
+                    Some(peek_turn_agent(timeline, seg_start, current_agent))
+                } else {
+                    None
+                };
+                blocks.push(TimelineBlock::ActivityRun {
+                    block_start: seg_start,
+                    block_end,
+                    collapsed_len,
+                    speaker_header,
+                });
+                block_end
             } else {
-                None
+                seg_start
             };
-            blocks.push(TimelineBlock::ActivityRun {
-                block_start,
-                block_end: i,
-                collapsed_len,
-                speaker_header,
-            });
+
+            for (offset, item) in timeline[reply_start..seg_end].iter().enumerate() {
+                let idx = reply_start + offset;
+                let speaker_header = if !turn_header_shown {
+                    turn_header_shown = true;
+                    match item.as_ref() {
+                        TimelineItem::AssistantMessage { agent_kind, .. } => {
+                            (*agent_kind).or(Some(current_agent))
+                        }
+                        _ => Some(current_agent),
+                    }
+                } else {
+                    None
+                };
+                blocks.push(TimelineBlock::SingleItem {
+                    idx,
+                    allow_interactive_choices: !is_running && last_idx == Some(idx),
+                    is_streaming: is_running && last_idx == Some(idx),
+                    speaker_header,
+                });
+            }
+            i = seg_end;
         } else {
-            let speaker_header = match timeline[i].as_ref() {
+            match timeline[i].as_ref() {
                 TimelineItem::UserMessage { .. } => {
                     turn_header_shown = false;
-                    None
                 }
                 TimelineItem::AgentSwitched { to, .. } => {
                     current_agent = *to;
                     turn_header_shown = false;
-                    None
                 }
-                TimelineItem::AssistantMessage { agent_kind, .. } => {
-                    if let Some(kind) = *agent_kind {
-                        current_agent = kind;
-                    }
-                    if !turn_header_shown {
-                        turn_header_shown = true;
-                        (*agent_kind).or(Some(current_agent))
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            };
+                _ => {}
+            }
             blocks.push(TimelineBlock::SingleItem {
                 idx: i,
                 allow_interactive_choices: !is_running && last_idx == Some(i),
                 is_streaming: is_running && last_idx == Some(i),
-                speaker_header,
+                speaker_header: None,
             });
             i += 1;
         }

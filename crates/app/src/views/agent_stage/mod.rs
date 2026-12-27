@@ -1470,6 +1470,63 @@ mod tests {
     }
 
     #[test]
+    fn mid_turn_narration_folds_into_execution_process_above_final_reply() {
+        use super::timeline::{TimelineBlock, build_timeline_blocks};
+        use aio_agent::AgentKind;
+
+        let timeline = vec![
+            TimelineItem::UserMessage {
+                id: "u1".into(),
+                text: "在 Mac 下这样了".into(),
+                image_paths: Vec::new(),
+                vault_refs: Vec::new(),
+            },
+            TimelineItem::Thought {
+                id: "t1".into(),
+                text: "Visual inspection...".into(),
+            },
+            TimelineItem::AssistantMessage {
+                id: "a_mid".into(),
+                text: "看到图了！马上排查 theme.rs 和 main.rs。".into(),
+                agent_kind: Some(AgentKind::Agy),
+            },
+            sample_tool("read_file", "completed"),
+            sample_tool("run_command", "completed"),
+            TimelineItem::AssistantMessage {
+                id: "a_final".into(),
+                text: "从照片和源码排查来看，现象非常明确...".into(),
+                agent_kind: Some(AgentKind::Agy),
+            },
+        ];
+
+        let blocks = build_timeline_blocks(&timeline, false, AgentKind::Codex);
+        assert_eq!(blocks.len(), 3);
+        match &blocks[1] {
+            TimelineBlock::ActivityRun {
+                block_start,
+                block_end,
+                collapsed_len,
+                speaker_header,
+            } => {
+                assert_eq!((*block_start, *block_end, *collapsed_len), (1, 5, 4));
+                assert_eq!(*speaker_header, Some(AgentKind::Agy));
+            }
+            other => panic!("expected single ActivityRun covering mid-turn narration, got {other:?}"),
+        }
+        match &blocks[2] {
+            TimelineBlock::SingleItem {
+                idx,
+                speaker_header,
+                ..
+            } => {
+                assert_eq!(*idx, 5);
+                assert_eq!(*speaker_header, None);
+            }
+            other => panic!("expected final reply below ActivityRun, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn manual_interrupt_while_connected_does_not_prompt_reconnect() {
         use super::session_needs_reconnect;
         use aio_workbench::SessionStatus;
