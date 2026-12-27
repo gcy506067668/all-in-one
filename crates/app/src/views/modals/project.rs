@@ -11,16 +11,15 @@ use super::{
 };
 use crate::app_view::{AioApp, ModalErrorField, ProjectBrowserFsOp};
 use crate::theme::{
-    ACCENT_AMBER, ACCENT_BLUE, ACCENT_RED, ACCENT_RED_BG, ACCENT_RED_TEXT, BG_CANVAS, BG_CHROME,
-    BG_HOVER, BG_INPUT, BG_PANEL, BORDER_STRONG, BORDER_SUBTLE, IconName, ModalSize, RADIUS_LG,
-    RADIUS_MD, RADIUS_SM, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, action_button, c,
-    compact_button, compact_danger_button, compact_primary_button, icon, primary_button,
-    text_caption, text_micro, text_ui, tip,
+    ACCENT_AMBER, ACCENT_AMBER_BG, ACCENT_BLUE, ACCENT_BLUE_BG, ACCENT_RED, ACCENT_RED_BG,
+    ACCENT_RED_TEXT, BG_CANVAS, BG_CHROME, BG_HOVER, BG_INPUT, BG_PANEL, BORDER_STRONG,
+    BORDER_SUBTLE, IconName, ModalSize, RADIUS_LG, RADIUS_MD, RADIUS_SM, TEXT_MUTED, TEXT_PRIMARY,
+    TEXT_SECONDARY, action_button, c, compact_button, compact_danger_button,
+    compact_primary_button, icon, primary_button, text_caption, text_micro, text_ui, tip,
 };
 use crate::ui::{
-    BadgeTone, badge, icon_action_trigger, icon_badge_box, path_picker_nav_capsule,
-    segmented_item, segmented_track, surface_card, toolbar_group, toolbar_group_divider,
-    toolbar_group_item,
+    icon_action_trigger, icon_badge_box, path_picker_nav_capsule, segmented_item, segmented_track,
+    surface_card, toolbar_group, toolbar_group_divider, toolbar_group_item,
 };
 
 impl AioApp {
@@ -498,48 +497,58 @@ impl AioApp {
                                                                 TEXT_SECONDARY
                                                             }))
                                                             .child(entry.name),
-                                                    ),
+                                                    )
+                                                    .when(is_single, |d| {
+                                                        d.child(
+                                                            div()
+                                                                .h(px(18.0))
+                                                                .px_1p5()
+                                                                .flex_shrink_0()
+                                                                .rounded(px(RADIUS_SM))
+                                                                .bg(c(ACCENT_BLUE_BG))
+                                                                .flex()
+                                                                .items_center()
+                                                                .text_size(text_micro())
+                                                                .font_weight(
+                                                                    gpui::FontWeight::MEDIUM,
+                                                                )
+                                                                .text_color(c(ACCENT_BLUE))
+                                                                .child("Git"),
+                                                        )
+                                                    })
+                                                    .when_some(multi_count, |d, count| {
+                                                        d.child(
+                                                            div()
+                                                                .h(px(18.0))
+                                                                .px_1p5()
+                                                                .flex_shrink_0()
+                                                                .rounded(px(RADIUS_SM))
+                                                                .bg(c(ACCENT_AMBER_BG))
+                                                                .flex()
+                                                                .items_center()
+                                                                .text_size(text_micro())
+                                                                .font_weight(
+                                                                    gpui::FontWeight::MEDIUM,
+                                                                )
+                                                                .text_color(c(ACCENT_AMBER))
+                                                                .child(format!("多仓 · {count}")),
+                                                        )
+                                                    }),
                                             )
                                             .child(
                                                 div()
                                                     .flex_shrink_0()
                                                     .flex()
                                                     .items_center()
-                                                    .gap_1()
-                                                    .when(is_single, |d| {
-                                                        d.child(
-                                                            badge("Git", BadgeTone::Blue)
-                                                                .h(px(20.0))
-                                                                .px_2()
-                                                                .text_size(text_micro()),
-                                                        )
-                                                    })
-                                                    .when_some(multi_count, |d, count| {
-                                                        d.child(
-                                                            badge(
-                                                                format!("多仓 · {count}"),
-                                                                BadgeTone::Amber,
-                                                            )
-                                                            .h(px(20.0))
-                                                            .px_2()
-                                                            .text_size(text_micro()),
-                                                        )
-                                                    })
-                                                    .child(
-                                                        div()
-                                                            .flex()
-                                                            .items_center()
-                                                            .gap_0p5()
-                                                            .opacity(0.0)
-                                                            .group_hover(row_group, |s| {
-                                                                s.opacity(1.0)
-                                                            })
-                                                            .on_mouse_down(
-                                                                MouseButton::Left,
-                                                                |_, _, cx| {
-                                                                    cx.stop_propagation();
-                                                                },
-                                                            )
+                                                    .gap_0p5()
+                                                    .opacity(0.0)
+                                                    .group_hover(row_group, |s| s.opacity(1.0))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        |_, _, cx| {
+                                                            cx.stop_propagation();
+                                                        },
+                                                    )
                                                             .child(
                                                                 div()
                                                                     .id(SharedString::from(
@@ -616,7 +625,6 @@ impl AioApp {
                                                                         12.0,
                                                                     )),
                                                             ),
-                                                    ),
                                             )
                                     })),
                             ),
