@@ -17,17 +17,9 @@ use crate::theme::{
     BORDER_SUBTLE, IconName, RADIUS_LG, RADIUS_MD, RADIUS_SM, TEXT_MUTED, TEXT_PRIMARY,
     TEXT_SECONDARY, c, icon, text_micro, tip,
 };
-use crate::ui::{control_inset_shadow, count_pill, popover_shadow, surface_card};
-
-fn truncate_preview_text(raw: &str, max_chars: usize) -> String {
-    let trimmed = raw.trim();
-    if trimmed.chars().count() <= max_chars {
-        return trimmed.to_owned();
-    }
-    let mut out: String = trimmed.chars().take(max_chars).collect();
-    out.push('…');
-    out
-}
+use crate::ui::{
+    control_inset_shadow, count_pill, popover_shadow, surface_card, truncate_chars_ellipsis,
+};
 
 /// Floating drag preview shown while reordering items inside the pending prompt queue.
 #[derive(Clone)]
@@ -90,7 +82,7 @@ struct QueuedPromptPreviewTooltip {
 impl gpui::Render for QueuedPromptPreviewTooltip {
     fn render(&mut self, _window: &mut gpui::Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let total_images = self.image_host_paths.len();
-        let display_text = truncate_preview_text(&self.text, 600);
+        let display_text = self.text.clone();
 
         div()
             .w(px(380.0))
@@ -385,12 +377,14 @@ impl AioApp {
                                     if let Some(outcome) =
                                         this.service.steer_next_queued_prompt(&steer_sid)
                                     {
-                                        if outcome
-                                            == aio_workbench::PromptDispatchOutcome::Steered
-                                        {
-                                            this.show_toast("已立即插话到当前执行轮次", cx);
+                                        this.notify_prompt_dispatch_outcome(outcome, cx);
+                                        if matches!(
+                                            outcome,
+                                            aio_workbench::PromptDispatchOutcome::Steered
+                                                | aio_workbench::PromptDispatchOutcome::Sent
+                                        ) {
+                                            this.scroll_timeline_to_bottom_for(slot, cx);
                                         }
-                                        this.scroll_timeline_to_bottom_for(slot, cx);
                                     }
                                     cx.notify();
                                 }))
@@ -442,313 +436,295 @@ impl AioApp {
                     .flex_col()
                     .gap_1p5()
                     .children(snap.queued_prompts.iter().enumerate().map(|(qi, item)| {
-                        let item_id = item.id.clone();
-                        let edit_sid = queued_sid.clone();
-                        let edit_id = item.id.clone();
-                        let edit_btn_sid = queued_sid.clone();
-                        let edit_btn_id = item.id.clone();
-                        let steer_row_sid = queued_sid.clone();
-                        let steer_row_id = item.id.clone();
-                        let rm_sid = queued_sid.clone();
-                        let rm_id = item.id.clone();
-                        let drag_sid = queued_sid.clone();
-                        let drag_id = item.id.clone();
-                        let drag_over_sid = queued_sid.clone();
-                        let drag_over_id = item.id.clone();
-                        let drop_sid = queued_sid.clone();
-                        let drop_id = item.id.clone();
-                        let preview = single_line_preview(&item.text, 120);
-                        let img_count = item.image_paths.len();
-                        let row_label = if preview.is_empty() && img_count > 0 {
-                            "图片消息".to_owned()
-                        } else {
-                            preview
-                        };
-                        let drag_preview = row_label.clone();
-                        let first_img_path = item.image_paths.first().cloned();
-                        let tip_text: String = if item.text.chars().count() > 600 {
-                            let truncated: String = item.text.chars().take(600).collect();
-                            format!("{truncated}…")
-                        } else {
-                            item.text.clone()
-                        };
-                        let tip_vault_refs = item.vault_refs.clone();
-                        let slot_env = self.env_for(slot);
-                        let tip_images: Vec<PathBuf> = item
-                            .image_paths
-                            .iter()
-                            .take(4)
-                            .map(|p| slot_env.to_host_path(p))
-                            .collect();
-                        let show_row_steer =
-                            !is_running || supports_live_steer || qi > 0;
-                        let (row_steer_icon, row_steer_tip) = if !is_running {
-                            (IconName::Send, "立即发送此条")
-                        } else if supports_live_steer {
-                            (IconName::Zap, "将此条立即插话到当前轮次")
-                        } else {
-                            (IconName::ArrowUp, "移至队首，下一轮优先发送")
-                        };
+                        self.render_queued_prompt_row(
+                            slot,
+                            &queued_sid,
+                            qi,
+                            queued_count,
+                            is_running,
+                            supports_live_steer,
+                            item,
+                            cx,
+                        )
+                    })),
+            )
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn render_queued_prompt_row(
+        &self,
+        slot: TimelineSlot,
+        queued_sid: &str,
+        qi: usize,
+        queued_count: usize,
+        is_running: bool,
+        supports_live_steer: bool,
+        item: &aio_workbench::QueuedPrompt,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let prefix = slot.id_prefix();
+        let item_id = item.id.clone();
+        let edit_sid = queued_sid.to_owned();
+        let edit_id = item.id.clone();
+        let edit_btn_sid = queued_sid.to_owned();
+        let edit_btn_id = item.id.clone();
+        let steer_row_sid = queued_sid.to_owned();
+        let steer_row_id = item.id.clone();
+        let rm_sid = queued_sid.to_owned();
+        let rm_id = item.id.clone();
+        let drag_sid = queued_sid.to_owned();
+        let drag_id = item.id.clone();
+        let drag_over_sid = queued_sid.to_owned();
+        let drag_over_id = item.id.clone();
+        let drop_sid = queued_sid.to_owned();
+        let drop_id = item.id.clone();
+        let preview = single_line_preview(&item.text, 120);
+        let img_count = item.image_paths.len();
+        let row_label = if preview.is_empty() && img_count > 0 {
+            "图片消息".to_owned()
+        } else {
+            preview
+        };
+        let drag_preview = row_label.clone();
+        let first_img_path = item.image_paths.first().cloned();
+        let tip_text = truncate_chars_ellipsis(&item.text, 600);
+        let tip_vault_refs = item.vault_refs.clone();
+        let slot_env = self.env_for(slot);
+        let tip_images: Vec<PathBuf> = item
+            .image_paths
+            .iter()
+            .take(4)
+            .map(|p| slot_env.to_host_path(p))
+            .collect();
+        let show_row_steer = !is_running || supports_live_steer || qi > 0;
+        let (row_steer_icon, row_steer_tip) = if !is_running {
+            (IconName::Send, "立即发送此条")
+        } else if supports_live_steer {
+            (IconName::Zap, "将此条立即插话到当前轮次")
+        } else {
+            (IconName::ArrowUp, "移至队首，下一轮优先发送")
+        };
+
+        div()
+            .id(SharedString::from(format!(
+                "{prefix}-queued-prompt-row-{item_id}"
+            )))
+            .w_full()
+            .min_w_0()
+            .min_h(px(30.0))
+            .pl_2p5()
+            .pr_1p5()
+            .py_1()
+            .rounded(px(RADIUS_MD))
+            .bg(c(BG_INPUT))
+            .border_1()
+            .border_color(c(BORDER_SUBTLE))
+            .shadow(control_inset_shadow())
+            .hover(|s| s.bg(c(BG_HOVER)).border_color(c(BORDER_STRONG)))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .when(queued_count > 1, |row| {
+                row.on_drag(
+                    DraggedQueuedPrompt {
+                        session_id: drag_sid,
+                        queued_id: drag_id,
+                        preview: drag_preview,
+                    },
+                    |drag, _, _, cx| cx.new(|_| drag.clone()),
+                )
+                .drag_over::<DraggedQueuedPrompt>(move |style, drag, _, _| {
+                    if drag.session_id == drag_over_sid && drag.queued_id != drag_over_id {
+                        style.border_color(c(ACCENT_BLUE)).bg(c(ACCENT_BLUE_BG))
+                    } else {
+                        style
+                    }
+                })
+                .on_drop(cx.listener(move |this, drag: &DraggedQueuedPrompt, _, cx| {
+                    if drag.session_id == drop_sid
+                        && drag.queued_id != drop_id
+                        && this.service.reorder_queued_prompt(
+                            &drop_sid,
+                            &drag.queued_id,
+                            &drop_id,
+                        )
+                    {
+                        cx.notify();
+                    }
+                }))
+            })
+            .tooltip(move |_window, cx| {
+                let text = tip_text.clone();
+                let vault_refs = tip_vault_refs.clone();
+                let image_host_paths = tip_images.clone();
+                cx.new(|_| QueuedPromptPreviewTooltip {
+                    text,
+                    vault_refs,
+                    image_host_paths,
+                })
+                .into()
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.recall_queued_prompt_for_edit(slot, &edit_sid, &edit_id, window, cx);
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .when(queued_count > 1, |row| {
+                        row.child(drag_grip_dots()).child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(text_micro())
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(c(TEXT_MUTED))
+                                .child(format!("#{}", qi + 1)),
+                        )
+                    })
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(crate::theme::text_caption())
+                            .text_color(c(TEXT_PRIMARY))
+                            .child(row_label),
+                    )
+                    .when_some(first_img_path, |row, img_path| {
+                        row.child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "{prefix}-queued-img-badge-{item_id}"
+                                )))
+                                .flex_shrink_0()
+                                .h(px(18.0))
+                                .px_1p5()
+                                .rounded_full()
+                                .bg(c(BG_CARD))
+                                .border_1()
+                                .border_color(c(BORDER_SUBTLE))
+                                .cursor_pointer()
+                                .hover(|s| {
+                                    s.border_color(c(ACCENT_BLUE))
+                                        .text_color(c(TEXT_PRIMARY))
+                                })
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .text_size(text_micro())
+                                .text_color(c(TEXT_MUTED))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_image_preview_for(slot, img_path.clone(), cx);
+                                }))
+                                .child(icon(IconName::Image, 10.5))
+                                .child(format!("{img_count} 张图片")),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap_0p5()
+                    .when(show_row_steer, |actions| {
+                        actions.child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "{prefix}-steer-queued-prompt-{item_id}"
+                                )))
+                                .w(px(22.0))
+                                .h(px(22.0))
+                                .rounded(px(RADIUS_SM))
+                                .cursor_pointer()
+                                .text_color(c(if is_running && supports_live_steer {
+                                    ACCENT_BLUE
+                                } else {
+                                    TEXT_MUTED
+                                }))
+                                .hover(|s| {
+                                    s.bg(c(ACCENT_BLUE_BG)).text_color(c(ACCENT_BLUE))
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .tooltip(tip(row_steer_tip))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(outcome) = this
+                                        .service
+                                        .steer_queued_prompt(&steer_row_sid, &steer_row_id)
+                                    {
+                                        this.notify_prompt_dispatch_outcome(outcome, cx);
+                                        if matches!(
+                                            outcome,
+                                            aio_workbench::PromptDispatchOutcome::Steered
+                                                | aio_workbench::PromptDispatchOutcome::Sent
+                                        ) {
+                                            this.scroll_timeline_to_bottom_for(slot, cx);
+                                        }
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(icon(row_steer_icon, 12.0)),
+                        )
+                    })
+                    .child(
                         div()
                             .id(SharedString::from(format!(
-                                "{prefix}-queued-prompt-row-{item_id}"
+                                "{prefix}-edit-queued-prompt-{item_id}"
                             )))
-                            .w_full()
-                            .min_w_0()
-                            .min_h(px(30.0))
-                            .pl_2p5()
-                            .pr_1p5()
-                            .py_1()
-                            .rounded(px(RADIUS_MD))
-                            .bg(c(BG_INPUT))
-                            .border_1()
-                            .border_color(c(BORDER_SUBTLE))
-                            .shadow(control_inset_shadow())
-                            .hover(|s| s.bg(c(BG_HOVER)).border_color(c(BORDER_STRONG)))
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .rounded(px(RADIUS_SM))
                             .cursor_pointer()
+                            .text_color(c(TEXT_MUTED))
+                            .hover(|s| s.bg(c(BG_PANEL)).text_color(c(TEXT_PRIMARY)))
                             .flex()
                             .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .when(queued_count > 1, |row| {
-                                row.on_drag(
-                                    DraggedQueuedPrompt {
-                                        session_id: drag_sid,
-                                        queued_id: drag_id,
-                                        preview: drag_preview,
-                                    },
-                                    |drag, _, _, cx| cx.new(|_| drag.clone()),
-                                )
-                                .drag_over::<DraggedQueuedPrompt>(move |style, drag, _, _| {
-                                    if drag.session_id == drag_over_sid
-                                        && drag.queued_id != drag_over_id
-                                    {
-                                        style.border_color(c(ACCENT_BLUE)).bg(c(ACCENT_BLUE_BG))
-                                    } else {
-                                        style
-                                    }
-                                })
-                                .on_drop(cx.listener(
-                                    move |this, drag: &DraggedQueuedPrompt, _, cx| {
-                                        if drag.session_id == drop_sid
-                                            && drag.queued_id != drop_id
-                                            && this.service.reorder_queued_prompt(
-                                                &drop_sid,
-                                                &drag.queued_id,
-                                                &drop_id,
-                                            )
-                                        {
-                                            cx.notify();
-                                        }
-                                    },
-                                ))
-                            })
-                            .tooltip(move |_window, cx| {
-                                let text = tip_text.clone();
-                                let vault_refs = tip_vault_refs.clone();
-                                let image_host_paths = tip_images.clone();
-                                cx.new(|_| QueuedPromptPreviewTooltip {
-                                    text,
-                                    vault_refs,
-                                    image_host_paths,
-                                })
-                                .into()
-                            })
+                            .justify_center()
+                            .tooltip(tip("撤回至输入框编辑"))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.recall_queued_prompt_for_edit(
                                     slot,
-                                    &edit_sid,
-                                    &edit_id,
+                                    &edit_btn_sid,
+                                    &edit_btn_id,
                                     window,
                                     cx,
                                 );
                             }))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .when(queued_count > 1, |row| {
-                                        row.child(drag_grip_dots()).child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .text_size(text_micro())
-                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(c(TEXT_MUTED))
-                                                .child(format!("#{}", qi + 1)),
-                                        )
-                                    })
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_size(crate::theme::text_caption())
-                                            .text_color(c(TEXT_PRIMARY))
-                                            .child(row_label),
-                                    )
-                                    .when_some(first_img_path, |row, img_path| {
-                                        row.child(
-                                            div()
-                                                .id(SharedString::from(format!(
-                                                    "{prefix}-queued-img-badge-{item_id}"
-                                                )))
-                                                .flex_shrink_0()
-                                                .h(px(18.0))
-                                                .px_1p5()
-                                                .rounded_full()
-                                                .bg(c(BG_CARD))
-                                                .border_1()
-                                                .border_color(c(BORDER_SUBTLE))
-                                                .cursor_pointer()
-                                                .hover(|s| {
-                                                    s.border_color(c(ACCENT_BLUE))
-                                                        .text_color(c(TEXT_PRIMARY))
-                                                })
-                                                .flex()
-                                                .items_center()
-                                                .gap_1()
-                                                .text_size(text_micro())
-                                                .text_color(c(TEXT_MUTED))
-                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                    cx.stop_propagation()
-                                                })
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.open_image_preview_for(slot, img_path.clone(), cx);
-                                                }))
-                                                .child(icon(IconName::Image, 10.5))
-                                                .child(format!("{img_count} 张图片")),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .gap_0p5()
-                                    .when(show_row_steer, |actions| {
-                                        actions.child(
-                                            div()
-                                                .id(SharedString::from(format!(
-                                                    "{prefix}-steer-queued-prompt-{item_id}"
-                                                )))
-                                                .w(px(22.0))
-                                                .h(px(22.0))
-                                                .rounded(px(RADIUS_SM))
-                                                .cursor_pointer()
-                                                .text_color(c(if is_running && supports_live_steer {
-                                                    ACCENT_BLUE
-                                                } else {
-                                                    TEXT_MUTED
-                                                }))
-                                                .hover(|s| {
-                                                    s.bg(c(ACCENT_BLUE_BG))
-                                                        .text_color(c(ACCENT_BLUE))
-                                                })
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .tooltip(tip(row_steer_tip))
-                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                    cx.stop_propagation()
-                                                })
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if let Some(outcome) = this
-                                                        .service
-                                                        .steer_queued_prompt(
-                                                            &steer_row_sid,
-                                                            &steer_row_id,
-                                                        )
-                                                    {
-                                                        match outcome {
-                                                            aio_workbench::PromptDispatchOutcome::Steered => {
-                                                                this.show_toast(
-                                                                    "已立即插话到当前执行轮次",
-                                                                    cx,
-                                                                );
-                                                                this.scroll_timeline_to_bottom_for(
-                                                                    slot, cx,
-                                                                );
-                                                            }
-                                                            aio_workbench::PromptDispatchOutcome::PrioritizedInQueue => {
-                                                                this.show_toast(
-                                                                    "当前 Agent 暂不支持运行中直接插话，已置顶待发送队列",
-                                                                    cx,
-                                                                );
-                                                            }
-                                                            aio_workbench::PromptDispatchOutcome::Sent => {
-                                                                this.scroll_timeline_to_bottom_for(
-                                                                    slot, cx,
-                                                                );
-                                                            }
-                                                            aio_workbench::PromptDispatchOutcome::Queued => {}
-                                                        }
-                                                    }
-                                                    cx.notify();
-                                                }))
-                                                .child(icon(row_steer_icon, 12.0)),
-                                        )
-                                    })
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!(
-                                                "{prefix}-edit-queued-prompt-{item_id}"
-                                            )))
-                                            .w(px(22.0))
-                                            .h(px(22.0))
-                                            .rounded(px(RADIUS_SM))
-                                            .cursor_pointer()
-                                            .text_color(c(TEXT_MUTED))
-                                            .hover(|s| s.bg(c(BG_PANEL)).text_color(c(TEXT_PRIMARY)))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .tooltip(tip("撤回至输入框编辑"))
-                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                cx.stop_propagation()
-                                            })
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.recall_queued_prompt_for_edit(
-                                                    slot,
-                                                    &edit_btn_sid,
-                                                    &edit_btn_id,
-                                                    window,
-                                                    cx,
-                                                );
-                                            }))
-                                            .child(icon(IconName::Pencil, 12.0)),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!(
-                                                "{prefix}-rm-queued-prompt-{item_id}"
-                                            )))
-                                            .w(px(22.0))
-                                            .h(px(22.0))
-                                            .rounded(px(RADIUS_SM))
-                                            .cursor_pointer()
-                                            .text_color(c(TEXT_MUTED))
-                                            .hover(|s| {
-                                                s.bg(c(ACCENT_RED_BG)).text_color(c(ACCENT_RED))
-                                            })
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .tooltip(tip("取消排队"))
-                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                cx.stop_propagation()
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.service.remove_queued_prompt(&rm_sid, &rm_id);
-                                                cx.notify();
-                                            }))
-                                            .child(icon(IconName::X, 12.0)),
-                                    ),
-                            )
-                    })),
+                            .child(icon(IconName::Pencil, 12.0)),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "{prefix}-rm-queued-prompt-{item_id}"
+                            )))
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .rounded(px(RADIUS_SM))
+                            .cursor_pointer()
+                            .text_color(c(TEXT_MUTED))
+                            .hover(|s| {
+                                s.bg(c(ACCENT_RED_BG)).text_color(c(ACCENT_RED))
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .tooltip(tip("取消排队"))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.service.remove_queued_prompt(&rm_sid, &rm_id);
+                                cx.notify();
+                            }))
+                            .child(icon(IconName::X, 12.0)),
+                    ),
             )
     }
 

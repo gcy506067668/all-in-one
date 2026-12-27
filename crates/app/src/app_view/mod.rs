@@ -2,6 +2,7 @@ mod code_split;
 mod keystrokes;
 mod preview;
 mod prompt_dispatch;
+mod timeline_synthesis;
 mod types;
 mod wiki_bridge;
 

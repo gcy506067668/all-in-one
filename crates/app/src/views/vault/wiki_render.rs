@@ -859,38 +859,7 @@ impl VaultView {
                             ),
                     ),
             )
-            .child(
-                // Dedicated Title Area above Markdown body editor
-                div()
-                    .px_6()
-                    .py_3()
-                    .bg(c(crate::theme::BG_CANVAS))
-                    .border_b_1()
-                    .border_color(c(BORDER_SUBTLE))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(text_caption())
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(c(TEXT_MUTED))
-                            .child("标题"),
-                    )
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&self.capture_title_input)
-                                .appearance(false)
-                                .bordered(false)
-                                .h(px(30.0))
-                                .px_0()
-                                .text_size(px(18.0))
-                                .font_weight(FontWeight::SEMIBOLD),
-                        ),
-                    ),
-            )
+            .child(render_wiki_title_editor_bar(&self.capture_title_input))
             .when_some(self.capture_error.clone(), |d, err| {
                 d.child(
                     div()
@@ -1073,38 +1042,7 @@ impl VaultView {
                     .flex()
                     .flex_col()
                     .overflow_hidden()
-                    .child(
-                        // Dedicated Title Area above Markdown body editor
-                        div()
-                            .px_6()
-                            .py_3()
-                            .bg(c(crate::theme::BG_CANVAS))
-                            .border_b_1()
-                            .border_color(c(BORDER_SUBTLE))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(text_caption())
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(c(TEXT_MUTED))
-                                    .child("标题"),
-                            )
-                            .child(
-                                div().flex_1().min_w_0().child(
-                                    Input::new(&self.doc_title_input)
-                                        .appearance(false)
-                                        .bordered(false)
-                                        .h(px(30.0))
-                                        .px_0()
-                                        .text_size(px(18.0))
-                                        .font_weight(FontWeight::SEMIBOLD),
-                                ),
-                            ),
-                    )
+                    .child(render_wiki_title_editor_bar(&self.doc_title_input))
                     .child(render_markdown_code_canvas(
                         "wiki-doc-editor",
                         &self.doc_editor_input,
@@ -1377,5 +1315,38 @@ impl VaultView {
             })
             .into_any_element()
     }
+}
 
+fn render_wiki_title_editor_bar(
+    title_input: &gpui::Entity<gpui_component::input::InputState>,
+) -> gpui::Div {
+    div()
+        .px_6()
+        .py_3()
+        .bg(c(crate::theme::BG_CANVAS))
+        .border_b_1()
+        .border_color(c(BORDER_SUBTLE))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap_3()
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(text_caption())
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(c(TEXT_MUTED))
+                .child("标题"),
+        )
+        .child(
+            div().flex_1().min_w_0().child(
+                Input::new(title_input)
+                    .appearance(false)
+                    .bordered(false)
+                    .h(px(30.0))
+                    .px_0()
+                    .text_size(px(18.0))
+                    .font_weight(FontWeight::SEMIBOLD),
+            ),
+        )
 }

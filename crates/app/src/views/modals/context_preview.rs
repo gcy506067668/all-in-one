@@ -12,7 +12,9 @@ use crate::theme::{
     RADIUS_SM, TEXT_MUTED, TEXT_PRIMARY, c, compact_button, icon, primary_button, text_caption,
     text_micro, text_ui, tip,
 };
-use crate::ui::{control_inset_shadow, icon_action_trigger, icon_badge_box};
+use crate::ui::{
+    control_inset_shadow, icon_action_trigger, icon_badge_box, truncate_chars_ellipsis,
+};
 
 fn kv_row(label: &'static str, value: impl Into<SharedString>, mono: bool) -> AnyElement {
     let val: SharedString = value.into();
@@ -119,17 +121,6 @@ fn render_code_preview_box(content: &str, start_line: Option<u32>) -> AnyElement
                 )
         }))
         .into_any_element()
-}
-
-fn truncate_turn_preview(raw: &str, max_chars: usize) -> String {
-    let trimmed = raw.trim();
-    let mut chars = trimmed.chars();
-    let head: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{}…", head.trim_end())
-    } else {
-        head
-    }
 }
 
 impl AioApp {
@@ -337,12 +328,12 @@ impl AioApp {
                                 TimelineItem::UserMessage { text, .. }
                                     if !text.trim().is_empty() =>
                                 {
-                                    Some((true, truncate_turn_preview(text, 360)))
+                                    Some((true, truncate_chars_ellipsis(text, 360)))
                                 }
                                 TimelineItem::AssistantMessage { text, .. }
                                     if !text.trim().is_empty() =>
                                 {
-                                    Some((false, truncate_turn_preview(text, 420)))
+                                    Some((false, truncate_chars_ellipsis(text, 420)))
                                 }
                                 _ => None,
                             })

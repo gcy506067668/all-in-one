@@ -1423,6 +1423,19 @@ pub fn floating_toast_card(
         })
 }
 
+/// Truncates `raw` to at most `max_chars` Unicode scalar values (trimmed), appending `…`
+/// when truncated. Safe for CJK / multi-byte UTF-8 and shared across previews and prompts.
+pub fn truncate_chars_ellipsis(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    let mut chars = trimmed.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{}…", head.trim_end())
+    } else {
+        head
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

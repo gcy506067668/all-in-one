@@ -75,6 +75,132 @@ fn modal_priority_visual(priority: TodoPriority) -> (u32, &'static str) {
     }
 }
 
+fn render_todo_status_popover(
+    id_prefix: &'static str,
+    current_status: TodoStatus,
+    on_select: impl Fn(&mut AioApp, TodoStatus, &mut Context<AioApp>) + 'static,
+    cx: &Context<AioApp>,
+) -> Popover {
+    let app_weak = cx.entity().downgrade();
+    let on_select = std::rc::Rc::new(on_select);
+    Popover::new(SharedString::from(format!("{id_prefix}-status-popover")))
+        .anchor(Anchor::TopLeft)
+        .appearance(false)
+        .trigger(
+            detail_pill_trigger(id_prefix)
+                .tooltip("切换需求状态")
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .text_size(text_micro())
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(c(TEXT_PRIMARY))
+                        .child(
+                            div()
+                                .size(px(6.0))
+                                .rounded_full()
+                                .bg(c(status_dot_color(current_status))),
+                        )
+                        .child(current_status.label())
+                        .child(icon(IconName::ChevronDown, 10.5).text_color(c(TEXT_MUTED))),
+                ),
+        )
+        .content(move |_, _, cx| {
+            let pop = cx.entity();
+            menu_panel().w(px(140.0)).children(
+                ALL_TODO_STATUSES.into_iter().map(|st| {
+                    let selected = st == current_status;
+                    let p = pop.clone();
+                    let app = app_weak.clone();
+                    let cb = std::rc::Rc::clone(&on_select);
+                    menu_item_row(SharedString::from(format!("{id_prefix}-st-{st:?}")), selected)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .size(px(6.0))
+                                        .rounded_full()
+                                        .bg(c(status_dot_color(st))),
+                                )
+                                .child(st.label()),
+                        )
+                        .when(selected, |row| {
+                            row.child(icon(IconName::Check, 12.5).text_color(c(ACCENT_BLUE)))
+                        })
+                        .on_click(move |_, window, cx| {
+                            p.update(cx, |s, cx| s.dismiss(window, cx));
+                            let _ = app.update(cx, |this, cx| cb(this, st, cx));
+                        })
+                }),
+            )
+        })
+}
+
+fn render_todo_priority_popover(
+    id_prefix: &'static str,
+    current_prio: TodoPriority,
+    on_select: impl Fn(&mut AioApp, TodoPriority, &mut Context<AioApp>) + 'static,
+    cx: &Context<AioApp>,
+) -> Popover {
+    let (prio_dot, prio_label) = modal_priority_visual(current_prio);
+    let app_weak = cx.entity().downgrade();
+    let on_select = std::rc::Rc::new(on_select);
+    Popover::new(SharedString::from(format!("{id_prefix}-priority-popover")))
+        .anchor(Anchor::TopLeft)
+        .appearance(false)
+        .trigger(
+            detail_pill_trigger(id_prefix)
+                .tooltip("修改优先级")
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .text_size(text_micro())
+                        .text_color(c(TEXT_SECONDARY))
+                        .child(div().size(px(6.0)).rounded_full().bg(c(prio_dot)))
+                        .child(prio_label)
+                        .child(icon(IconName::ChevronDown, 10.5).text_color(c(TEXT_MUTED))),
+                ),
+        )
+        .content(move |_, _, cx| {
+            let pop = cx.entity();
+            menu_panel().w(px(148.0)).children(
+                TodoPriority::ALL.into_iter().map(|prio| {
+                    let selected = prio == current_prio;
+                    let (dot, label) = modal_priority_visual(prio);
+                    let p = pop.clone();
+                    let app = app_weak.clone();
+                    let cb = std::rc::Rc::clone(&on_select);
+                    menu_item_row(
+                        SharedString::from(format!("{id_prefix}-prio-{prio:?}")),
+                        selected,
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().size(px(6.5)).rounded_full().bg(c(dot)))
+                            .child(label),
+                    )
+                    .when(selected, |row| {
+                        row.child(icon(IconName::Check, 12.5).text_color(c(ACCENT_BLUE)))
+                    })
+                    .on_click(move |_, window, cx| {
+                        p.update(cx, |s, cx| s.dismiss(window, cx));
+                        let _ = app.update(cx, |this, cx| cb(this, prio, cx));
+                    })
+                }),
+            )
+        })
+}
+
 impl AioApp {
     pub(super) fn render_todo_editor_modal(
         &self,
@@ -95,126 +221,27 @@ impl AioApp {
         let is_done = current_status == TodoStatus::Done;
         let is_in_progress = current_status == TodoStatus::InProgress;
         let selected_priority = self.todo_drawer.editor_priority;
-        let (prio_dot, prio_label) = modal_priority_visual(selected_priority);
         let editor_mode = self.todo_drawer.editor_mode;
 
-        // Status pill dropdown (aligned with TodoDetail's property bar)
-        let app_for_status = cx.entity().downgrade();
-        let status_dropdown = Popover::new("todo-editor-status-popover")
-            .anchor(Anchor::TopLeft)
-            .appearance(false)
-            .trigger(
-                detail_pill_trigger("todo-editor-status-trigger")
-                    .tooltip("切换需求状态")
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .text_size(text_micro())
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(c(TEXT_PRIMARY))
-                            .child(
-                                div()
-                                    .size(px(6.0))
-                                    .rounded_full()
-                                    .bg(c(status_dot_color(current_status))),
-                            )
-                            .child(current_status.label())
-                            .child(icon(IconName::ChevronDown, 10.5).text_color(c(TEXT_MUTED))),
-                    ),
-            )
-            .content(move |_, _, cx| {
-                let pop = cx.entity();
-                menu_panel().w(px(140.0)).children(
-                    ALL_TODO_STATUSES.into_iter().map(|st| {
-                        let selected = st == current_status;
-                        let p = pop.clone();
-                        let app = app_for_status.clone();
-                        menu_item_row(
-                            SharedString::from(format!("todo-editor-st-{st:?}")),
-                            selected,
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .size(px(6.0))
-                                        .rounded_full()
-                                        .bg(c(status_dot_color(st))),
-                                )
-                                .child(st.label()),
-                        )
-                        .when(selected, |row| {
-                            row.child(icon(IconName::Check, 12.5).text_color(c(ACCENT_BLUE)))
-                        })
-                        .on_click(move |_, window, cx| {
-                            p.update(cx, |s, cx| s.dismiss(window, cx));
-                            let _ = app.update(cx, |this, cx| {
-                                this.todo_drawer.editor_status = st;
-                                cx.notify();
-                            });
-                        })
-                    }),
-                )
-            });
+        let status_dropdown = render_todo_status_popover(
+            "todo-editor-status-trigger",
+            current_status,
+            |this, st, cx| {
+                this.todo_drawer.editor_status = st;
+                cx.notify();
+            },
+            cx,
+        );
 
-        // Priority pill dropdown (aligned with TodoDetail's property bar)
-        let app_for_prio = cx.entity().downgrade();
-        let priority_dropdown = Popover::new("todo-editor-priority-popover")
-            .anchor(Anchor::TopLeft)
-            .appearance(false)
-            .trigger(
-                detail_pill_trigger("todo-editor-priority-trigger")
-                    .tooltip("修改优先级")
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .text_size(text_micro())
-                            .text_color(c(TEXT_SECONDARY))
-                            .child(div().size(px(6.0)).rounded_full().bg(c(prio_dot)))
-                            .child(prio_label)
-                            .child(icon(IconName::ChevronDown, 10.5).text_color(c(TEXT_MUTED))),
-                    ),
-            )
-            .content(move |_, _, cx| {
-                let pop = cx.entity();
-                menu_panel().w(px(148.0)).children(
-                    TodoPriority::ALL.into_iter().map(|prio| {
-                        let selected = prio == selected_priority;
-                        let (dot, label) = modal_priority_visual(prio);
-                        let p = pop.clone();
-                        let app = app_for_prio.clone();
-                        menu_item_row(
-                            SharedString::from(format!("todo-editor-prio-{prio:?}")),
-                            selected,
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(div().size(px(6.5)).rounded_full().bg(c(dot)))
-                                .child(label),
-                        )
-                        .when(selected, |row| {
-                            row.child(icon(IconName::Check, 12.5).text_color(c(ACCENT_BLUE)))
-                        })
-                        .on_click(move |_, window, cx| {
-                            p.update(cx, |s, cx| s.dismiss(window, cx));
-                            let _ = app.update(cx, |this, cx| {
-                                this.todo_drawer.editor_priority = prio;
-                                cx.notify();
-                            });
-                        })
-                    }),
-                )
-            });
+        let priority_dropdown = render_todo_priority_popover(
+            "todo-editor-priority-trigger",
+            selected_priority,
+            |this, prio, cx| {
+                this.todo_drawer.editor_priority = prio;
+                cx.notify();
+            },
+            cx,
+        );
 
         // Project pill dropdown (aligned with TodoDetail's project pill)
         let app_for_proj = cx.entity().downgrade();
@@ -699,7 +726,6 @@ impl AioApp {
             .linked_session_id
             .clone()
             .filter(|sid| self.service.session_record(sid).is_some());
-        let (prio_dot, prio_label) = modal_priority_visual(item.priority);
         let proj_name = item
             .project_id
             .as_deref()
@@ -714,141 +740,39 @@ impl AioApp {
         let id_reopen = item.id.clone();
         let item_for_edit = item.clone();
 
-        // Status switcher popover
-        let current_status = item.status;
         let id_for_status = item.id.clone();
-        let app_for_status = cx.entity().downgrade();
-        let status_dropdown = Popover::new("todo-detail-status-popover")
-            .anchor(Anchor::TopLeft)
-            .appearance(false)
-            .trigger(
-                detail_pill_trigger("todo-detail-status-trigger")
-                    .tooltip("切换需求状态")
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .text_size(text_micro())
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(c(TEXT_PRIMARY))
-                            .child(
-                                div()
-                                    .size(px(6.0))
-                                    .rounded_full()
-                                    .bg(c(status_dot_color(current_status))),
-                            )
-                            .child(current_status.label())
-                            .child(icon(IconName::ChevronDown, 10.5).text_color(c(TEXT_MUTED))),
-                    ),
-            )
-            .content(move |_, _, cx| {
-                let pop = cx.entity();
-                menu_panel().w(px(140.0)).children(
-                    ALL_TODO_STATUSES.into_iter().map(|st| {
-                        let selected = st == current_status;
-                        let p = pop.clone();
-                        let app = app_for_status.clone();
-                        let tid = id_for_status.clone();
-                        menu_item_row(
-                            SharedString::from(format!("todo-detail-st-{st:?}")),
-                            selected,
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .size(px(6.0))
-                                        .rounded_full()
-                                        .bg(c(status_dot_color(st))),
-                                )
-                                .child(st.label()),
-                        )
-                        .when(selected, |row| {
-                            row.child(icon(IconName::Check, 12.5).text_color(c(ACCENT_BLUE)))
-                        })
-                        .on_click(move |_, window, cx| {
-                            p.update(cx, |s, cx| s.dismiss(window, cx));
-                            let _ = app.update(cx, |this, cx| {
-                                let _ = this.service.update_todo(
-                                    &tid,
-                                    TodoPatch {
-                                        status: Some(st),
-                                        ..Default::default()
-                                    },
-                                );
-                                cx.notify();
-                            });
-                        })
-                    }),
-                )
-            });
+        let status_dropdown = render_todo_status_popover(
+            "todo-detail-status-trigger",
+            item.status,
+            move |this, st, cx| {
+                let _ = this.service.update_todo(
+                    &id_for_status,
+                    TodoPatch {
+                        status: Some(st),
+                        ..Default::default()
+                    },
+                );
+                cx.notify();
+            },
+            cx,
+        );
 
-        // Priority switcher popover
-        let current_prio = item.priority;
         let id_for_prio = item.id.clone();
-        let app_for_prio = cx.entity().downgrade();
-        let prio_dropdown = Popover::new("todo-detail-priority-popover")
-            .anchor(Anchor::TopLeft)
-            .appearance(false)
-            .trigger(
-                detail_pill_trigger("todo-detail-priority-trigger")
-                    .tooltip("修改优先级")
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .text_size(text_micro())
-                            .text_color(c(TEXT_SECONDARY))
-                            .child(div().size(px(6.0)).rounded_full().bg(c(prio_dot)))
-                            .child(prio_label)
-                            .child(icon(IconName::ChevronDown, 10.5).text_color(c(TEXT_MUTED))),
-                    ),
-            )
-            .content(move |_, _, cx| {
-                let pop = cx.entity();
-                menu_panel().w(px(148.0)).children(
-                    TodoPriority::ALL.into_iter().map(|prio| {
-                        let selected = prio == current_prio;
-                        let (dot, label) = modal_priority_visual(prio);
-                        let p = pop.clone();
-                        let app = app_for_prio.clone();
-                        let tid = id_for_prio.clone();
-                        menu_item_row(
-                            SharedString::from(format!("todo-detail-prio-{prio:?}")),
-                            selected,
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(div().size(px(6.5)).rounded_full().bg(c(dot)))
-                                .child(label),
-                        )
-                        .when(selected, |row| {
-                            row.child(icon(IconName::Check, 12.5).text_color(c(ACCENT_BLUE)))
-                        })
-                        .on_click(move |_, window, cx| {
-                            p.update(cx, |s, cx| s.dismiss(window, cx));
-                            let _ = app.update(cx, |this, cx| {
-                                let _ = this.service.update_todo(
-                                    &tid,
-                                    TodoPatch {
-                                        priority: Some(prio),
-                                        ..Default::default()
-                                    },
-                                );
-                                cx.notify();
-                            });
-                        })
-                    }),
-                )
-            });
+        let prio_dropdown = render_todo_priority_popover(
+            "todo-detail-priority-trigger",
+            item.priority,
+            move |this, prio, cx| {
+                let _ = this.service.update_todo(
+                    &id_for_prio,
+                    TodoPatch {
+                        priority: Some(prio),
+                        ..Default::default()
+                    },
+                );
+                cx.notify();
+            },
+            cx,
+        );
 
         let detail_view = (!item.detail.trim().is_empty()).then(|| {
             self.todo_drawer.detail_md_cache.get_or_update(

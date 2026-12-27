@@ -346,7 +346,7 @@ impl AioApp {
         let Some(snap) = self.service.session_snapshot(session_id) else {
             return;
         };
-        let indices = crate::views::todo_drawer::seed_turn_indices(&snap.timeline, reply_idx);
+        let indices = super::timeline_synthesis::seed_turn_indices(&snap.timeline, reply_idx);
         self.convert_selected_messages_to_wiki_for(slot, session_id, &indices, cx);
     }
 
@@ -360,32 +360,19 @@ impl AioApp {
         indices: &std::collections::BTreeSet<usize>,
         cx: &mut Context<Self>,
     ) {
-        let Some(snap) = self.service.session_snapshot(session_id) else {
+        let Some(snap) = self.preflight_mcp_synthesis(
+            session_id,
+            "会话内置 MCP 未开启，请先在「设置 → 智能体」启用后再使用转知识库",
+            cx,
+        ) else {
             return;
         };
         if snap.record.project_id == WIKI_PROJECT_ID {
             self.show_toast("当前已在知识库会话中", cx);
             return;
         }
-        let is_bot_session = snap.record.project_id == aio_workbench::BOT_PROJECT_ID;
-        let agent_settings = self.service.agent_settings();
-        if !is_bot_session && !agent_settings.todo_mcp_enabled {
-            self.show_toast(
-                "会话内置 MCP 未开启，请先在「设置 → 智能体」启用后再使用转知识库",
-                cx,
-            );
-            return;
-        }
-        if !agent_settings.is_enabled(snap.record.agent_kind) {
-            self.show_toast("当前 Agent 已停用，请在设置中启用后再使用", cx);
-            return;
-        }
-        if self.command_busy.contains(session_id) {
-            self.show_toast("请等待当前指令完成", cx);
-            return;
-        }
 
-        let turns = crate::views::todo_drawer::extract_selected_timeline_turns(
+        let turns = super::timeline_synthesis::extract_selected_timeline_turns(
             &snap.timeline,
             indices,
             8000,
@@ -396,32 +383,17 @@ impl AioApp {
         }
 
         let secret_titles = self.vault_secret_titles();
-        let (display_text, wire_text) = build_convert_messages_to_wiki_prompt(&turns, &secret_titles);
-        if slot == crate::views::agent_stage::TimelineSlot::Main {
-            self.banner_message = None;
-        }
-        let outcome = self.service.spawn_send_prompt_with_sessions(
-            session_id.to_owned(),
+        let (display_text, wire_text) =
+            build_convert_messages_to_wiki_prompt(&turns, &secret_titles);
+        self.dispatch_mcp_synthesis_prompt(
+            slot,
+            session_id,
             display_text,
             wire_text,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            PromptDelivery::QueueIfBusy,
+            "已交由当前智能体重写整理并归档到知识库",
+            true,
+            cx,
         );
-        if slot == crate::views::agent_stage::TimelineSlot::Bot {
-            self.sync_bot_dock_seen();
-        }
-        self.exit_timeline_selection(cx);
-        match outcome {
-            PromptDispatchOutcome::Sent => {
-                self.show_toast("已交由当前智能体重写整理并归档到知识库", cx);
-            }
-            other => {
-                self.notify_prompt_dispatch_outcome(other, cx);
-            }
-        }
-        self.scroll_timeline_to_bottom_for(slot, cx);
     }
 }
 
@@ -435,14 +407,7 @@ pub(crate) fn build_convert_messages_to_wiki_prompt(
     } else {
         format!("综合 {count} 条对话重写整理并归档到知识库")
     };
-
-    let mut transcript = String::new();
-    for (idx, (role, body)) in turns.iter().enumerate() {
-        if idx > 0 {
-            transcript.push_str("\n\n");
-        }
-        transcript.push_str(&format!("### [{role} #{n}]\n{body}", n = idx + 1));
-    }
+    let transcript = super::timeline_synthesis::format_selected_turns_transcript(turns);
 
     let secret_hint = if vault_secret_titles.is_empty() {
         "严禁包含任何明文密码、Token、私钥或 API Key；如涉及敏感配置请用占位符或 `secret://<名称>` 替代。".to_owned()
