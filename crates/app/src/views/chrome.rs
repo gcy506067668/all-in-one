@@ -26,6 +26,10 @@ impl AioApp {
         let radii = window_corner_radii(window, cx);
         let light = is_light_theme();
 
+        // Keep `WindowControlArea::Drag` strictly on the sibling content strip rather than the
+        // outer titlebar wrapper: GPUI evaluates `window_control_hitboxes` in paint (parent-first)
+        // order, so placing `Drag` on a parent shadows child `Min` / `Max` / `Close` hitboxes into
+        // `HTCAPTION` and breaks single-click window controls on Windows.
         div()
             .id("aio-titlebar")
             .h(px(TITLEBAR_HEIGHT))
@@ -38,77 +42,87 @@ impl AioApp {
             .px_4()
             .flex()
             .items_center()
-            .justify_between()
-            .gap_3()
-            .window_control_area(WindowControlArea::Drag)
-            // On Windows, `WindowControlArea::Drag` maps to `HTCAPTION` so DefWindowProc natively
-            // handles dragging, Aero Snap, and double-click maximize/restore; intercepting mouse_down
-            // here would swallow `HTCAPTION`/`HTMAXBUTTON` and `window.zoom_window()` on Windows
-            // unconditionally calls `SW_MAXIMIZE` without restoring.
-            .when(!is_windows, |bar| {
-                bar.on_mouse_down(MouseButton::Left, move |ev, window, _cx| {
-                    if ev.click_count >= 2 {
-                        if is_macos {
-                            window.titlebar_double_click();
-                        } else {
-                            window.zoom_window();
-                        }
-                    } else {
-                        window.start_window_move();
-                    }
-                })
-            })
+            .gap_2()
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .flex_shrink_0()
-                    .when(macos_traffic_light_pad, |d| d.pl(px(68.0)))
-                    .child(self.render_titlebar_brand(light, cx))
-                    .when(!self.onboarding.visible, |left| {
-                        left.child(self.render_titlebar_sidebar_toggle(is_macos, cx))
-                            .child(self.render_titlebar_domain_nav(is_macos, light, cx))
-                    }),
-            )
-            // Contextual middle slot (Code domain: Project + Branch + Pull/Push/Log);
-            // surrounding empty space stays draggable via parent WindowControlArea::Drag.
-            .child(
-                div()
+                    .id("aio-titlebar-drag")
                     .flex_1()
                     .min_w_0()
+                    .h_full()
                     .flex()
                     .items_center()
-                    .justify_start()
-                    .overflow_hidden()
-                    .when(
-                        !self.onboarding.visible && self.domain == DomainTab::Code,
-                        |slot| {
-                            slot.child(
-                                self.code
-                                    .read(cx)
-                                    .render_titlebar_context(self.code.clone()),
-                            )
-                        },
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap_2()
-                    .flex_shrink_0()
-                    .when(!self.onboarding.visible, |row| {
-                        row.child(self.render_titlebar_actions(is_macos, light, cx))
-                            .when(!is_macos, |row| {
-                                row.child(div().w_px().h(px(14.0)).bg(c(BORDER_SUBTLE)))
-                            })
+                    .justify_between()
+                    .gap_3()
+                    .window_control_area(WindowControlArea::Drag)
+                    // On Windows, `WindowControlArea::Drag` maps to `HTCAPTION` so DefWindowProc
+                    // natively handles dragging, Aero Snap, and double-click maximize/restore;
+                    // intercepting mouse_down here would swallow `HTCAPTION` and `zoom_window()`
+                    // on Windows unconditionally calls `SW_MAXIMIZE` without restoring.
+                    .when(!is_windows, |bar| {
+                        bar.on_mouse_down(MouseButton::Left, move |ev, window, _cx| {
+                            if ev.click_count >= 2 {
+                                if is_macos {
+                                    window.titlebar_double_click();
+                                } else {
+                                    window.zoom_window();
+                                }
+                            } else {
+                                window.start_window_move();
+                            }
+                        })
                     })
-                    .when(!is_macos, |row| {
-                        row.child(render_window_controls(is_maximized))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .flex_shrink_0()
+                            .when(macos_traffic_light_pad, |d| d.pl(px(68.0)))
+                            .child(self.render_titlebar_brand(light, cx))
+                            .when(!self.onboarding.visible, |left| {
+                                left.child(self.render_titlebar_sidebar_toggle(is_macos, cx))
+                                    .child(self.render_titlebar_domain_nav(is_macos, light, cx))
+                            }),
+                    )
+                    // Contextual middle slot (Code domain: Project + Branch + Pull/Push/Log);
+                    // surrounding empty space stays draggable via parent WindowControlArea::Drag.
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .justify_start()
+                            .overflow_hidden()
+                            .when(
+                                !self.onboarding.visible && self.domain == DomainTab::Code,
+                                |slot| {
+                                    slot.child(
+                                        self.code
+                                            .read(cx)
+                                            .render_titlebar_context(self.code.clone()),
+                                    )
+                                },
+                            ),
+                    )
+                    .when(!self.onboarding.visible, |bar| {
+                        bar.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap_2()
+                                .flex_shrink_0()
+                                .child(self.render_titlebar_actions(is_macos, light, cx))
+                                .when(!is_macos, |row| {
+                                    row.child(div().w_px().h(px(14.0)).bg(c(BORDER_SUBTLE)))
+                                }),
+                        )
                     }),
             )
+            .when(!is_macos, |bar| {
+                bar.child(render_window_controls(is_maximized))
+            })
     }
 
     fn render_titlebar_brand(&self, light: bool, cx: &mut Context<Self>) -> impl IntoElement {
