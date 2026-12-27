@@ -17,8 +17,8 @@ use super::{
 use crate::app_view::{AioApp, ModalErrorField};
 use crate::theme::{
     ACCENT_AMBER, ACCENT_BLUE, ACCENT_GREEN, ACCENT_RED, BG_HOVER, BG_INPUT, BG_PANEL,
-    BORDER_STRONG, BORDER_SUBTLE, CTA_FG, IconName, ModalSize, RADIUS_LG, RADIUS_MD, RADIUS_SM,
-    TEXT_MUTED, TEXT_PRIMARY, TEXT_PROSE, TEXT_SECONDARY, TypographyExt as _,
+    BORDER_STRONG, BORDER_SUBTLE, CTA_BG, CTA_FG, IconName, ModalSize, RADIUS_LG, RADIUS_MD,
+    RADIUS_SM, TEXT_MUTED, TEXT_PRIMARY, TEXT_PROSE, TEXT_SECONDARY, TypographyExt as _,
     apply_prose_text_view, c, compact_button, icon, primary_button, text_caption, text_micro,
     text_ui, tip,
 };
@@ -432,6 +432,7 @@ impl AioApp {
         };
 
         let is_done = item.status == TodoStatus::Done;
+        let is_in_progress = item.status == TodoStatus::InProgress;
         let linked_sid = item
             .linked_session_id
             .clone()
@@ -595,34 +596,37 @@ impl AioApp {
             )
         });
 
-        let dispatch_popover = (!is_done).then(|| {
-            let trigger = if linked_sid.is_some() {
-                compact_button("todo-detail-dispatch-trigger")
-                    .h(px(32.0))
-                    .px_3()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(icon(IconName::Play, 12.0))
-                            .child("派发到会话")
-                            .child(icon(IconName::ChevronDown, 11.5).text_color(c(TEXT_MUTED))),
-                    )
-            } else {
-                primary_button("todo-detail-dispatch-trigger")
-                    .h(px(32.0))
-                    .px_3p5()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(icon(IconName::Play, 12.0))
-                            .child("派发到会话")
-                            .child(icon(IconName::ChevronDown, 11.5)),
-                    )
-            };
+        let split_dispatch_popover = (!is_done && linked_sid.is_some()).then(|| {
+            let trigger = primary_button("todo-detail-dispatch-trigger")
+                .h(px(32.0))
+                .w(px(28.0))
+                .px_0()
+                .rounded_none()
+                .rounded_r(px(RADIUS_MD))
+                .tooltip("改派到其他现存或新建会话")
+                .child(icon(IconName::ChevronDown, 12.0).text_color(c(CTA_FG)));
+            self.render_todo_dispatch_popover(
+                "todo-detail-dispatch-popover",
+                Anchor::BottomRight,
+                trigger,
+                vec![id_dispatch.clone()],
+                item_project_id.clone(),
+                cx,
+            )
+        });
+        let standalone_dispatch_popover = (!is_done && linked_sid.is_none()).then(|| {
+            let trigger = primary_button("todo-detail-dispatch-trigger")
+                .h(px(32.0))
+                .px_3p5()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(icon(IconName::Play, 12.0))
+                        .child("派发到会话")
+                        .child(icon(IconName::ChevronDown, 11.5)),
+                );
             self.render_todo_dispatch_popover(
                 "todo-detail-dispatch-popover",
                 Anchor::BottomRight,
@@ -670,15 +674,20 @@ impl AioApp {
                                     .mt(px(3.0))
                                     .size(px(17.0))
                                     .flex_shrink_0()
-                                    .rounded(px(4.5))
+                                    .rounded_full()
                                     .border_1()
                                     .border_color(c(if is_done {
                                         ACCENT_GREEN
+                                    } else if is_in_progress {
+                                        ACCENT_BLUE
                                     } else {
                                         BORDER_STRONG
                                     }))
                                     .bg(c(if is_done { ACCENT_GREEN } else { BG_INPUT }))
                                     .cursor_pointer()
+                                    .when(!is_done, |d| {
+                                        d.hover(|s| s.border_color(c(ACCENT_GREEN)))
+                                    })
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -699,6 +708,14 @@ impl AioApp {
                                     }))
                                     .when(is_done, |d| {
                                         d.child(icon(IconName::Check, 11.5).text_color(c(CTA_FG)))
+                                    })
+                                    .when(is_in_progress, |d| {
+                                        d.child(
+                                            div()
+                                                .size(px(6.5))
+                                                .rounded_full()
+                                                .bg(c(ACCENT_BLUE)),
+                                        )
                                     }),
                             )
                             .child(
@@ -723,6 +740,14 @@ impl AioApp {
                             .flex()
                             .items_center()
                             .gap_1()
+                            .child(
+                                icon_action_trigger("todo-detail-edit", false)
+                                    .tooltip(tip("编辑需求"))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_edit_todo_modal(&item_for_edit, window, cx);
+                                    }))
+                                    .child(icon(IconName::Pencil, 13.5)),
+                            )
                             .child(
                                 icon_action_trigger("todo-detail-delete", false)
                                     .tooltip(tip("删除需求"))
@@ -929,24 +954,26 @@ impl AioApp {
                             .flex()
                             .items_center()
                             .gap_2()
+                            .text_size(text_micro())
+                            .text_color(c(TEXT_MUTED))
+                            .when_some(updated_hint, |row, hint| row.child(hint))
                             .when_some(item.source_session_id.clone(), |row, src_sid| {
-                                row.child(
-                                    compact_button("todo-detail-source-session")
-                                        .h(px(30.0))
-                                        .icon(IconName::MessageSquare)
-                                        .label("查看原对话")
+                                row.child(div().child("·")).child(
+                                    div()
+                                        .id("todo-detail-source-session")
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .text_color(c(TEXT_SECONDARY))
+                                        .hover(|s| s.text_color(c(TEXT_PRIMARY)))
+                                        .tooltip(tip("跳转到该需求来源对话"))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.close_modal(cx);
                                             this.jump_to_todo_session(src_sid.clone(), window, cx);
-                                        })),
-                                )
-                            })
-                            .when_some(updated_hint, |row, hint| {
-                                row.child(
-                                    div()
-                                        .text_size(text_micro())
-                                        .text_color(c(TEXT_MUTED))
-                                        .child(hint),
+                                        }))
+                                        .child("查看原对话")
+                                        .child(icon(IconName::ArrowUpRight, 11.5)),
                                 )
                             }),
                     )
@@ -955,30 +982,53 @@ impl AioApp {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(
-                                compact_button("todo-detail-edit")
-                                    .h(px(32.0))
-                                    .px_3()
-                                    .icon(IconName::Pencil)
-                                    .label("编辑")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.open_edit_todo_modal(&item_for_edit, window, cx);
-                                    })),
-                            )
-                            .when_some(dispatch_popover, |row, pop| row.child(pop))
                             .when_some(linked_sid, |row, sid| {
                                 row.child(
-                                    primary_button("todo-detail-enter-linked")
-                                        .h(px(32.0))
-                                        .px_3p5()
-                                        .icon(IconName::ArrowUpRight)
-                                        .label("进入实现会话")
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.close_modal(cx);
-                                            this.jump_to_todo_session(sid.clone(), window, cx);
-                                        })),
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .rounded(px(RADIUS_MD))
+                                        .overflow_hidden()
+                                        .child(
+                                            primary_button("todo-detail-enter-linked")
+                                                .h(px(32.0))
+                                                .pl_3p5()
+                                                .pr_2p5()
+                                                .rounded_none()
+                                                .rounded_l(px(RADIUS_MD))
+                                                .when(is_done, |b| b.rounded_r(px(RADIUS_MD)))
+                                                .icon(IconName::ArrowUpRight)
+                                                .label("进入实现会话")
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.close_modal(cx);
+                                                    this.jump_to_todo_session(
+                                                        sid.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                        .when_some(split_dispatch_popover, |split, pop| {
+                                            split
+                                                .child(
+                                                    div()
+                                                        .h(px(32.0))
+                                                        .bg(c(CTA_BG))
+                                                        .flex()
+                                                        .items_center()
+                                                        .child(
+                                                            div()
+                                                                .w(px(1.0))
+                                                                .h(px(16.0))
+                                                                .bg(c(CTA_FG))
+                                                                .opacity(0.22),
+                                                        ),
+                                                )
+                                                .child(pop)
+                                        }),
                                 )
                             })
+                            .when_some(standalone_dispatch_popover, |row, pop| row.child(pop))
                             .when(is_done, |row| {
                                 row.child(
                                     compact_button("todo-detail-reopen")

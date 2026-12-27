@@ -1550,6 +1550,7 @@ impl AioApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_done = item.status == TodoStatus::Done;
+        let is_in_progress = item.status == TodoStatus::InProgress;
         let (prio_col, prio_label) = priority_visual(item.priority);
         let proj_name = if show_project_badge {
             item.project_id
@@ -1573,6 +1574,8 @@ impl AioApp {
         let card_group = SharedString::from(format!("todo-card-grp-{}", item.id));
         let file_count = item.related_files.len();
 
+        // Square checkbox for batch multi-select vs. circular status ring for completion toggle
+        // so users can distinguish selection from done state at a glance.
         let left_box = if batch_mode {
             div()
                 .id(SharedString::from(format!("todo-select-{}", item.id)))
@@ -1606,15 +1609,20 @@ impl AioApp {
                 .mt(px(2.0))
                 .size(px(16.0))
                 .flex_shrink_0()
-                .rounded(px(4.0))
+                .rounded_full()
                 .border_1()
                 .border_color(c(if is_done {
                     ACCENT_GREEN
+                } else if is_in_progress {
+                    ACCENT_BLUE
                 } else {
                     BORDER_STRONG
                 }))
                 .bg(c(if is_done { ACCENT_GREEN } else { BG_INPUT }))
                 .cursor_pointer()
+                .when(!is_done, |d| {
+                    d.hover(|s| s.border_color(c(ACCENT_GREEN)))
+                })
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1635,6 +1643,9 @@ impl AioApp {
                 }))
                 .when(is_done, |d| {
                     d.child(icon(IconName::Check, 11.0).text_color(c(CTA_FG)))
+                })
+                .when(is_in_progress, |d| {
+                    d.child(div().size(px(6.0)).rounded_full().bg(c(ACCENT_BLUE)))
                 })
         };
 
