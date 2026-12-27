@@ -377,7 +377,7 @@ fn try_execute_todo_tool(
         "aio_todo_add" => (|| {
             let title = required_str(args, "title")?.to_owned();
             let detail = args["detail"].as_str().unwrap_or_default().to_owned();
-            let priority = match args["priority"].as_str() {
+            let priority = match optional_str_arg(args, "priority")? {
                 Some(raw) => TodoPriority::parse_strict(raw)?,
                 None => TodoPriority::Medium,
             };
@@ -434,7 +434,7 @@ fn try_execute_todo_tool(
                 McpTokenScope::SessionTodo { .. } => "current_project",
                 McpTokenScope::BotOrchestrator => "all",
             };
-            let scope_arg = args["scope"].as_str().unwrap_or(default_scope).trim();
+            let scope_arg = optional_str_arg(args, "scope")?.unwrap_or(default_scope);
             let project_filter = match scope_arg {
                 "current_project" => match scope {
                     McpTokenScope::SessionTodo { project_id, .. }
@@ -447,7 +447,7 @@ fn try_execute_todo_tool(
                 "all" => None,
                 other => bail!("不支持的 scope 参数：{other}（仅支持 current_project / all）"),
             };
-            let status_filter = args["status"].as_str().unwrap_or("open").trim();
+            let status_filter = optional_str_arg(args, "status")?.unwrap_or("open");
             enum TodoStatusQuery {
                 All,
                 Open,
@@ -500,11 +500,11 @@ fn try_execute_todo_tool(
         "aio_todo_update" => (|| {
             let id_raw = required_str(args, "id")?;
             let id = service.resolve_todo_id(id_raw)?;
-            let status = match args["status"].as_str() {
+            let status = match optional_str_arg(args, "status")? {
                 Some(raw) => Some(TodoStatus::parse_strict(raw)?),
                 None => None,
             };
-            let priority = match args["priority"].as_str() {
+            let priority = match optional_str_arg(args, "priority")? {
                 Some(raw) => Some(TodoPriority::parse_strict(raw)?),
                 None => None,
             };
@@ -559,7 +559,7 @@ async fn try_execute_workspace_tool(
         "aio_list_workspaces" => Ok(service.workspace_l0_index(None, None)),
         "aio_inspect_session" => (|| {
             let sid = required_str(args, "session_id")?;
-            let level = match args["detail_level"].as_str().unwrap_or("summary").trim() {
+            let level = match optional_str_arg(args, "detail_level")?.unwrap_or("summary") {
                 "summary" => InspectDetailLevel::Summary,
                 "raw_recent" => InspectDetailLevel::RawRecent,
                 "full_last_reply" => InspectDetailLevel::FullLastReply,
@@ -612,11 +612,7 @@ async fn try_execute_workspace_tool(
                 let project = service
                     .get_project(project_id)
                     .with_context(|| format!("找不到项目：{project_id}"))?;
-                let kind = match args["agent"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
+                let kind = match optional_str_arg(args, "agent")?.filter(|s| !s.is_empty()) {
                     Some(raw) => AgentKind::from_id(raw).with_context(|| {
                         format!("不支持的 CLI：{raw}（仅支持 agy / codex）")
                     })?,
@@ -784,7 +780,7 @@ fn try_execute_wiki_tool(
 ) -> Option<Result<String>> {
     let res = match tool_name {
         "aio_wiki_list" => (|| {
-            let section_filter = args["section"].as_str().unwrap_or("all").trim();
+            let section_filter = optional_str_arg(args, "section")?.unwrap_or("all");
             let target_section = match section_filter {
                 "all" => None,
                 "wiki" => Some(crate::wiki::WikiSection::Wiki),
@@ -917,7 +913,7 @@ fn execute_vault_search(service: &Arc<WorkbenchService>, args: &Value) -> Result
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
-    let kind_filter = args["kind"].as_str().unwrap_or("all").trim();
+    let kind_filter = optional_str_arg(args, "kind")?.unwrap_or("all");
     let target_kind = match kind_filter {
         "all" => None,
         "secret" => Some(VaultEntryKind::Secret),
@@ -1019,7 +1015,9 @@ fn execute_list_hosts_and_databases(service: &Arc<WorkbenchService>, args: &Valu
             matched_hosts.len()
         )];
         for h in matched_hosts.iter().take(40) {
-            let prod = if is_production_label(&h.name, &h.group, &h.tags) {
+            let prod = if is_production_label(&h.name, &h.group, &h.tags)
+                || is_production_label(&h.address, "", &[])
+            {
                 " [PROD·禁MCP取密]"
             } else {
                 ""
@@ -1061,7 +1059,7 @@ fn execute_list_hosts_and_databases(service: &Arc<WorkbenchService>, args: &Valu
         let engine = DbPreset::from_source(s)
             .map(DbPreset::label)
             .unwrap_or_else(|| s.driver.display_name());
-        let prod = if is_production_label(&s.name, "", &tags) {
+        let prod = if is_production_label(&s.name, &s.host, &tags) {
             " [PROD·禁MCP取密]"
         } else {
             ""
@@ -1097,7 +1095,7 @@ fn execute_list_hosts_and_databases(service: &Arc<WorkbenchService>, args: &Valu
         } else {
             "Redis"
         };
-        let prod = if is_production_label(&r.name, "", &r.tags) {
+        let prod = if is_production_label(&r.name, &r.host, &r.tags) {
             " [PROD·禁MCP取密]"
         } else {
             ""
@@ -1136,4 +1134,14 @@ fn required_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .with_context(|| format!("缺少必填参数：{key}"))
+}
+
+/// Parses an optional string parameter strictly: returns `Ok(None)` when absent or `null`,
+/// `Ok(Some(trimmed))` for strings, and `Err` for non-string JSON types (e.g. numbers/booleans).
+fn optional_str_arg<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.trim())),
+        Some(_) => bail!("参数类型无效：{key} 必须为字符串"),
+    }
 }

@@ -31,6 +31,13 @@ use crate::models::{
 use crate::repo::WorkbenchRepo;
 use crate::vault::VaultEntry;
 
+pub(super) fn resolve_wiki_root(raw: Option<&str>) -> PathBuf {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| aio_platform::profile::app_data_dir().join("knowledge"))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptDelivery {
     /// Default Enter behavior: send immediately when idle, queue behind an active turn.
@@ -266,6 +273,7 @@ impl WorkbenchService {
             );
         }
 
+        let initial_wiki_root = resolve_wiki_root(repo.load_ui_prefs().wiki_root.as_deref());
         let agents = Agents::new(registry, repo.load_agent_settings()?)?;
         let (events_tx, _) = broadcast::channel(512);
         let initial_revisions: HashMap<String, u64> =
@@ -284,7 +292,7 @@ impl WorkbenchService {
             vault_entries: RwLock::new(vault_entries),
             vault_persist_lock: std::sync::Mutex::new(()),
             vault_secrets,
-            wiki_root_cache: RwLock::new(None),
+            wiki_root_cache: RwLock::new(Some(initial_wiki_root)),
             todos: RwLock::new(todos),
             remote,
             hosts_cache: RwLock::new(None),
@@ -321,18 +329,16 @@ impl WorkbenchService {
     }
 
     pub fn save_ui_prefs(&self, prefs: &UiPrefs) {
-        if let Err(err) = self.repo.save_ui_prefs(prefs) {
-            tracing::warn!(%err, "failed to persist ui prefs");
-        }
-        let resolved_wiki_root = prefs
-            .wiki_root
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| aio_platform::profile::app_data_dir().join("knowledge"));
-        if let Ok(mut cache) = self.wiki_root_cache.write() {
-            *cache = Some(resolved_wiki_root);
+        match self.repo.save_ui_prefs(prefs) {
+            Ok(()) => {
+                let resolved = resolve_wiki_root(prefs.wiki_root.as_deref());
+                if let Ok(mut cache) = self.wiki_root_cache.write() {
+                    *cache = Some(resolved);
+                }
+            }
+            Err(err) => {
+                tracing::warn!(%err, "failed to persist ui prefs");
+            }
         }
     }
 

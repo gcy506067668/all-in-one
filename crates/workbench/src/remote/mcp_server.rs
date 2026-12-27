@@ -520,6 +520,7 @@ mod tests {
         let auth_bot = "Bearer bot-secret";
         for (tool, arguments) in [
             ("aio_todo_list", serde_json::json!({ "scope": "invalid_scope" })),
+            ("aio_todo_list", serde_json::json!({ "scope": 123 })),
             (
                 "aio_inspect_session",
                 serde_json::json!({ "session_id": "s1", "detail_level": "everything" }),

@@ -820,9 +820,15 @@ impl AioApp {
                 }
             };
 
-            // Tracks last-notified `(status, pending_permissions_len)` for background sessions so
-            // streaming token deltas on non-visible sessions don't trigger 50 FPS full-window repaints.
-            let mut last_bg_session_state: HashMap<String, (SessionStatus, usize)> = HashMap::new();
+            // Tracks last-notified `(status, pending_permissions_len, first_perm_id)` for
+            // background sessions plus Bot unread count so streaming token deltas on non-visible
+            // sessions don't trigger 50 FPS full-window repaints while status/permission/unread
+            // transitions repaint immediately.
+            let mut last_bg_session_state: HashMap<
+                String,
+                (SessionStatus, usize, Option<aio_agent::RpcId>),
+            > = HashMap::new();
+            let mut last_bot_unread: usize = 0;
 
             loop {
                 let mut projects_changed = false;
@@ -983,16 +989,22 @@ impl AioApp {
                         bot_discovered = true;
                     }
 
-                    // For non-visible background sessions, only repaint when status or pending
-                    // permission count changes (visible in sidebar/status dot/unread badge).
+                    // For non-visible background sessions, repaint when status, pending permission
+                    // count/head ID, Bot unread badge count, or previewed session changes.
                     let mut bg_status_changed = false;
                     for sid in &updated_sessions {
                         let summary = app.service.with_session(sid, |s| {
-                            (s.record.status, s.pending_permissions.len())
+                            (
+                                s.record.status,
+                                s.pending_permissions.len(),
+                                s.pending_permissions.first().map(|p| p.request_id.clone()),
+                            )
                         });
                         match summary {
                             Some(state) => {
-                                if last_bg_session_state.insert(sid.clone(), state) != Some(state) {
+                                if last_bg_session_state.insert(sid.clone(), state.clone())
+                                    != Some(state)
+                                {
                                     bg_status_changed = true;
                                 }
                             }
@@ -1007,6 +1019,20 @@ impl AioApp {
                         last_bg_session_state.clear();
                     }
 
+                    let cur_bot_unread = app.bot_dock_unread_count();
+                    let bot_unread_changed = cur_bot_unread != last_bot_unread;
+                    last_bot_unread = cur_bot_unread;
+
+                    let preview_session_updated = matches!(
+                        &app.active_modal,
+                        Some(ActiveModal::ContextRefPreview(kind))
+                            if matches!(
+                                kind.as_ref(),
+                                ContextRefPreviewKind::Session(s)
+                                    if updated_sessions.contains(&s.id)
+                            )
+                    );
+
                     let needs_notify = projects_changed
                         || sessions_changed
                         || vault_changed
@@ -1016,10 +1042,12 @@ impl AioApp {
                         || had_auto_switch
                         || active_updated
                         || bot_visible_updated
+                        || bot_unread_changed
                         || wiki_visible_updated
                         || wiki_settled
                         || bot_discovered
                         || bg_status_changed
+                        || preview_session_updated
                         || ((palette_open || usage_open) && !updated_sessions.is_empty());
                     if needs_notify {
                         cx.notify();

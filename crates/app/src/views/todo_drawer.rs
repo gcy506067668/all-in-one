@@ -1308,8 +1308,8 @@ impl AioApp {
 
         let batch_preferred_pid = items
             .iter()
-            .find(|item| self.todo_drawer.selected_ids.contains(&item.id))
-            .and_then(|item| item.project_id.clone())
+            .filter(|item| self.todo_drawer.selected_ids.contains(&item.id))
+            .find_map(|item| item.project_id.clone())
             .or_else(|| match &self.todo_drawer.scope {
                 TodoDrawerScope::Project(pid) => Some(pid.clone()),
                 _ => None,

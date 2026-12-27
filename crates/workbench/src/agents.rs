@@ -494,12 +494,15 @@ impl WorkbenchService {
 
     pub fn save_agent_settings(&self, settings: AgentSettings) -> Result<()> {
         settings.validate(&self.agents.registry)?;
-        let mut current = self.agents.settings.write().unwrap();
+        // Include internal projects (Bot/Wiki) so WSL CLI path changes affect them too.
         let projects: HashMap<_, _> = self
-            .list_projects()
-            .into_iter()
-            .map(|p| (p.id, p.env))
+            .projects
+            .read()
+            .unwrap()
+            .iter()
+            .map(|p| (p.id.clone(), p.env.clone()))
             .collect();
+        let mut current = self.agents.settings.write().unwrap();
         let affected = |kind: &AgentKind, project_id: Option<&str>| {
             let old = &current.agents[kind];
             let new = &settings.agents[kind];
@@ -648,32 +651,39 @@ impl WorkbenchService {
                 Ok(Err(err)) => report.health.error = Some(err.to_string()),
                 Err(_) => report.health.error = Some("探测超时，请重试".into()),
             }
-            let still_matches = {
+            let quota_to_record = {
+                // Hold settings.read() across reports/env_reports commit (matching save_agent_settings
+                // lock order: settings -> reports/env_reports) to prevent stale probes from
+                // overwriting a newer probe started after a CLI path change.
                 let settings = this.agents.settings.read().unwrap();
                 let active = &settings.agents[&kind];
-                active.enabled && active.path(&env) == config.path(&env)
-            };
-            if !still_matches {
-                return;
-            }
-            let mut reports = this.agents.reports.write().unwrap();
-            let Some(previous) = reports.get_mut(&scope) else {
-                return;
-            };
-            if report.health.signed_in == Some(true) && report.health.tier_name.is_none() {
-                report.health.tier_name = previous.health.tier_name.take();
-            }
-            if let Some(quota) = report.quota.clone() {
-                this.record_quota_snapshot(kind, &env, quota);
-            }
-            *previous = report.clone();
-            drop(reports);
-            {
-                let mut env_reports = this.agents.env_reports.write().unwrap();
-                let env_slot = env_reports.entry((kind, env.clone())).or_default();
-                if !env_slot.probing {
-                    *env_slot = report;
+                if !active.enabled || active.path(&env) != config.path(&env) {
+                    if let Some(previous) = this.agents.reports.write().unwrap().get_mut(&scope) {
+                        previous.probing = false;
+                    }
+                    return;
                 }
+                let mut reports = this.agents.reports.write().unwrap();
+                let Some(previous) = reports.get_mut(&scope) else {
+                    return;
+                };
+                if report.health.signed_in == Some(true) && report.health.tier_name.is_none() {
+                    report.health.tier_name = previous.health.tier_name.take();
+                }
+                let quota = report.quota.clone();
+                *previous = report.clone();
+                drop(reports);
+                {
+                    let mut env_reports = this.agents.env_reports.write().unwrap();
+                    let env_slot = env_reports.entry((kind, env.clone())).or_default();
+                    if !env_slot.probing {
+                        *env_slot = report;
+                    }
+                }
+                quota
+            };
+            if let Some(quota) = quota_to_record {
+                this.record_quota_snapshot(kind, &env, quota);
             }
             let _ = this.events_tx.send(WorkbenchEvent::CliHealthUpdated);
         });

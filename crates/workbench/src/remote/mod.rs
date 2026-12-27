@@ -188,6 +188,7 @@ pub struct WeixinRemoteSnapshot {
 /// Tracks an in-flight session turn so replies & permission requests forward cleanly to WeChat.
 #[derive(Debug, Clone)]
 struct WatchedSession {
+    watch_id: u64,
     baseline_timeline_len: usize,
     sent_permission_ids: HashSet<String>,
     sent_image_paths: HashSet<PathBuf>,
@@ -203,6 +204,7 @@ pub(crate) struct RemoteBridge {
     state: RwLock<RemoteConnectionState>,
     activities: RwLock<Vec<RemoteActivityEntry>>,
     watched: Mutex<HashMap<String, WatchedSession>>,
+    next_watch_id: std::sync::atomic::AtomicU64,
     approvals: Mutex<approvals::ApprovalRegistry>,
     last_full_reply: Mutex<Option<(String, String)>>,
     http_client: std::sync::OnceLock<IlinkClient>,
@@ -227,6 +229,7 @@ impl RemoteBridge {
             state: RwLock::new(initial_state),
             activities: RwLock::new(Vec::new()),
             watched: Mutex::new(HashMap::new()),
+            next_watch_id: std::sync::atomic::AtomicU64::new(1),
             approvals: Mutex::new(approvals::ApprovalRegistry::new()),
             last_full_reply: Mutex::new(None),
             http_client: std::sync::OnceLock::new(),
@@ -549,9 +552,14 @@ impl WorkbenchService {
                 .session_snapshot(&sid)
                 .map(|s| s.timeline.len())
                 .unwrap_or(0);
+            let watch_id = self
+                .remote
+                .next_watch_id
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.remote.watched.lock().unwrap().insert(
                 sid.clone(),
                 WatchedSession {
+                    watch_id,
                     baseline_timeline_len: baseline_len,
                     sent_permission_ids: HashSet::new(),
                     sent_image_paths: HashSet::new(),
@@ -1270,7 +1278,12 @@ impl WorkbenchService {
                 };
             }
 
-            let settled = watch.saw_active || snap.timeline.len() > watch.baseline_timeline_len;
+            let settled = watch.saw_active
+                || snap.timeline.len() > watch.baseline_timeline_len
+                || matches!(
+                    snap.record.status,
+                    SessionStatus::Error | SessionStatus::Interrupted
+                );
             if !settled {
                 return ForwardAction::NotSettled { new_perms };
             }
@@ -1309,13 +1322,17 @@ impl WorkbenchService {
             Some((base_url, token))
         };
 
-        let send_new_perms = |new_perms: &[(String, String)]| {
+        let record_sent_perms = |new_perms: &[(String, String)], mark_active: bool| {
             if new_perms.is_empty() {
                 return;
             }
             let mut guard = self.remote.watched.lock().unwrap();
-            if let Some(entry) = guard.get_mut(session_id) {
-                entry.saw_active = true;
+            if let Some(entry) = guard.get_mut(session_id)
+                && entry.watch_id == watch.watch_id
+            {
+                if mark_active {
+                    entry.saw_active = true;
+                }
                 for (key, _) in new_perms {
                     entry.sent_permission_ids.insert(key.clone());
                 }
@@ -1324,14 +1341,20 @@ impl WorkbenchService {
 
         match action {
             ForwardAction::Missing => {
-                self.remote.watched.lock().unwrap().remove(session_id);
+                let mut guard = self.remote.watched.lock().unwrap();
+                if guard
+                    .get(session_id)
+                    .is_some_and(|e| e.watch_id == watch.watch_id)
+                {
+                    guard.remove(session_id);
+                }
             }
             ForwardAction::StillActive {
                 mark_saw_active,
                 new_perms,
             } => {
                 if !new_perms.is_empty() {
-                    send_new_perms(&new_perms);
+                    record_sent_perms(&new_perms, true);
                     if let Some((base_url, tok)) = load_send_creds() {
                         for (_, prompt_msg) in new_perms {
                             self.send_weixin_reply(
@@ -1347,13 +1370,14 @@ impl WorkbenchService {
                     }
                 } else if mark_saw_active
                     && let Some(entry) = self.remote.watched.lock().unwrap().get_mut(session_id)
+                    && entry.watch_id == watch.watch_id
                 {
                     entry.saw_active = true;
                 }
             }
             ForwardAction::NotSettled { new_perms } => {
                 if !new_perms.is_empty() {
-                    send_new_perms(&new_perms);
+                    record_sent_perms(&new_perms, false);
                     if let Some((base_url, tok)) = load_send_creds() {
                         for (_, prompt_msg) in new_perms {
                             self.send_weixin_reply(
@@ -1376,6 +1400,22 @@ impl WorkbenchService {
                 cwd,
                 raw_reply,
             } => {
+                // Atomically detach ONLY this exact watch_id BEFORE any `.await` so a concurrent
+                // follow-up turn's newly registered WatchedSession can never be deleted by mistake.
+                let removed = {
+                    let mut guard = self.remote.watched.lock().unwrap();
+                    if guard
+                        .get(session_id)
+                        .is_some_and(|e| e.watch_id == watch.watch_id)
+                    {
+                        guard.remove(session_id)
+                    } else {
+                        None
+                    }
+                };
+                let Some(watch) = removed else {
+                    return;
+                };
                 if !new_perms.is_empty()
                     && let Some((base_url, tok)) = load_send_creds()
                 {
@@ -1391,9 +1431,6 @@ impl WorkbenchService {
                         .await;
                     }
                 }
-                let Some(watch) = self.remote.watched.lock().unwrap().remove(session_id) else {
-                    return;
-                };
                 let Some(raw_reply) = raw_reply else {
                     return;
                 };
@@ -1560,9 +1597,14 @@ impl WorkbenchService {
             .session_snapshot(&bot_session.id)
             .map(|s| s.timeline.len())
             .unwrap_or(0);
+        let watch_id = self
+            .remote
+            .next_watch_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.remote.watched.lock().unwrap().insert(
             bot_session.id.clone(),
             WatchedSession {
+                watch_id,
                 baseline_timeline_len: baseline_len,
                 sent_permission_ids: HashSet::new(),
                 sent_image_paths: HashSet::new(),

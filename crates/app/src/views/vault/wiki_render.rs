@@ -1052,7 +1052,7 @@ impl VaultView {
                     ))
                     .into_any_element()
             } else {
-                let tv_state = {
+                let rendered_md = {
                     use std::collections::hash_map::DefaultHasher;
                     use std::hash::{Hash as _, Hasher as _};
                     let mut h = DefaultHasher::new();
@@ -1062,31 +1062,38 @@ impl VaultView {
                     let content_len = doc.content.len();
 
                     let mut md_cache = self.rendered_wiki_md_cache.borrow_mut();
-                    let rendered_md = match md_cache.as_ref() {
-                        Some((p, len, hash, md))
-                            if p == &rel_path && *len == content_len && *hash == content_hash =>
+                    match md_cache.as_ref() {
+                        Some(entry)
+                            if entry.rel_path == rel_path
+                                && entry.content_len == content_len
+                                && entry.content_hash == content_hash =>
                         {
-                            md.as_str()
+                            std::rc::Rc::clone(&entry.rendered)
                         }
                         _ => {
                             let body_md = aio_workbench::extract_wiki_body_without_title(
                                 &doc.content,
                                 &doc.summary.title,
                             );
-                            let rendered = aio_workbench::render_wiki_markdown_links(&body_md);
-                            *md_cache = Some((rel_path.clone(), content_len, content_hash, rendered));
-                            md_cache
-                                .as_ref()
-                                .map(|(_, _, _, md)| md.as_str())
-                                .unwrap_or("")
+                            let rendered = std::rc::Rc::new(
+                                aio_workbench::render_wiki_markdown_links(&body_md),
+                            );
+                            *md_cache = Some(super::RenderedWikiMdCacheEntry {
+                                rel_path: rel_path.clone(),
+                                content_len,
+                                content_hash,
+                                rendered: std::rc::Rc::clone(&rendered),
+                            });
+                            rendered
                         }
-                    };
-                    self.markdown_cache.get_or_update(
-                        &format!("wiki-md-{rel_path}"),
-                        rendered_md,
-                        cx,
-                    )
+                    }
                 };
+                // RefCell borrow is dropped before calling `markdown_cache.get_or_update(..., cx)`.
+                let tv_state = self.markdown_cache.get_or_update(
+                    &format!("wiki-md-{rel_path}"),
+                    &rendered_md,
+                    cx,
+                );
                 let weak_vault = cx.entity().downgrade();
                 let has_meta_row = !doc.summary.updated_at.trim().is_empty()
                     || !doc.summary.tags.is_empty()

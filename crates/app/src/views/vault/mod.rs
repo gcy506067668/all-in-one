@@ -49,6 +49,13 @@ pub enum VaultEvent {
 
 impl EventEmitter<VaultEvent> for VaultView {}
 
+pub(super) struct RenderedWikiMdCacheEntry {
+    pub(super) rel_path: String,
+    pub(super) content_len: usize,
+    pub(super) content_hash: u64,
+    pub(super) rendered: std::rc::Rc<String>,
+}
+
 pub struct VaultView {
     pub(super) service: Arc<WorkbenchService>,
 
@@ -69,9 +76,9 @@ pub struct VaultView {
     pub(super) doc_dirty: bool,
     pub(super) confirm_delete_doc: Option<String>,
     pub(super) markdown_cache: crate::views::markdown::MarkdownTextViewCache,
-    /// Memoized `(rel_path, content_len, content_hash, rendered_md)` so reading-mode frames
-    /// don't re-run `extract_wiki_body_without_title` + `render_wiki_markdown_links` on every paint.
-    pub(super) rendered_wiki_md_cache: std::cell::RefCell<Option<(String, usize, u64, String)>>,
+    /// Memoized rendered Wiki Markdown so reading-mode frames don't re-run
+    /// `extract_wiki_body_without_title` + `render_wiki_markdown_links` on every paint.
+    pub(super) rendered_wiki_md_cache: std::cell::RefCell<Option<RenderedWikiMdCacheEntry>>,
 
     // Quick Raw Capture (Inbox) composer state
     pub(super) capture_open: bool,

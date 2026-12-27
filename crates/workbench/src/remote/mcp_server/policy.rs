@@ -1,6 +1,6 @@
 use std::sync::{Arc, OnceLock};
 
-use aio_db::{DbKernel, DbPreset, SqlWorkbenchStoreState};
+use aio_db::{DbKernel, DbPreset, DbSecretStore, SqlWorkbenchStoreState};
 use anyhow::{Context, Result, bail};
 use uuid::Uuid;
 
@@ -9,8 +9,9 @@ use crate::vault::{VaultEntry, VaultEntryKind, VaultEnv};
 
 static SHARED_DB_KERNEL: OnceLock<Arc<DbKernel>> = OnceLock::new();
 
-/// Lazily initializes and reuses one process-wide `DbKernel` across MCP calls instead of
-/// constructing a cold kernel and re-reading metadata on every tool invocation.
+/// Lazily initializes and reuses one process-wide `DbKernel` across MCP calls for source metadata
+/// lookups (note: passwords are always loaded via a fresh [`DbSecretStore`] so password rotations
+/// in the Desktop SQL UI take effect immediately without stale process-wide caching).
 pub(super) fn shared_db_kernel() -> Arc<DbKernel> {
     Arc::clone(SHARED_DB_KERNEL.get_or_init(|| Arc::new(DbKernel::new(DbKernel::default_data_dir()))))
 }
@@ -18,7 +19,8 @@ pub(super) fn shared_db_kernel() -> Arc<DbKernel> {
 /// Single source of truth for whether a Vault entry is treated as production and blocked from
 /// Bot MCP secret retrieval / flagged as `[PROD·禁MCP取密]` in search results.
 pub(super) fn is_vault_entry_prod(entry: &VaultEntry) -> bool {
-    entry.env == Some(VaultEnv::Prod) || is_production_label(&entry.title, "", &entry.tags)
+    entry.env == Some(VaultEnv::Prod)
+        || is_production_label(&entry.title, &entry.target, &entry.tags)
 }
 
 const SECRET_HYGIENE_WARNING: &str =
@@ -102,7 +104,9 @@ fn resolve_host_secret(service: &Arc<WorkbenchService>, id: &str) -> Result<Stri
         .iter()
         .find(|h| h.id == target_uuid)
         .with_context(|| format!("找不到 SSH 主机：{id}"))?;
-    if is_production_label(&host.name, &host.group, &host.tags) {
+    if is_production_label(&host.name, &host.group, &host.tags)
+        || is_production_label(&host.address, "", &[])
+    {
         bail!(
             "安全策略拦截：SSH 主机「{}」属于生产环境，禁止通过 Bot MCP 读取明文密码。请在桌面端使用 @主机 手动授权。",
             host.name
@@ -131,6 +135,7 @@ fn resolve_host_secret(service: &Arc<WorkbenchService>, id: &str) -> Result<Stri
 fn resolve_database_secret(service: &Arc<WorkbenchService>, id: &str) -> Result<String> {
     let db_store = SqlWorkbenchStoreState::load(service.database());
     let kernel = shared_db_kernel();
+    let fresh_secrets = DbSecretStore::new(kernel.data_dir());
     let sql_sources = kernel.manager().sources().unwrap_or_default();
 
     if let Some(src) = sql_sources.iter().find(|s| s.id == id) {
@@ -139,14 +144,13 @@ fn resolve_database_secret(service: &Arc<WorkbenchService>, id: &str) -> Result<
             .get(&src.id)
             .cloned()
             .unwrap_or_default();
-        if is_production_label(&src.name, "", &tags) {
+        if is_production_label(&src.name, &src.host, &tags) {
             bail!(
                 "安全策略拦截：数据库「{}」属于生产环境，禁止通过 Bot MCP 读取明文密码。请在桌面端使用 @数据库 手动授权。",
                 src.name
             );
         }
-        let pw = kernel
-            .secrets()
+        let pw = fresh_secrets
             .load(&src.id)?
             .map(|z| z.as_str().to_owned())
             .unwrap_or_default();
@@ -173,14 +177,13 @@ fn resolve_database_secret(service: &Arc<WorkbenchService>, id: &str) -> Result<
     }
 
     if let Some(r) = db_store.redis_sources.iter().find(|r| r.id == id) {
-        if is_production_label(&r.name, "", &r.tags) {
+        if is_production_label(&r.name, &r.host, &r.tags) {
             bail!(
                 "安全策略拦截：Redis「{}」属于生产环境，禁止通过 Bot MCP 读取明文密码。请在桌面端使用 @数据库 手动授权。",
                 r.name
             );
         }
-        let pw = kernel
-            .secrets()
+        let pw = fresh_secrets
             .load(&r.id)?
             .map(|z| z.as_str().to_owned())
             .unwrap_or_default();

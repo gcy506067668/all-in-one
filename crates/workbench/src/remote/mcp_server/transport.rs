@@ -11,7 +11,27 @@ use crate::service::WorkbenchService;
 
 const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
+const MAX_CHUNK_LINE_BYTES: usize = 64;
+const MAX_CHUNK_TRAILER_BYTES: usize = 4096;
 const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Reads a single `\n`-terminated line capped at `max_bytes` so malformed clients cannot trigger
+/// unbounded memory allocation before a newline arrives.
+async fn read_bounded_line(
+    reader: &mut BufReader<TcpStream>,
+    max_bytes: usize,
+    buf: &mut Vec<u8>,
+) -> Result<usize> {
+    buf.clear();
+    let n = (&mut *reader)
+        .take((max_bytes + 1) as u64)
+        .read_until(b'\n', buf)
+        .await?;
+    if n > max_bytes || (n == max_bytes && !buf.ends_with(b"\n")) {
+        bail!("HTTP line exceeded limit of {max_bytes} bytes");
+    }
+    Ok(n)
+}
 
 /// Tiny WSL-local HTTP/1.1 → stdin/stdout JSON-RPC relay so WSL CLIs talk to WSL `127.0.0.1`
 /// while AIO handles every MCP call in-process on Windows (immune to NAT/Firewall).
@@ -96,26 +116,37 @@ pub(super) async fn handle_http_connection(
     let mut header_buf = Vec::with_capacity(2048);
     let mut line_buf = Vec::with_capacity(256);
 
-    loop {
-        line_buf.clear();
-        let n = tokio::time::timeout(HTTP_IO_TIMEOUT, reader.read_until(b'\n', &mut line_buf))
-            .await
-            .context("HTTP header read timed out")??;
-        if n == 0 {
-            return Ok(());
+    let header_read_res = tokio::time::timeout(HTTP_IO_TIMEOUT, async {
+        loop {
+            let remaining = MAX_HTTP_HEADER_BYTES.saturating_sub(header_buf.len());
+            if remaining == 0 {
+                return Ok::<bool, anyhow::Error>(false);
+            }
+            let n = match read_bounded_line(&mut reader, remaining, &mut line_buf).await {
+                Ok(n) => n,
+                Err(_) => return Ok(false),
+            };
+            if n == 0 {
+                return Ok(true);
+            }
+            header_buf.extend_from_slice(&line_buf);
+            if line_buf == b"\r\n" || line_buf == b"\n" {
+                return Ok(true);
+            }
         }
-        if header_buf.len() + n > MAX_HTTP_HEADER_BYTES {
-            write_http_response(reader.get_mut(), 431, "").await?;
-            return Ok(());
-        }
-        header_buf.extend_from_slice(&line_buf);
-        if line_buf == b"\r\n" || line_buf == b"\n" {
-            break;
-        }
+    })
+    .await
+    .context("HTTP header read timed out")??;
+    if !header_read_res {
+        write_http_response(reader.get_mut(), 431, "").await?;
+        return Ok(());
+    }
+    if header_buf.is_empty() {
+        return Ok(());
     }
 
     let header_str = String::from_utf8_lossy(&header_buf);
-    let mut lines = header_str.split("\r\n");
+    let mut lines = header_str.lines();
     let request_line = lines.next().unwrap_or_default();
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or_default();
@@ -183,17 +214,15 @@ pub(super) async fn handle_http_connection(
 
 async fn read_chunked_body(reader: &mut BufReader<TcpStream>) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    let mut size_line = Vec::with_capacity(32);
+    let mut line = Vec::with_capacity(64);
     loop {
-        size_line.clear();
-        let n = reader.read_until(b'\n', &mut size_line).await?;
+        let n = read_bounded_line(reader, MAX_CHUNK_LINE_BYTES, &mut line)
+            .await
+            .context("invalid chunk size header")?;
         if n == 0 {
             bail!("unexpected EOF in chunked body");
         }
-        if size_line.len() > 64 {
-            bail!("invalid chunk size header");
-        }
-        let size_str = String::from_utf8_lossy(&size_line)
+        let size_str = String::from_utf8_lossy(&line)
             .trim()
             .split(';')
             .next()
@@ -201,8 +230,19 @@ async fn read_chunked_body(reader: &mut BufReader<TcpStream>) -> Result<Vec<u8>>
             .to_owned();
         let chunk_len = usize::from_str_radix(&size_str, 16).context("invalid hex chunk size")?;
         if chunk_len == 0 {
-            let mut crlf = [0u8; 2];
-            let _ = reader.read_exact(&mut crlf).await;
+            // Drain any optional RFC 9112 trailer lines until the terminating empty line.
+            let mut trailer_bytes = 0usize;
+            loop {
+                let remaining = MAX_CHUNK_TRAILER_BYTES.saturating_sub(trailer_bytes);
+                if remaining == 0 {
+                    bail!("chunked trailers exceeded limit");
+                }
+                let tn = read_bounded_line(reader, remaining, &mut line).await?;
+                if tn == 0 || line == b"\r\n" || line == b"\n" {
+                    break;
+                }
+                trailer_bytes += tn;
+            }
             break;
         }
         if out.len() + chunk_len > MAX_HTTP_BODY_BYTES {
@@ -211,8 +251,12 @@ async fn read_chunked_body(reader: &mut BufReader<TcpStream>) -> Result<Vec<u8>>
         let start = out.len();
         out.resize(start + chunk_len, 0);
         reader.read_exact(&mut out[start..]).await?;
-        let mut crlf = [0u8; 2];
-        reader.read_exact(&mut crlf).await?;
+        let term_n = read_bounded_line(reader, 2, &mut line)
+            .await
+            .context("invalid chunk payload terminator")?;
+        if term_n == 0 || (line != b"\r\n" && line != b"\n") {
+            bail!("invalid chunk payload terminator");
+        }
     }
     Ok(out)
 }
