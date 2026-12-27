@@ -592,182 +592,199 @@ impl AioApp {
         let pending_code = self.pending_code_refs_for(slot);
         let pending_imgs = self.pending_images_for(slot);
 
-        if !pending_ctx.is_empty() {
-            let show_clear_all = pending_ctx.len() > 1;
-            rows.push(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_1p5()
-                    .children(pending_ctx.iter().enumerate().map(|(idx, ctx_ref)| {
-                        let (icon_name, bg_color, border_color, hover_border, icon_color) =
-                            match ctx_ref {
-                                PendingContextRef::Todo(_) => (
-                                    IconName::Inbox,
-                                    ACCENT_BLUE_BG,
-                                    crate::theme::ACCENT_BLUE_BORDER,
-                                    ACCENT_BLUE,
-                                    ACCENT_BLUE,
-                                ),
-                                PendingContextRef::Session(_) => (
-                                    IconName::MessagesSquare,
-                                    crate::theme::ACCENT_PURPLE_BG,
-                                    crate::theme::ACCENT_PURPLE_BORDER,
-                                    crate::theme::ACCENT_PURPLE,
-                                    crate::theme::ACCENT_PURPLE,
-                                ),
-                                PendingContextRef::Host(_) => (
-                                    IconName::Server,
-                                    ACCENT_GREEN_BG,
-                                    crate::theme::ACCENT_GREEN_BORDER,
-                                    ACCENT_GREEN,
-                                    ACCENT_GREEN,
-                                ),
-                                PendingContextRef::Database(_) => (
-                                    IconName::Database,
-                                    ACCENT_BLUE_BG,
-                                    crate::theme::ACCENT_BLUE_BORDER,
-                                    ACCENT_BLUE,
-                                    ACCENT_BLUE,
-                                ),
-                                PendingContextRef::Terminal(_) => (
-                                    IconName::Terminal,
-                                    ACCENT_BLUE_BG,
-                                    crate::theme::ACCENT_BLUE_BORDER,
-                                    ACCENT_BLUE,
-                                    ACCENT_BLUE,
-                                ),
-                            };
-                        let ctx_for_click = ctx_ref.clone();
-                        render_pending_ref_chip(
-                            PendingRefChipSpec {
-                                id_prefix: format!("{prefix}-pending-ctx-ref"),
-                                idx,
-                                icon_name,
-                                icon_color,
-                                bg_color,
-                                border_color,
-                                hover_border_color: hover_border,
-                                max_width: 240.0,
-                                label: ctx_ref.chip_label(),
-                                tooltip: ctx_ref.tooltip_text(),
-                            },
-                            move |this, _, _, cx| this.remove_pending_context_ref_for(slot, idx, cx),
-                            cx,
-                        )
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| match &ctx_for_click {
-                            PendingContextRef::Todo(todo) => {
-                                this.open_todo_detail_modal(todo.id.clone(), cx);
-                            }
-                            PendingContextRef::Session(sess) => {
-                                this.open_context_ref_preview_modal(
-                                    ContextRefPreviewKind::Session(sess.clone()),
-                                    cx,
-                                );
-                            }
-                            PendingContextRef::Host(host) => {
-                                this.open_context_ref_preview_modal(
-                                    ContextRefPreviewKind::Host(host.clone()),
-                                    cx,
-                                );
-                            }
-                            PendingContextRef::Database(db) => {
-                                this.open_context_ref_preview_modal(
-                                    ContextRefPreviewKind::Database(db.clone()),
-                                    cx,
-                                );
-                            }
-                            PendingContextRef::Terminal(payload) => {
-                                this.open_context_ref_preview_modal(
-                                    ContextRefPreviewKind::Terminal(payload.clone()),
-                                    cx,
-                                );
-                            }
-                        }))
-                    }))
-                    .when(show_clear_all, |row| {
-                        row.child(render_clear_all_link(
-                            format!("{prefix}-clear-all-pending-ctx-refs"),
-                            move |this, _, _, cx| this.clear_pending_context_refs_for(slot, cx),
-                            cx,
-                        ))
-                    })
-                    .into_any_element(),
-            );
-        }
+        let total_ref_chips = pending_ctx.len() + pending_vault.len() + pending_code.len();
+        if total_ref_chips > 0 {
+            let show_clear_all = total_ref_chips > 1;
+            let mut ref_chips: Vec<AnyElement> = Vec::with_capacity(total_ref_chips + 1);
 
-        if !pending_vault.is_empty() {
-            let show_clear_all = pending_vault.len() > 1;
-            rows.push(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_1p5()
-                    .children(pending_vault.iter().enumerate().map(|(idx, entry)| {
-                        let is_encrypted = entry.kind == aio_workbench::VaultEntryKind::Secret;
-                        let entry_click = entry.clone();
-                        let (bg_color, border_color, hover_border, icon_name, icon_color, tip_text) =
-                            if is_encrypted {
-                                (
-                                    ACCENT_AMBER_BG,
-                                    crate::theme::ACCENT_AMBER_BORDER,
-                                    ACCENT_AMBER,
-                                    IconName::Lock,
-                                    ACCENT_AMBER,
-                                    "点击预览凭据信息 · 发送时提供给 AI，聊天记录脱敏",
-                                )
-                            } else {
-                                (
-                                    ACCENT_BLUE_BG,
-                                    crate::theme::ACCENT_BLUE_BORDER,
-                                    ACCENT_BLUE,
-                                    IconName::Terminal,
-                                    ACCENT_BLUE,
-                                    "点击预览常用片段 · 发送时自动注入内容",
-                                )
-                            };
-                        render_pending_ref_chip(
-                            PendingRefChipSpec {
-                                id_prefix: format!("{prefix}-pending-vault-ref"),
-                                idx,
-                                icon_name,
-                                icon_color,
-                                bg_color,
-                                border_color,
-                                hover_border_color: hover_border,
-                                max_width: 220.0,
-                                label: aio_workbench::format_vault_ref_badge(entry),
-                                tooltip: tip_text.to_owned(),
-                            },
-                            move |this, _, _, cx| this.remove_pending_vault_ref_for(slot, idx, cx),
-                            cx,
-                        )
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
+            for (idx, ctx_ref) in pending_ctx.iter().enumerate() {
+                let (icon_name, bg_color, border_color, hover_border, icon_color) = match ctx_ref {
+                    PendingContextRef::Todo(_) => (
+                        IconName::Inbox,
+                        ACCENT_BLUE_BG,
+                        crate::theme::ACCENT_BLUE_BORDER,
+                        ACCENT_BLUE,
+                        ACCENT_BLUE,
+                    ),
+                    PendingContextRef::Session(_) => (
+                        IconName::MessagesSquare,
+                        crate::theme::ACCENT_PURPLE_BG,
+                        crate::theme::ACCENT_PURPLE_BORDER,
+                        crate::theme::ACCENT_PURPLE,
+                        crate::theme::ACCENT_PURPLE,
+                    ),
+                    PendingContextRef::Host(_) => (
+                        IconName::Server,
+                        ACCENT_GREEN_BG,
+                        crate::theme::ACCENT_GREEN_BORDER,
+                        ACCENT_GREEN,
+                        ACCENT_GREEN,
+                    ),
+                    PendingContextRef::Database(_) => (
+                        IconName::Database,
+                        ACCENT_BLUE_BG,
+                        crate::theme::ACCENT_BLUE_BORDER,
+                        ACCENT_BLUE,
+                        ACCENT_BLUE,
+                    ),
+                    PendingContextRef::Terminal(_) => (
+                        IconName::Terminal,
+                        ACCENT_BLUE_BG,
+                        crate::theme::ACCENT_BLUE_BORDER,
+                        ACCENT_BLUE,
+                        ACCENT_BLUE,
+                    ),
+                };
+                let ctx_for_click = ctx_ref.clone();
+                ref_chips.push(
+                    render_pending_ref_chip(
+                        PendingRefChipSpec {
+                            id_prefix: format!("{prefix}-pending-ctx-ref"),
+                            idx,
+                            icon_name,
+                            icon_color,
+                            bg_color,
+                            border_color,
+                            hover_border_color: hover_border,
+                            max_width: 240.0,
+                            label: ctx_ref.chip_label(),
+                            tooltip: ctx_ref.tooltip_text(),
+                        },
+                        move |this, _, _, cx| this.remove_pending_context_ref_for(slot, idx, cx),
+                        cx,
+                    )
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| match &ctx_for_click {
+                        PendingContextRef::Todo(todo) => {
+                            this.open_todo_detail_modal(todo.id.clone(), cx);
+                        }
+                        PendingContextRef::Session(sess) => {
                             this.open_context_ref_preview_modal(
-                                ContextRefPreviewKind::Vault(entry_click.clone()),
+                                ContextRefPreviewKind::Session(sess.clone()),
                                 cx,
                             );
-                        }))
+                        }
+                        PendingContextRef::Host(host) => {
+                            this.open_context_ref_preview_modal(
+                                ContextRefPreviewKind::Host(host.clone()),
+                                cx,
+                            );
+                        }
+                        PendingContextRef::Database(db) => {
+                            this.open_context_ref_preview_modal(
+                                ContextRefPreviewKind::Database(db.clone()),
+                                cx,
+                            );
+                        }
+                        PendingContextRef::Terminal(payload) => {
+                            this.open_context_ref_preview_modal(
+                                ContextRefPreviewKind::Terminal(payload.clone()),
+                                cx,
+                            );
+                        }
                     }))
-                    .when(show_clear_all, |row| {
-                        row.child(render_clear_all_link(
-                            format!("{prefix}-clear-all-pending-vault-refs"),
-                            move |this, _, _, cx| this.clear_pending_vault_refs_for(slot, cx),
-                            cx,
-                        ))
-                    })
                     .into_any_element(),
-            );
-        }
+                );
+            }
 
-        if !pending_code.is_empty() {
-            let show_clear_all = pending_code.len() > 1;
+            for (idx, entry) in pending_vault.iter().enumerate() {
+                let is_encrypted = entry.kind == aio_workbench::VaultEntryKind::Secret;
+                let entry_click = entry.clone();
+                let (bg_color, border_color, hover_border, icon_name, icon_color, tip_text) =
+                    if is_encrypted {
+                        (
+                            ACCENT_AMBER_BG,
+                            crate::theme::ACCENT_AMBER_BORDER,
+                            ACCENT_AMBER,
+                            IconName::Lock,
+                            ACCENT_AMBER,
+                            "点击预览凭据信息 · 发送时提供给 AI，聊天记录脱敏",
+                        )
+                    } else {
+                        (
+                            ACCENT_BLUE_BG,
+                            crate::theme::ACCENT_BLUE_BORDER,
+                            ACCENT_BLUE,
+                            IconName::Terminal,
+                            ACCENT_BLUE,
+                            "点击预览常用片段 · 发送时自动注入内容",
+                        )
+                    };
+                ref_chips.push(
+                    render_pending_ref_chip(
+                        PendingRefChipSpec {
+                            id_prefix: format!("{prefix}-pending-vault-ref"),
+                            idx,
+                            icon_name,
+                            icon_color,
+                            bg_color,
+                            border_color,
+                            hover_border_color: hover_border,
+                            max_width: 220.0,
+                            label: aio_workbench::format_vault_ref_badge(entry),
+                            tooltip: tip_text.to_owned(),
+                        },
+                        move |this, _, _, cx| this.remove_pending_vault_ref_for(slot, idx, cx),
+                        cx,
+                    )
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_context_ref_preview_modal(
+                            ContextRefPreviewKind::Vault(entry_click.clone()),
+                            cx,
+                        );
+                    }))
+                    .into_any_element(),
+                );
+            }
+
+            for (idx, snippet) in pending_code.iter().enumerate() {
+                let snippet_click = snippet.clone();
+                ref_chips.push(
+                    render_pending_ref_chip(
+                        PendingRefChipSpec {
+                            id_prefix: format!("{prefix}-pending-code-ref"),
+                            idx,
+                            icon_name: IconName::FileCode,
+                            icon_color: ACCENT_BLUE,
+                            bg_color: ACCENT_BLUE_BG,
+                            border_color: BORDER_STRONG,
+                            hover_border_color: ACCENT_BLUE,
+                            max_width: 200.0,
+                            label: snippet.chip_label(),
+                            tooltip: format!("点击预览代码片段 · {}", snippet.file_path),
+                        },
+                        move |this, _, _, cx| this.remove_pending_code_ref(idx, cx),
+                        cx,
+                    )
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_context_ref_preview_modal(
+                            ContextRefPreviewKind::Code(snippet_click.clone()),
+                            cx,
+                        );
+                    }))
+                    .into_any_element(),
+                );
+            }
+
+            if show_clear_all {
+                ref_chips.push(
+                    render_clear_all_link(
+                        format!("{prefix}-clear-all-pending-refs"),
+                        move |this, _, _, cx| {
+                            this.clear_pending_context_refs_for(slot, cx);
+                            this.clear_pending_vault_refs_for(slot, cx);
+                            if slot == TimelineSlot::Main {
+                                this.clear_pending_code_refs(cx);
+                            }
+                        },
+                        cx,
+                    )
+                    .into_any_element(),
+                );
+            }
+
             rows.push(
                 div()
                     .w_full()
@@ -775,39 +792,7 @@ impl AioApp {
                     .flex_wrap()
                     .items_center()
                     .gap_1p5()
-                    .children(pending_code.iter().enumerate().map(|(idx, snippet)| {
-                        let snippet_click = snippet.clone();
-                        render_pending_ref_chip(
-                            PendingRefChipSpec {
-                                id_prefix: format!("{prefix}-pending-code-ref"),
-                                idx,
-                                icon_name: IconName::FileCode,
-                                icon_color: ACCENT_BLUE,
-                                bg_color: ACCENT_BLUE_BG,
-                                border_color: BORDER_STRONG,
-                                hover_border_color: ACCENT_BLUE,
-                                max_width: 200.0,
-                                label: snippet.chip_label(),
-                                tooltip: format!("点击预览代码片段 · {}", snippet.file_path),
-                            },
-                            move |this, _, _, cx| this.remove_pending_code_ref(idx, cx),
-                            cx,
-                        )
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_context_ref_preview_modal(
-                                ContextRefPreviewKind::Code(snippet_click.clone()),
-                                cx,
-                            );
-                        }))
-                    }))
-                    .when(show_clear_all, |row| {
-                        row.child(render_clear_all_link(
-                            format!("{prefix}-clear-all-pending-code-refs"),
-                            |this, _, _, cx| this.clear_pending_code_refs(cx),
-                            cx,
-                        ))
-                    })
+                    .children(ref_chips)
                     .into_any_element(),
             );
         }
