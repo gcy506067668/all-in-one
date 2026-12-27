@@ -29,6 +29,55 @@ fn truncate_preview_text(raw: &str, max_chars: usize) -> String {
     out
 }
 
+/// Floating drag preview shown while reordering items inside the pending prompt queue.
+#[derive(Clone)]
+struct DraggedQueuedPrompt {
+    session_id: String,
+    queued_id: String,
+    preview: String,
+}
+
+impl gpui::Render for DraggedQueuedPrompt {
+    fn render(&mut self, _window: &mut gpui::Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .max_w(px(360.0))
+            .px_3()
+            .py_1p5()
+            .rounded(px(RADIUS_MD))
+            .bg(c(BG_FLOAT))
+            .border_1()
+            .border_color(c(ACCENT_BLUE))
+            .shadow(popover_shadow())
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(drag_grip_dots())
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(crate::theme::text_caption())
+                    .text_color(c(TEXT_PRIMARY))
+                    .child(self.preview.clone()),
+            )
+    }
+}
+
+/// Crisp 2x3 dot grip handle rendered on draggable queued prompt rows.
+fn drag_grip_dots() -> gpui::Div {
+    let dot = || div().size(px(2.0)).rounded_full().bg(c(TEXT_MUTED));
+    let row = || div().flex().items_center().gap(px(2.0)).child(dot()).child(dot());
+    div()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .opacity(0.65)
+        .child(row())
+        .child(row())
+        .child(row())
+}
+
 /// Rich floating preview card shown when hovering a queued prompt row so the user can inspect
 /// the full multiline prompt text, referenced vault secrets, and attached image thumbnails
 /// without recalling the prompt back into the composer.
@@ -298,7 +347,11 @@ impl AioApp {
                                         .truncate()
                                         .text_size(text_micro())
                                         .text_color(c(TEXT_MUTED))
-                                        .child("当前轮次完成后自动发送"),
+                                        .child(if queued_count > 1 {
+                                            "当前轮次完成后自动发送 · 可拖拽调整顺序"
+                                        } else {
+                                            "当前轮次完成后自动发送"
+                                        }),
                                 )
                             }),
                     )
@@ -389,14 +442,29 @@ impl AioApp {
                     .flex_col()
                     .gap_1p5()
                     .children(snap.queued_prompts.iter().enumerate().map(|(qi, item)| {
+                        let item_id = item.id.clone();
                         let edit_sid = queued_sid.clone();
                         let edit_id = item.id.clone();
                         let edit_btn_sid = queued_sid.clone();
                         let edit_btn_id = item.id.clone();
+                        let steer_row_sid = queued_sid.clone();
+                        let steer_row_id = item.id.clone();
                         let rm_sid = queued_sid.clone();
                         let rm_id = item.id.clone();
+                        let drag_sid = queued_sid.clone();
+                        let drag_id = item.id.clone();
+                        let drag_over_sid = queued_sid.clone();
+                        let drag_over_id = item.id.clone();
+                        let drop_sid = queued_sid.clone();
+                        let drop_id = item.id.clone();
                         let preview = single_line_preview(&item.text, 120);
                         let img_count = item.image_paths.len();
+                        let row_label = if preview.is_empty() && img_count > 0 {
+                            "图片消息".to_owned()
+                        } else {
+                            preview
+                        };
+                        let drag_preview = row_label.clone();
                         let first_img_path = item.image_paths.first().cloned();
                         let tip_text: String = if item.text.chars().count() > 600 {
                             let truncated: String = item.text.chars().take(600).collect();
@@ -412,8 +480,20 @@ impl AioApp {
                             .take(4)
                             .map(|p| slot_env.to_host_path(p))
                             .collect();
+                        let show_row_steer =
+                            !is_running || supports_live_steer || qi > 0;
+                        let (row_steer_icon, row_steer_tip) = if !is_running {
+                            (IconName::Send, "立即发送此条")
+                        } else if supports_live_steer {
+                            (IconName::Zap, "将此条立即插话到当前轮次")
+                        } else {
+                            (IconName::ArrowUp, "移至队首，下一轮优先发送")
+                        };
+
                         div()
-                            .id(SharedString::from(format!("{prefix}-queued-prompt-row-{qi}")))
+                            .id(SharedString::from(format!(
+                                "{prefix}-queued-prompt-row-{item_id}"
+                            )))
                             .w_full()
                             .min_w_0()
                             .min_h(px(30.0))
@@ -431,6 +511,39 @@ impl AioApp {
                             .items_center()
                             .justify_between()
                             .gap_2()
+                            .when(queued_count > 1, |row| {
+                                row.on_drag(
+                                    DraggedQueuedPrompt {
+                                        session_id: drag_sid,
+                                        queued_id: drag_id,
+                                        preview: drag_preview,
+                                    },
+                                    |drag, _, _, cx| cx.new(|_| drag.clone()),
+                                )
+                                .drag_over::<DraggedQueuedPrompt>(move |style, drag, _, _| {
+                                    if drag.session_id == drag_over_sid
+                                        && drag.queued_id != drag_over_id
+                                    {
+                                        style.border_color(c(ACCENT_BLUE)).bg(c(ACCENT_BLUE_BG))
+                                    } else {
+                                        style
+                                    }
+                                })
+                                .on_drop(cx.listener(
+                                    move |this, drag: &DraggedQueuedPrompt, _, cx| {
+                                        if drag.session_id == drop_sid
+                                            && drag.queued_id != drop_id
+                                            && this.service.reorder_queued_prompt(
+                                                &drop_sid,
+                                                &drag.queued_id,
+                                                &drop_id,
+                                            )
+                                        {
+                                            cx.notify();
+                                        }
+                                    },
+                                ))
+                            })
                             .tooltip(move |_window, cx| {
                                 let text = tip_text.clone();
                                 let vault_refs = tip_vault_refs.clone();
@@ -459,7 +572,7 @@ impl AioApp {
                                     .items_center()
                                     .gap_2()
                                     .when(queued_count > 1, |row| {
-                                        row.child(
+                                        row.child(drag_grip_dots()).child(
                                             div()
                                                 .flex_shrink_0()
                                                 .text_size(text_micro())
@@ -474,17 +587,13 @@ impl AioApp {
                                             .truncate()
                                             .text_size(crate::theme::text_caption())
                                             .text_color(c(TEXT_PRIMARY))
-                                            .child(if preview.is_empty() && img_count > 0 {
-                                                "图片消息".to_owned()
-                                            } else {
-                                                preview
-                                            }),
+                                            .child(row_label),
                                     )
                                     .when_some(first_img_path, |row, img_path| {
                                         row.child(
                                             div()
                                                 .id(SharedString::from(format!(
-                                                    "{prefix}-queued-img-badge-{qi}"
+                                                    "{prefix}-queued-img-badge-{item_id}"
                                                 )))
                                                 .flex_shrink_0()
                                                 .h(px(18.0))
@@ -520,10 +629,73 @@ impl AioApp {
                                     .flex()
                                     .items_center()
                                     .gap_0p5()
+                                    .when(show_row_steer, |actions| {
+                                        actions.child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "{prefix}-steer-queued-prompt-{item_id}"
+                                                )))
+                                                .w(px(22.0))
+                                                .h(px(22.0))
+                                                .rounded(px(RADIUS_SM))
+                                                .cursor_pointer()
+                                                .text_color(c(if is_running && supports_live_steer {
+                                                    ACCENT_BLUE
+                                                } else {
+                                                    TEXT_MUTED
+                                                }))
+                                                .hover(|s| {
+                                                    s.bg(c(ACCENT_BLUE_BG))
+                                                        .text_color(c(ACCENT_BLUE))
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .tooltip(tip(row_steer_tip))
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation()
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Some(outcome) = this
+                                                        .service
+                                                        .steer_queued_prompt(
+                                                            &steer_row_sid,
+                                                            &steer_row_id,
+                                                        )
+                                                    {
+                                                        match outcome {
+                                                            aio_workbench::PromptDispatchOutcome::Steered => {
+                                                                this.show_toast(
+                                                                    "已立即插话到当前执行轮次",
+                                                                    cx,
+                                                                );
+                                                                this.scroll_timeline_to_bottom_for(
+                                                                    slot, cx,
+                                                                );
+                                                            }
+                                                            aio_workbench::PromptDispatchOutcome::PrioritizedInQueue => {
+                                                                this.show_toast(
+                                                                    "当前 Agent 暂不支持运行中直接插话，已置顶待发送队列",
+                                                                    cx,
+                                                                );
+                                                            }
+                                                            aio_workbench::PromptDispatchOutcome::Sent => {
+                                                                this.scroll_timeline_to_bottom_for(
+                                                                    slot, cx,
+                                                                );
+                                                            }
+                                                            aio_workbench::PromptDispatchOutcome::Queued => {}
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                                .child(icon(row_steer_icon, 12.0)),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .id(SharedString::from(format!(
-                                                "{prefix}-edit-queued-prompt-{qi}"
+                                                "{prefix}-edit-queued-prompt-{item_id}"
                                             )))
                                             .w(px(22.0))
                                             .h(px(22.0))
@@ -552,7 +724,7 @@ impl AioApp {
                                     .child(
                                         div()
                                             .id(SharedString::from(format!(
-                                                "{prefix}-rm-queued-prompt-{qi}"
+                                                "{prefix}-rm-queued-prompt-{item_id}"
                                             )))
                                             .w(px(22.0))
                                             .h(px(22.0))

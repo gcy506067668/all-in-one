@@ -1710,16 +1710,65 @@ impl WorkbenchService {
         session_id: &str,
     ) -> Option<PromptDispatchOutcome> {
         let next = self.pop_next_queued_prompt(session_id)?;
-        let wire = next.wire_text.unwrap_or_else(|| next.text.clone());
-        Some(self.spawn_send_prompt_with_sessions(
+        Some(self.dispatch_queued_prompt_immediately(session_id, next))
+    }
+
+    /// Atomically pops a specific queued prompt by `queued_id` and steers it immediately into
+    /// the active turn (or promotes it to the front when the agent lacks live steering, or sends
+    /// it right away when idle).
+    pub fn steer_queued_prompt(
+        self: &Arc<Self>,
+        session_id: &str,
+        queued_id: &str,
+    ) -> Option<PromptDispatchOutcome> {
+        let target = self.take_queued_prompt(session_id, queued_id)?;
+        Some(self.dispatch_queued_prompt_immediately(session_id, target))
+    }
+
+    fn dispatch_queued_prompt_immediately(
+        self: &Arc<Self>,
+        session_id: &str,
+        prompt: QueuedPrompt,
+    ) -> PromptDispatchOutcome {
+        let wire = prompt.wire_text.unwrap_or_else(|| prompt.text.clone());
+        self.spawn_send_prompt_with_sessions(
             session_id.to_string(),
-            next.text,
+            prompt.text,
             wire,
-            next.vault_refs,
-            next.referenced_session_ids,
-            next.image_paths,
+            prompt.vault_refs,
+            prompt.referenced_session_ids,
+            prompt.image_paths,
             PromptDelivery::SteerImmediate,
-        ))
+        )
+    }
+
+    /// Atomically moves `from_id` to `target_id`'s position within `session_id`'s pending queue.
+    /// Returns `true` when the order actually changed.
+    pub fn reorder_queued_prompt(
+        &self,
+        session_id: &str,
+        from_id: &str,
+        target_id: &str,
+    ) -> bool {
+        if from_id == target_id {
+            return false;
+        }
+        let mut changed = false;
+        self.mutate_session(session_id, |s| {
+            let Some(from_idx) = s.queued_prompts.iter().position(|q| q.id == from_id) else {
+                return;
+            };
+            let Some(target_idx) = s.queued_prompts.iter().position(|q| q.id == target_id) else {
+                return;
+            };
+            if from_idx == target_idx {
+                return;
+            }
+            let item = s.queued_prompts.remove(from_idx);
+            s.queued_prompts.insert(target_idx, item);
+            changed = true;
+        });
+        changed
     }
 
     fn decrement_in_flight(&self, session_id: &str) -> usize {
@@ -2668,6 +2717,133 @@ mod tests {
         assert_eq!(queued.len(), 2);
         assert_eq!(queued[0].text, "优先插队");
         assert_eq!(queued[1].text, "普通排队");
+    }
+
+    #[tokio::test]
+    async fn reorder_and_steer_specific_queued_prompt() {
+        let db = Database::open_in_memory().expect("db");
+        let svc =
+            WorkbenchService::new(db, tokio::runtime::Handle::current(), registry()).expect("svc");
+        let project = svc
+            .add_project("demo".into(), "/tmp/demo".into(), ExecutionEnv::Local)
+            .expect("add project");
+
+        let agy_session = svc
+            .create_session(&project.id, AgentKind::Agy, None, false, None, Vec::new())
+            .await
+            .expect("create agy");
+        svc.mutate_session(&agy_session.id, |s| {
+            s.record.status = SessionStatus::Running;
+        });
+        svc.in_flight_turns
+            .lock()
+            .unwrap()
+            .insert(agy_session.id.clone(), 1);
+
+        for text in ["A", "B", "C", "D"] {
+            assert_eq!(
+                svc.spawn_send_prompt_with_delivery(
+                    agy_session.id.clone(),
+                    text.into(),
+                    Vec::new(),
+                    PromptDelivery::QueueIfBusy,
+                ),
+                PromptDispatchOutcome::Queued
+            );
+        }
+        let ids: Vec<String> = svc
+            .session_snapshot(&agy_session.id)
+            .expect("snap")
+            .queued_prompts
+            .into_iter()
+            .map(|q| q.id)
+            .collect();
+
+        // Drag #1 (A) onto #3 (C) -> [B, C, A, D]
+        assert!(svc.reorder_queued_prompt(&agy_session.id, &ids[0], &ids[2]));
+        let texts: Vec<String> = svc
+            .session_snapshot(&agy_session.id)
+            .expect("snap")
+            .queued_prompts
+            .into_iter()
+            .map(|q| q.text)
+            .collect();
+        assert_eq!(texts, vec!["B", "C", "A", "D"]);
+
+        // Drag #4 (D) onto #1 (B) -> [D, B, C, A]
+        assert!(svc.reorder_queued_prompt(&agy_session.id, &ids[3], &ids[1]));
+        let texts: Vec<String> = svc
+            .session_snapshot(&agy_session.id)
+            .expect("snap")
+            .queued_prompts
+            .into_iter()
+            .map(|q| q.text)
+            .collect();
+        assert_eq!(texts, vec!["D", "B", "C", "A"]);
+
+        // Same-id or missing-id reorder is a no-op
+        assert!(!svc.reorder_queued_prompt(&agy_session.id, &ids[1], &ids[1]));
+        assert!(!svc.reorder_queued_prompt(&agy_session.id, "missing", &ids[1]));
+
+        // Steer specific middle item C (ids[2]) immediately -> leaves [D, B, A]
+        assert_eq!(
+            svc.steer_queued_prompt(&agy_session.id, &ids[2]),
+            Some(PromptDispatchOutcome::Steered)
+        );
+        let texts: Vec<String> = svc
+            .session_snapshot(&agy_session.id)
+            .expect("snap")
+            .queued_prompts
+            .into_iter()
+            .map(|q| q.text)
+            .collect();
+        assert_eq!(texts, vec!["D", "B", "A"]);
+        assert!(svc.steer_queued_prompt(&agy_session.id, &ids[2]).is_none());
+
+        // On non-live-steer agent (Codex), steering a later item promotes it to the front.
+        let mut settings = svc.agent_settings();
+        settings.agents.get_mut(&AgentKind::Codex).unwrap().enabled = true;
+        svc.save_agent_settings(settings).expect("enable codex");
+        let codex_session = svc
+            .create_session(
+                &project.id,
+                AgentKind::Codex,
+                None,
+                false,
+                None,
+                Vec::new(),
+            )
+            .await
+            .expect("create codex");
+        svc.mutate_session(&codex_session.id, |s| {
+            s.record.status = SessionStatus::Running;
+        });
+        for text in ["一", "二", "三"] {
+            svc.spawn_send_prompt_with_delivery(
+                codex_session.id.clone(),
+                text.into(),
+                Vec::new(),
+                PromptDelivery::QueueIfBusy,
+            );
+        }
+        let third_id = svc
+            .session_snapshot(&codex_session.id)
+            .expect("snap")
+            .queued_prompts[2]
+            .id
+            .clone();
+        assert_eq!(
+            svc.steer_queued_prompt(&codex_session.id, &third_id),
+            Some(PromptDispatchOutcome::PrioritizedInQueue)
+        );
+        let texts: Vec<String> = svc
+            .session_snapshot(&codex_session.id)
+            .expect("snap")
+            .queued_prompts
+            .into_iter()
+            .map(|q| q.text)
+            .collect();
+        assert_eq!(texts, vec!["三", "一", "二"]);
     }
 
     #[test]
