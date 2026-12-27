@@ -49,7 +49,7 @@ const DEFAULT_SCHEMA_MD: &str = r#"# LLM Wiki 维护规范（SCHEMA）
 4. `log.md`（追加日志）：每次完成任务后在末尾追加一条 `## [YYYY-MM-DD HH:MM] ingest|query|lint | 简述`。
 
 ## 写作与安全硬约束
-- 每篇 `wiki/` 页面顶部包含 YAML Frontmatter：`title`、`type`、`tags`、`sources`（指向 `raw/...` 溯源）、`updated`。
+- **标题 + 正文规范**：每篇 `wiki/` 页面顶部包含 YAML Frontmatter：`title`（简洁凝练的主题标题，8~24 字，不带 Markdown 标记或结尾冒号，绝不照抄对话开场白）、`type`、`tags`、`sources`（指向 `raw/...` 溯源）、`updated`；正文紧随 Frontmatter，直接从导语或 `##` 二级小节展开结构化内容。
 - 页面间使用 `[[页面标题]]` 或 `[[wiki/路径|显示名]]` 建立双向链接，避免制造孤儿页。
 - **零明文凭据**：严禁在任何 Markdown 中写入真实密码、Token、私钥或 API Key；需要引用系统加密凭据时统一写成 `secret://<凭据名称>`。
 - **最小 Diff 原则**：更新已有页面时尽量做精准增量修改，不要无故重写无关段落。
@@ -678,10 +678,112 @@ pub fn write_wiki_document(
     Ok(clean)
 }
 
+/// Normalizes a raw title string by stripping Markdown heading/emphasis wrappers and trailing colons.
+pub fn sanitize_wiki_title(raw: &str) -> String {
+    let mut s = raw.trim();
+    let hashes = s.bytes().take_while(|&b| b == b'#').count();
+    if (1..=6).contains(&hashes) && s.as_bytes().get(hashes) == Some(&b' ') {
+        s = s[hashes + 1..].trim();
+    }
+    loop {
+        let next = s
+            .strip_prefix("**")
+            .and_then(|v| v.strip_suffix("**"))
+            .or_else(|| s.strip_prefix("__").and_then(|v| v.strip_suffix("__")))
+            .or_else(|| s.strip_prefix('`').and_then(|v| v.strip_suffix('`')))
+            .map(str::trim);
+        match next {
+            Some(inner) if !inner.is_empty() => s = inner,
+            _ => break,
+        }
+    }
+    s.trim_end_matches([':', '：']).trim().to_owned()
+}
+
+/// Extracts the clean Markdown body for display/editing beneath a dedicated Title Area,
+/// stripping YAML frontmatter and any redundant leading `# <title>` H1 heading.
+pub fn extract_wiki_body_without_title(content: &str, title: &str) -> String {
+    let body = strip_frontmatter(content).trim_start_matches(['\r', '\n']);
+    let expected = sanitize_wiki_title(title).to_lowercase();
+    let mut lines = body.split_inclusive('\n');
+    if let Some(first_line) = lines.next() {
+        let trimmed = first_line.trim();
+        if let Some(rest) = trimmed.strip_prefix("# ") {
+            let h1 = sanitize_wiki_title(rest).to_lowercase();
+            if !h1.is_empty() && (expected.is_empty() || h1 == expected) {
+                let remaining = &body[first_line.len()..];
+                return remaining.trim_start_matches(['\r', '\n']).to_owned();
+            }
+        }
+    }
+    body.to_owned()
+}
+
+/// Recombines an edited `title` + `body` with any existing YAML frontmatter (updating `title:`
+/// in-place while preserving `type`, `tags`, `sources`, `captured_at`, `updated`, etc.) and
+/// keeping an Obsidian-compatible `# <title>` heading in the saved Markdown file.
+pub fn compose_wiki_document_with_title(
+    existing_raw: Option<&str>,
+    new_title: &str,
+    new_body: &str,
+) -> String {
+    let clean_title = sanitize_wiki_title(new_title);
+    let clean_body = extract_wiki_body_without_title(new_body, &clean_title);
+    let body_trimmed = clean_body.trim_matches(['\r', '\n']);
+
+    let frontmatter_block = existing_raw.and_then(|raw| {
+        let trimmed = raw.trim_start_matches('\u{feff}');
+        let rest = trimmed
+            .strip_prefix("---\n")
+            .or_else(|| trimmed.strip_prefix("---\r\n"))?;
+        let mut fm_lines = Vec::new();
+        let mut found_end = false;
+        for line in rest.lines() {
+            if line.trim() == "---" {
+                found_end = true;
+                break;
+            }
+            fm_lines.push(line.to_owned());
+        }
+        if !found_end {
+            return None;
+        }
+        if !clean_title.is_empty() {
+            let escaped = clean_title.replace('"', "'");
+            let new_line = format!("title: \"{escaped}\"");
+            if let Some(existing_idx) = fm_lines
+                .iter()
+                .position(|l| l.trim_start().to_ascii_lowercase().starts_with("title:"))
+            {
+                fm_lines[existing_idx] = new_line;
+            } else {
+                fm_lines.insert(0, new_line);
+            }
+        }
+        Some(format!("---\n{}\n---\n\n", fm_lines.join("\n")))
+    });
+
+    let mut out = String::new();
+    if let Some(fm) = frontmatter_block {
+        out.push_str(&fm);
+    }
+    if !clean_title.is_empty() {
+        out.push_str("# ");
+        out.push_str(&clean_title);
+        out.push_str("\n\n");
+    }
+    if !body_trimmed.is_empty() {
+        out.push_str(body_trimmed);
+        out.push('\n');
+    }
+    out
+}
+
 /// Creates a quick raw inbox note under `raw/YYYY-MM-DD-<slug>.md` with zero friction.
 pub fn create_raw_capture(root: &Path, title: &str, body: &str) -> Result<String> {
     ensure_wiki_layout(root)?;
-    let warnings = scan_plaintext_secrets(body);
+    let mut warnings = scan_plaintext_secrets(title);
+    warnings.extend(scan_plaintext_secrets(body));
     if !warnings.is_empty() {
         bail!(
             "检测到疑似明文密钥，已阻止写入明文收件箱：{}（请存入「加密凭据」区）",
@@ -691,11 +793,11 @@ pub fn create_raw_capture(root: &Path, title: &str, body: &str) -> Result<String
     let now = Local::now();
     let date = now.format("%Y-%m-%d").to_string();
     let ts = now.format("%Y-%m-%d %H:%M").to_string();
-    let clean_title = title.trim();
+    let clean_title = sanitize_wiki_title(title);
     let effective_title = if clean_title.is_empty() {
         format!("随手记录 {}", now.format("%H:%M"))
     } else {
-        clean_title.to_owned()
+        clean_title
     };
     let slug = slugify_filename(&effective_title);
     let mut rel_path = format!("raw/{date}-{slug}.md");
@@ -705,11 +807,12 @@ pub fn create_raw_capture(root: &Path, title: &str, body: &str) -> Result<String
         seq += 1;
     }
 
+    let normalized_body = extract_wiki_body_without_title(body, &effective_title);
     let doc = format!(
         "---\ntitle: \"{}\"\ntype: raw\ncaptured_at: \"{ts}\"\n---\n\n# {}\n\n{}\n",
         effective_title.replace('"', "'"),
         effective_title,
-        body.trim()
+        normalized_body.trim()
     );
     fs::write(root.join(&rel_path), doc)?;
     Ok(rel_path)
@@ -1080,7 +1183,7 @@ pub fn build_wiki_auto_cluster_prompt(
          2. **绝不修改或删除 `raw/` 中的任何原始文件**。\n\
          3. **自动聚类决策**：\n\
             - 若 `wiki/` 中已存在同主题或高度相关的专题页，直接将新知识提炼、去重并**归并更新**到该页面（如与旧结论冲突请显式标注演进/变更），避免制造零散重复的碎片页；\n\
-            - 若属于新主题，优先放入最匹配的已有分类子目录（若无合适分类再建立语义化子目录），创建规范命名的 Markdown 专题页，补全 YAML Frontmatter（`title`、`tags`、`sources: [\"{raw_rel_path}\"]`、`updated`）。\n\
+            - 若属于新主题，优先放入最匹配的已有分类子目录（若无合适分类再建立语义化子目录），创建规范命名的 Markdown 专题页，采用**「标题 + 正文」规范**：在 YAML Frontmatter 中补全简洁凝练的主题标题 `title`（8~24 字，不带 Markdown 标记或结尾冒号）、`tags`、`sources: [\"{raw_rel_path}\"]`、`updated`，正文以 `# <标题>` 开头并按 `##` 分节组织结构化内容。\n\
          4. 提炼结构化知识要点（去除对话寒暄与过程废话），并用 `[[页面标题]]` 与相关专题建立双向链接。\n\
          5. 同步更新 `index.md`（每页一行摘要）并在 `log.md` 末尾追加本次 `ingest` 记录。\n\
          6. {secret_hint}\n\
@@ -1901,5 +2004,35 @@ mod tests {
         assert!(rewritten.contains("[需求汇总](aio-wiki://wiki/workhub/%E9%9C%80%E6%B1%82%E6%B1%A0)"));
         assert!(rewritten.contains("`[[不改代码]]`"));
         assert!(rewritten.contains("[[也不改代码块]]"));
+    }
+
+    #[test]
+    fn separates_and_recomposes_wiki_title_and_body_without_duplicating_h1() {
+        assert_eq!(sanitize_wiki_title("# **已录入需求池：**"), "已录入需求池");
+
+        let raw = "---\ntitle: \"WorkHub 需求池\"\ntype: wiki\ntags: [workhub]\n---\n\n# WorkHub 需求池\n\n## 概述\n正文内容。\n";
+        let body = extract_wiki_body_without_title(raw, "WorkHub 需求池");
+        assert_eq!(body, "## 概述\n正文内容。\n");
+
+        let updated = compose_wiki_document_with_title(
+            Some(raw),
+            "WorkHub 需求池管理",
+            "## 概述\n更新后的正文。",
+        );
+        assert!(updated.contains("title: \"WorkHub 需求池管理\""));
+        assert!(updated.contains("tags: [workhub]"));
+        assert!(updated.contains("# WorkHub 需求池管理\n\n## 概述\n更新后的正文。"));
+        assert_eq!(updated.matches("# WorkHub 需求池管理").count(), 1);
+
+        let dir = tempfile::tempdir().unwrap();
+        let rel = create_raw_capture(
+            dir.path(),
+            "Bot 权限继承设计：",
+            "# Bot 权限继承设计\n\n## 背景\n细节说明。",
+        )
+        .unwrap();
+        let saved = fs::read_to_string(dir.path().join(rel)).unwrap();
+        assert!(saved.contains("title: \"Bot 权限继承设计\""));
+        assert_eq!(saved.matches("# Bot 权限继承设计").count(), 1);
     }
 }

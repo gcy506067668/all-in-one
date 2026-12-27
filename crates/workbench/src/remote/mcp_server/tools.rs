@@ -100,12 +100,12 @@ fn todo_tool_definitions() -> Vec<Value> {
 fn wiki_capture_tool_definition() -> Value {
     json!({
         "name": "aio_wiki_save_raw",
-        "description": "将重新组织语言、结构清晰且已脱敏的 Markdown 知识素材投递到 AIO 知识库收件箱 raw/（自动过明文密钥检测），默认自动触发后台知识库助手聚类归并到 wiki/。",
+        "description": "按「标题 + 正文」规范将重新组织语言、结构清晰且已脱敏的 Markdown 知识素材投递到 AIO 知识库收件箱 raw/（自动过明文密钥检测），默认自动触发后台知识库助手聚类归并到 wiki/。",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "title": { "type": "string", "description": "简明准确的知识主题标题（不带 Markdown 标记）" },
-                "body": { "type": "string", "description": "重新组织后的完整结构化 Markdown 正文（去口语化、脱离对话也能独立读懂；严禁包含明文密码或密钥，凭据请写 secret://<名称>）" },
+                "title": { "type": "string", "description": "简洁凝练的中文知识主题标题（8~24 字，不带 # 或结尾冒号，严禁照抄对话开场白或“已录入/好的”等过程语）" },
+                "body": { "type": "string", "description": "重新组织后的完整结构化 Markdown 正文（直接从导语或 ## 二级小节展开，无需重复写一级标题；严禁包含明文密码或密钥，凭据请写 secret://<名称>）" },
                 "auto_cluster": {
                     "type": "boolean",
                     "default": true,

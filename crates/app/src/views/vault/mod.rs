@@ -13,10 +13,10 @@ use std::sync::Arc;
 use aio_workbench::{
     VaultEntry, VaultEntryDraft, VaultEntryKind, VaultEnv, VaultSecretField, VaultSecretPayload,
     VaultTerminalBinding, WikiDocument, WikiDocumentSummary, WikiSearchHit, WikiSection,
-    WorkbenchService, create_raw_capture, delete_wiki_document, ensure_wiki_layout,
-    decode_wiki_href_display, list_wiki_documents, parse_secret_href, parse_tags,
-    read_wiki_document, resolve_wiki_href, score_vault_entry,
-    search_wiki, write_wiki_document,
+    WorkbenchService, compose_wiki_document_with_title, create_raw_capture,
+    decode_wiki_href_display, delete_wiki_document, ensure_wiki_layout,
+    extract_wiki_body_without_title, list_wiki_documents, parse_secret_href, parse_tags,
+    read_wiki_document, resolve_wiki_href, score_vault_entry, search_wiki, write_wiki_document,
 };
 use crate::views::markdown_editor::{MarkdownEditorMode, new_markdown_editor_state};
 use crate::views::modals::vault_picker::VaultPickerContext;
@@ -63,6 +63,7 @@ pub struct VaultView {
     wiki_search_seq: u64,
     wiki_doc_seq: u64,
     pub(super) doc_editing: bool,
+    pub(super) doc_title_input: Entity<InputState>,
     pub(super) doc_editor_input: Entity<EditorState>,
     pub(super) doc_editor_mode: MarkdownEditorMode,
     pub(super) doc_dirty: bool,
@@ -124,6 +125,8 @@ impl VaultView {
 
         let wiki_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索文档、标签…"));
+        let doc_title_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("输入文档标题…"));
         let doc_editor_input = cx.new(|cx| {
             new_markdown_editor_state(
                 "输入 Markdown 正文，支持 [[双链]] 与 secret://…",
@@ -133,7 +136,7 @@ impl VaultView {
             )
         });
         let capture_title_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("输入标题（留空按时间命名）")
+            InputState::new(window, cx).placeholder("输入文档标题（留空按时间命名）…")
         });
         let capture_body_input = cx.new(|cx| {
             new_markdown_editor_state(
@@ -163,6 +166,32 @@ impl VaultView {
                     cx.notify();
                 }
             });
+        let sub_doc_title =
+            cx.subscribe_in(&doc_title_input, window, |this, _, event: &InputEvent, window, cx| {
+                match event {
+                    InputEvent::Change if this.doc_editing => {
+                        let dirty_changed = !this.doc_dirty;
+                        this.doc_dirty = true;
+                        if dirty_changed {
+                            cx.notify();
+                        }
+                    }
+                    InputEvent::PressEnter { .. } if this.doc_editing => {
+                        this.doc_editor_input.update(cx, |s, cx| s.focus(window, cx));
+                    }
+                    _ => {}
+                }
+            });
+        let sub_capture_title = cx.subscribe_in(
+            &capture_title_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) && this.capture_open {
+                    this.capture_body_input
+                        .update(cx, |s, cx| s.focus(window, cx));
+                }
+            },
+        );
         let sub_doc_editor =
             cx.subscribe_in(&doc_editor_input, window, |this, _, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) && this.doc_editing {
@@ -238,6 +267,7 @@ impl VaultView {
             wiki_search_seq: 0,
             wiki_doc_seq: 0,
             doc_editing: false,
+            doc_title_input,
             doc_editor_input,
             doc_editor_mode: MarkdownEditorMode::Split,
             doc_dirty: false,
@@ -275,6 +305,8 @@ impl VaultView {
             tags_input,
             _subs: vec![
                 sub_wiki_search,
+                sub_doc_title,
+                sub_capture_title,
                 sub_doc_editor,
                 sub_capture_body,
                 sub_search,
@@ -495,10 +527,13 @@ impl VaultView {
         let Some(doc) = &self.active_doc else {
             return;
         };
-        let body = doc.content.clone();
+        let title = doc.summary.title.clone();
+        let body = extract_wiki_body_without_title(&doc.content, &title);
         self.doc_editing = true;
         self.doc_dirty = false;
         self.doc_editor_mode = MarkdownEditorMode::Split;
+        self.doc_title_input
+            .update(cx, |s, cx| s.set_value(title, window, cx));
         self.doc_editor_input.update(cx, |s, cx| {
             s.set_value(body, window, cx);
             s.focus(window, cx);
@@ -510,13 +545,16 @@ impl VaultView {
         let Some(path) = self.selected_doc_path.clone() else {
             return;
         };
+        let title = self.doc_title_input.read(cx).value().to_string();
         let body = self.doc_editor_input.read(cx).value().to_string();
+        let existing_raw = self.active_doc.as_ref().map(|d| d.content.clone());
+        let composed = compose_wiki_document_with_title(existing_raw.as_deref(), &title, &body);
         let wiki_root = self.wiki_root.clone();
         let runtime = self.service.runtime().clone();
         let path_bg = path.clone();
         cx.spawn(async move |this, cx| {
             let res = runtime
-                .spawn_blocking(move || write_wiki_document(&wiki_root, &path_bg, &body, false))
+                .spawn_blocking(move || write_wiki_document(&wiki_root, &path_bg, &composed, false))
                 .await;
             let _ = this.update(cx, |view, cx| match res {
                 Ok(Ok(_)) => {
@@ -541,12 +579,12 @@ impl VaultView {
         self.doc_editing = false;
         self.capture_editor_mode = MarkdownEditorMode::Edit;
         self.capture_error = None;
-        self.capture_title_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        self.capture_body_input.update(cx, |s, cx| {
+        self.capture_title_input.update(cx, |s, cx| {
             s.set_value("", window, cx);
             s.focus(window, cx);
         });
+        self.capture_body_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
         cx.notify();
     }
 

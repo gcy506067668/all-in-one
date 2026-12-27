@@ -814,30 +814,16 @@ impl VaultView {
                             .min_w_0()
                             .flex()
                             .items_center()
-                            .gap_1p5()
-                            .child(
-                                icon(IconName::Inbox, 13.0)
-                                    .flex_shrink_0()
-                                    .text_color(c(ACCENT_AMBER)),
-                            )
+                            .gap_2()
+                            .child(badge("收件箱 · 新建素材", BadgeTone::Amber))
                             .child(
                                 div()
-                                    .flex_shrink_0()
+                                    .min_w_0()
+                                    .truncate()
                                     .font_family("JetBrains Mono")
                                     .text_size(crate::theme::text_caption())
                                     .text_color(c(TEXT_MUTED))
                                     .child("raw/"),
-                            )
-                            .child(
-                                div().flex_1().min_w_0().child(
-                                    Input::new(&self.capture_title_input)
-                                        .appearance(false)
-                                        .bordered(false)
-                                        .h(px(26.0))
-                                        .px_0()
-                                        .text_size(crate::theme::text_ui())
-                                        .font_weight(FontWeight::MEDIUM),
-                                ),
                             ),
                     )
                     .child(
@@ -871,6 +857,38 @@ impl VaultView {
                                         this.save_raw_capture(cx);
                                     })),
                             ),
+                    ),
+            )
+            .child(
+                // Dedicated Title Area above Markdown body editor
+                div()
+                    .px_6()
+                    .py_3()
+                    .bg(c(crate::theme::BG_CANVAS))
+                    .border_b_1()
+                    .border_color(c(BORDER_SUBTLE))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(text_caption())
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(c(TEXT_MUTED))
+                            .child("标题"),
+                    )
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.capture_title_input)
+                                .appearance(false)
+                                .bordered(false)
+                                .h(px(30.0))
+                                .px_0()
+                                .text_size(px(18.0))
+                                .font_weight(FontWeight::SEMIBOLD),
+                        ),
                     ),
             )
             .when_some(self.capture_error.clone(), |d, err| {
@@ -1048,21 +1066,68 @@ impl VaultView {
                     ),
             )
             .child(if self.doc_editing {
-                render_markdown_code_canvas(
-                    "wiki-doc-editor",
-                    &self.doc_editor_input,
-                    self.doc_editor_mode,
-                    &self.markdown_cache,
-                    cx,
-                )
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(
+                        // Dedicated Title Area above Markdown body editor
+                        div()
+                            .px_6()
+                            .py_3()
+                            .bg(c(crate::theme::BG_CANVAS))
+                            .border_b_1()
+                            .border_color(c(BORDER_SUBTLE))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(text_caption())
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(c(TEXT_MUTED))
+                                    .child("标题"),
+                            )
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Input::new(&self.doc_title_input)
+                                        .appearance(false)
+                                        .bordered(false)
+                                        .h(px(30.0))
+                                        .px_0()
+                                        .text_size(px(18.0))
+                                        .font_weight(FontWeight::SEMIBOLD),
+                                ),
+                            ),
+                    )
+                    .child(render_markdown_code_canvas(
+                        "wiki-doc-editor",
+                        &self.doc_editor_input,
+                        self.doc_editor_mode,
+                        &self.markdown_cache,
+                        cx,
+                    ))
+                    .into_any_element()
             } else {
-                let rendered_md = aio_workbench::render_wiki_markdown_links(&doc.content);
+                let body_md = aio_workbench::extract_wiki_body_without_title(
+                    &doc.content,
+                    &doc.summary.title,
+                );
+                let rendered_md = aio_workbench::render_wiki_markdown_links(&body_md);
                 let tv_state = self.markdown_cache.get_or_update(
                     &format!("wiki-md-{rel_path}"),
                     &rendered_md,
                     cx,
                 );
                 let weak_vault = cx.entity().downgrade();
+                let has_meta_row = !doc.summary.updated_at.trim().is_empty()
+                    || !doc.summary.tags.is_empty()
+                    || !doc.sources.is_empty()
+                    || !doc.secret_refs.is_empty();
                 div()
                     .id("wiki-doc-reader-scroll")
                     .flex_1()
@@ -1073,66 +1138,93 @@ impl VaultView {
                     .flex()
                     .flex_col()
                     .gap_5()
-                    .when(
-                        !doc.summary.tags.is_empty()
-                            || !doc.sources.is_empty()
-                            || !doc.secret_refs.is_empty(),
-                        |col| {
-                            col.child(
+                    .child(
+                        // Dedicated Document Title & Metadata Header Block
+                        div()
+                            .w_full()
+                            .max_w(gpui::rems(crate::theme::PROSE_MAX_WIDTH_REMS))
+                            .pb_4()
+                            .border_b_1()
+                            .border_color(c(BORDER_SUBTLE))
+                            .flex()
+                            .flex_col()
+                            .gap_2p5()
+                            .child(
                                 div()
-                                    .pb_3()
-                                    .border_b_1()
-                                    .border_color(c(BORDER_SUBTLE))
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .children(doc.summary.tags.iter().map(|tag| {
-                                        subtle_chip()
-                                            .h(px(22.0))
-                                            .px_2()
-                                            .text_size(text_micro())
-                                            .child(format!("#{tag}"))
-                                    }))
-                                    .children(doc.secret_refs.iter().enumerate().map(|(i, sref)| {
-                                        let target_ref = sref.clone();
-                                        badge("", BadgeTone::Amber)
-                                            .id(("wiki-secret-ref", i))
-                                            .h(px(22.0))
-                                            .px_2()
-                                            .cursor_pointer()
-                                            .hover(|s| s.border_color(c(ACCENT_AMBER)))
-                                            .tooltip(tip("点击前往加密凭据区查看此凭据"))
-                                            .gap_1()
-                                            .on_click(cx.listener(move |_, _, _, cx| {
-                                                cx.emit(VaultEvent::OpenSecretsModal {
-                                                    ref_name: Some(target_ref.clone()),
-                                                });
-                                            }))
-                                            .child(icon(IconName::Lock, 10.5))
-                                            .child(format!("secret://{sref}"))
-                                    }))
-                                    .children(doc.sources.iter().enumerate().map(|(i, src)| {
-                                        let target = src.clone();
-                                        subtle_chip()
-                                            .id(("wiki-src-ref", i))
-                                            .h(px(22.0))
-                                            .px_2()
-                                            .cursor_pointer()
-                                            .hover(|s| {
-                                                s.bg(c(BG_HOVER))
-                                                    .border_color(c(ACCENT_BLUE))
-                                                    .text_color(c(TEXT_PRIMARY))
-                                            })
-                                            .tooltip(tip("溯源到原始素材"))
-                                            .text_size(text_micro())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.open_wikilink(&target, cx);
-                                            }))
-                                            .child(format!("溯源: {src}"))
-                                    })),
+                                    .w_full()
+                                    .text_size(px(22.0))
+                                    .line_height(px(30.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c(TEXT_PRIMARY))
+                                    .child(doc.summary.title.clone()),
                             )
-                        },
+                            .when(has_meta_row, |hdr| {
+                                hdr.child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .when(!doc.summary.updated_at.trim().is_empty(), |row| {
+                                            row.child(
+                                                div()
+                                                    .mr_1()
+                                                    .text_size(text_micro())
+                                                    .text_color(c(TEXT_MUTED))
+                                                    .child(format!(
+                                                        "更新于 {}",
+                                                        doc.summary.updated_at.trim()
+                                                    )),
+                                            )
+                                        })
+                                        .children(doc.summary.tags.iter().map(|tag| {
+                                            subtle_chip()
+                                                .h(px(22.0))
+                                                .px_2()
+                                                .text_size(text_micro())
+                                                .child(format!("#{tag}"))
+                                        }))
+                                        .children(doc.secret_refs.iter().enumerate().map(
+                                            |(i, sref)| {
+                                                let target_ref = sref.clone();
+                                                badge("", BadgeTone::Amber)
+                                                    .id(("wiki-secret-ref", i))
+                                                    .h(px(22.0))
+                                                    .px_2()
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.border_color(c(ACCENT_AMBER)))
+                                                    .tooltip(tip("点击前往加密凭据区查看此凭据"))
+                                                    .gap_1()
+                                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                                        cx.emit(VaultEvent::OpenSecretsModal {
+                                                            ref_name: Some(target_ref.clone()),
+                                                        });
+                                                    }))
+                                                    .child(icon(IconName::Lock, 10.5))
+                                                    .child(format!("secret://{sref}"))
+                                            },
+                                        ))
+                                        .children(doc.sources.iter().enumerate().map(|(i, src)| {
+                                            let target = src.clone();
+                                            subtle_chip()
+                                                .id(("wiki-src-ref", i))
+                                                .h(px(22.0))
+                                                .px_2()
+                                                .cursor_pointer()
+                                                .hover(|s| {
+                                                    s.bg(c(BG_HOVER))
+                                                        .border_color(c(ACCENT_BLUE))
+                                                        .text_color(c(TEXT_PRIMARY))
+                                                })
+                                                .tooltip(tip("溯源到原始素材"))
+                                                .text_size(text_micro())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.open_wikilink(&target, cx);
+                                                }))
+                                                .child(format!("溯源: {src}"))
+                                        })),
+                                )
+                            }),
                     )
                     .child(
                         div()
