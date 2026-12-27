@@ -410,9 +410,10 @@ impl AioApp {
             .when(!is_streaming && !is_selecting, |d| {
                 d.child(
                     div()
+                        .mt(px(-4.0))
                         .flex()
                         .items_center()
-                        .gap_2()
+                        .gap_0p5()
                         .when(!always_show_actions, |row| {
                             row.opacity(0.0).group_hover(msg_group, |s| s.opacity(1.0))
                         })
@@ -427,8 +428,9 @@ impl AioApp {
                                 )),
                                 false,
                             )
-                            .h(px(26.0))
-                            .px_2()
+                            .h(px(22.0))
+                            .px_1p5()
+                            .gap_1()
                             .rounded(px(crate::theme::RADIUS_SM))
                             .text_size(crate::theme::text_caption())
                             .text_color(if is_copied {
@@ -458,7 +460,7 @@ impl AioApp {
                                     } else {
                                         IconName::Copy
                                     },
-                                    12.0,
+                                    11.5,
                                 )
                                 .text_color(if is_copied {
                                     c(ACCENT_GREEN)
@@ -476,8 +478,9 @@ impl AioApp {
                                 )),
                                 false,
                             )
-                            .h(px(26.0))
-                            .px_2()
+                            .h(px(22.0))
+                            .px_1p5()
+                            .gap_1()
                             .rounded(px(crate::theme::RADIUS_SM))
                             .text_size(crate::theme::text_caption())
                             .text_color(c(TEXT_MUTED))
@@ -485,7 +488,7 @@ impl AioApp {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.enter_timeline_selection(&select_sid, Some(idx), cx);
                             }))
-                            .child(icon(IconName::Square, 12.0).text_color(c(TEXT_MUTED)))
+                            .child(icon(IconName::Square, 11.5).text_color(c(TEXT_MUTED)))
                             .child("多选"),
                         )
                         .child(
@@ -496,8 +499,9 @@ impl AioApp {
                                 )),
                                 false,
                             )
-                            .h(px(26.0))
-                            .px_2()
+                            .h(px(22.0))
+                            .px_1p5()
+                            .gap_1()
                             .rounded(px(crate::theme::RADIUS_SM))
                             .text_size(crate::theme::text_caption())
                             .text_color(c(TEXT_MUTED))
@@ -505,7 +509,7 @@ impl AioApp {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.convert_reply_to_todo_for(todo_slot, &todo_sid, idx, cx);
                             }))
-                            .child(icon(IconName::Inbox, 12.0).text_color(c(TEXT_MUTED)))
+                            .child(icon(IconName::Inbox, 11.5).text_color(c(TEXT_MUTED)))
                             .child("转需求"),
                         )
                         .when(!is_wiki_session, |row| {
@@ -517,8 +521,9 @@ impl AioApp {
                                     )),
                                     false,
                                 )
-                                .h(px(26.0))
-                                .px_2()
+                                .h(px(22.0))
+                                .px_1p5()
+                                .gap_1()
                                 .rounded(px(crate::theme::RADIUS_SM))
                                 .text_size(crate::theme::text_caption())
                                 .text_color(c(TEXT_MUTED))
@@ -526,7 +531,7 @@ impl AioApp {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.convert_reply_to_wiki_for(wiki_slot, &wiki_sid, idx, cx);
                                 }))
-                                .child(icon(IconName::BookOpen, 12.0).text_color(c(TEXT_MUTED)))
+                                .child(icon(IconName::BookOpen, 11.5).text_color(c(TEXT_MUTED)))
                                 .child("转知识库"),
                             )
                         }),
