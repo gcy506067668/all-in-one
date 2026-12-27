@@ -527,22 +527,30 @@ async fn try_execute_workspace_tool(
                 cached.as_ref(),
             ))
         })(),
-        "aio_dispatch_task" => (|| {
-            let sid = required_str(args, "session_id")?;
-            let prompt = required_str(args, "prompt")?;
-            let snap = service
-                .session_snapshot(sid)
-                .with_context(|| format!("找不到会话：{sid}"))?;
-            let proj_name = service
-                .get_project(&snap.record.project_id)
-                .map(|p| p.name)
-                .unwrap_or_else(|| "项目".to_owned());
-            let outcome = service.dispatch_from_bot_to_session(sid.to_owned(), prompt.to_owned());
-            Ok(format!(
-                "已派发到「{proj_name} / {}」（状态：{outcome:?}）。执行完成或需要审批时将自动回报。",
-                snap.record.title
-            ))
-        })(),
+        "aio_dispatch_task" => {
+            async {
+                let sid = required_str(args, "session_id")?;
+                let prompt = required_str(args, "prompt")?;
+                let snap = service
+                    .session_snapshot(sid)
+                    .with_context(|| format!("找不到会话：{sid}"))?;
+                let proj_name = service
+                    .get_project(&snap.record.project_id)
+                    .map(|p| p.name)
+                    .unwrap_or_else(|| "项目".to_owned());
+                let inherited_mode = service.sync_bot_permission_to_session(sid).await;
+                let outcome =
+                    service.dispatch_from_bot_to_session(sid.to_owned(), prompt.to_owned());
+                let perm_note = inherited_mode
+                    .map(|m| format!("，权限已继承 Bot：{m}"))
+                    .unwrap_or_default();
+                Ok(format!(
+                    "已派发到「{proj_name} / {}」（状态：{outcome:?}{perm_note}）。执行完成或需要审批时将自动回报。",
+                    snap.record.title
+                ))
+            }
+            .await
+        }
         "aio_create_session" => {
             async {
                 let project_id = required_str(args, "project_id")?;
@@ -561,6 +569,10 @@ async fn try_execute_workspace_tool(
                 let rec = service
                     .create_session(project_id, kind, title, false, None, Vec::new())
                     .await?;
+                let inherited_mode = service.sync_bot_permission_to_session(&rec.id).await;
+                let perm_note = inherited_mode
+                    .map(|m| format!("，权限已继承 Bot：{m}"))
+                    .unwrap_or_default();
                 if let Some(prompt) = args["prompt"]
                     .as_str()
                     .map(str::trim)
@@ -569,7 +581,7 @@ async fn try_execute_workspace_tool(
                     let outcome =
                         service.dispatch_from_bot_to_session(rec.id.clone(), prompt.to_owned());
                     Ok(format!(
-                        "已在「{}」新建 {} 会话「{}」(id={}) 并派发首条任务（状态：{outcome:?}）。",
+                        "已在「{}」新建 {} 会话「{}」(id={}) 并派发首条任务（状态：{outcome:?}{perm_note}）。",
                         project.name,
                         kind.name(),
                         rec.title,
@@ -577,7 +589,7 @@ async fn try_execute_workspace_tool(
                     ))
                 } else {
                     Ok(format!(
-                        "已在「{}」新建 {} 会话「{}」(id={})。",
+                        "已在「{}」新建 {} 会话「{}」(id={}{perm_note})。",
                         project.name,
                         kind.name(),
                         rec.title,
@@ -664,23 +676,33 @@ async fn try_execute_workspace_tool(
                 Ok(format!("会话「{}」当前未在执行。", snap.record.title))
             }
         })(),
-        "aio_switch_agent" => (|| {
-            let sid = required_str(args, "session_id")?;
-            let agent_str = required_str(args, "agent")?;
-            let target = AgentKind::from_id(agent_str)
-                .with_context(|| format!("不支持的 CLI：{agent_str}（仅支持 agy / codex）"))?;
-            match service.request_switch_session_agent(sid, target)? {
-                SwitchAgentOutcome::Switched { inherited_turns } => Ok(format!(
-                    "已原地切换至 {}（下条消息自动继承最近 {inherited_turns} 轮上下文）。",
-                    target.name()
-                )),
-                SwitchAgentOutcome::SummarizingBeforeSwitch { from, to, .. } => Ok(format!(
-                    "正在由 {} 生成交接摘要，完成后自动切换至 {}。",
-                    from.name(),
-                    to.name()
-                )),
+        "aio_switch_agent" => {
+            async {
+                let sid = required_str(args, "session_id")?;
+                let agent_str = required_str(args, "agent")?;
+                let target = AgentKind::from_id(agent_str)
+                    .with_context(|| format!("不支持的 CLI：{agent_str}（仅支持 agy / codex）"))?;
+                match service.request_switch_session_agent(sid, target)? {
+                    SwitchAgentOutcome::Switched { inherited_turns } => {
+                        let perm_note = service
+                            .sync_bot_permission_to_session(sid)
+                            .await
+                            .map(|m| format!("，权限已继承 Bot：{m}"))
+                            .unwrap_or_default();
+                        Ok(format!(
+                            "已原地切换至 {}（下条消息自动继承最近 {inherited_turns} 轮上下文{perm_note}）。",
+                            target.name()
+                        ))
+                    }
+                    SwitchAgentOutcome::SummarizingBeforeSwitch { from, to, .. } => Ok(format!(
+                        "正在由 {} 生成交接摘要，完成后自动切换至 {}。",
+                        from.name(),
+                        to.name()
+                    )),
+                }
             }
-        })(),
+            .await
+        }
         _ => return None,
     };
     Some(res)

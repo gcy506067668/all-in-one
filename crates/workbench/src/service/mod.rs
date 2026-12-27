@@ -2019,7 +2019,50 @@ impl WorkbenchService {
         });
     }
 
-    fn is_session_full_access(&self, session_id: &str) -> bool {
+    /// Synchronously applies a permission mode change to a session (pushing to the live CLI if
+    /// already connected, persisting locally so future connects apply it, and auto-approving any
+    /// queued permissions when entering full-access). Returns `false` if a live CLI rejected it.
+    pub(crate) async fn apply_session_mode_now(
+        self: &Arc<Self>,
+        session_id: &str,
+        mode: String,
+    ) -> bool {
+        let live_conn = self
+            .live
+            .read()
+            .unwrap()
+            .get(session_id)
+            .map(|session| (session.client.clone(), session.native_session_id.clone()));
+        if let Some((client, native_id)) = live_conn
+            && let Err(err) = client.configure(&native_id, ConfigKey::Mode, &mode).await
+        {
+            tracing::warn!(
+                %err,
+                session_id = %session_id,
+                mode = %mode,
+                "failed to push permission mode to live session"
+            );
+            return false;
+        }
+        self.mutate_session(session_id, |s| {
+            s.config.mode = Some(mode.clone());
+            s.record.mode_id = Some(mode);
+        });
+        self.persist_session_record(session_id);
+        if self.is_session_full_access(session_id)
+            && let Some(pending) =
+                self.with_session(session_id, |s| s.pending_permissions.clone())
+        {
+            for req in pending {
+                if let Some(allow_id) = select_allow_option(&req) {
+                    let _ = self.respond_permission(session_id, req.request_id, &allow_id);
+                }
+            }
+        }
+        true
+    }
+
+    pub(crate) fn is_session_full_access(&self, session_id: &str) -> bool {
         self.with_session(session_id, |snap| {
             let Some(full_mode) = self.provider(snap.record.agent_kind).full_access_mode() else {
                 return false;

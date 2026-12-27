@@ -490,7 +490,7 @@ impl WorkbenchService {
         agent_kind: Option<AgentKind>,
     ) -> Result<SessionRecord> {
         let kind = agent_kind.unwrap_or_else(|| self.agent_settings().default);
-        self.require_enabled(kind)?;
+        let defaults = self.require_enabled(kind)?;
         let now = chrono::Utc::now().to_rfc3339();
         let record = SessionRecord {
             agent_kind: kind,
@@ -501,9 +501,9 @@ impl WorkbenchService {
             cwd: project.root_path.clone(),
             worktree_branch: None,
             status: SessionStatus::Idle,
-            model_id: None,
-            thought_level: None,
-            mode_id: None,
+            model_id: defaults.model,
+            thought_level: defaults.effort,
+            mode_id: defaults.mode,
             context_used: 0,
             context_size: 0,
             total_input_tokens: 0,
@@ -523,6 +523,9 @@ impl WorkbenchService {
             SessionViewSnapshot {
                 record: record.clone(),
                 config: SessionConfigState {
+                    model: record.model_id.clone(),
+                    mode: record.mode_id.clone(),
+                    thought_level: record.thought_level.clone(),
                     ..self.provider(kind).options()
                 },
                 commands: Vec::new(),
@@ -537,6 +540,68 @@ impl WorkbenchService {
         self.persistence.register_new(&record.id, 0);
         let _ = self.events_tx.send(WorkbenchEvent::SessionsChanged);
         Ok(record)
+    }
+
+    /// Reads the active Bot session's effective `(AgentKind, permission_mode)` so child sessions
+    /// spawned or dispatched by Bot inherit Bot's current permission level instead of global defaults.
+    pub(crate) fn active_bot_permission_mode(&self) -> Option<(AgentKind, String)> {
+        let bot_rec = self
+            .list_sessions(Some(BOT_PROJECT_ID))
+            .into_iter()
+            .find(|s| !s.archived)?;
+        let kind = bot_rec.agent_kind;
+        let mode = self
+            .with_session(&bot_rec.id, |snap| {
+                snap.config
+                    .mode
+                    .clone()
+                    .or_else(|| snap.record.mode_id.clone())
+            })
+            .flatten()
+            .or_else(|| {
+                self.agent_settings()
+                    .agents
+                    .get(&kind)
+                    .and_then(|cfg| cfg.mode.clone())
+            })?;
+        let trimmed = mode.trim();
+        (!trimmed.is_empty()).then(|| (kind, trimmed.to_owned()))
+    }
+
+    /// Propagates the active Bot session's permission mode onto `target_session_id` (translating
+    /// semantically when Bot and target run different CLIs such as Agy ↔ Codex). Awaits live CLI
+    /// reconfiguration when `target_session_id` is already connected so the inherited permission
+    /// takes effect strictly before any dispatched prompt runs.
+    pub(crate) async fn sync_bot_permission_to_session(
+        self: &Arc<Self>,
+        target_session_id: &str,
+    ) -> Option<String> {
+        let (bot_kind, bot_mode) = self.active_bot_permission_mode()?;
+        let (target_kind, current_mode) = self.with_session(target_session_id, |snap| {
+            (
+                snap.record.agent_kind,
+                snap.config
+                    .mode
+                    .clone()
+                    .or_else(|| snap.record.mode_id.clone()),
+            )
+        })?;
+        let inherited = map_permission_mode_for_agent(
+            bot_kind,
+            &bot_mode,
+            target_kind,
+            self.provider(bot_kind).full_access_mode(),
+            self.provider(target_kind).full_access_mode(),
+        )?;
+
+        if current_mode.as_deref() != Some(inherited.as_str())
+            && !self
+                .apply_session_mode_now(target_session_id, inherited.clone())
+                .await
+        {
+            return None;
+        }
+        Some(inherited)
     }
 
     /// Dispatches a task from a Bot MCP tool (`aio_dispatch_task` / `aio_create_session`) to a
@@ -1424,9 +1489,205 @@ fn extract_turn_reply<T: AsRef<TimelineItem>>(
     }
 }
 
+/// Maps a Bot session's permission mode onto a child session's Agent CLI.
+///
+/// - Same CLI (`from_kind == to_kind`): inherits `from_mode` verbatim.
+/// - Cross-CLI (`Agy <-> Codex`): maps full-access to full-access, and maps supervised
+///   approval modes to the target CLI's supervised approval mode (`on-request` / `default`).
+pub(crate) fn map_permission_mode_for_agent(
+    from_kind: AgentKind,
+    from_mode: &str,
+    to_kind: AgentKind,
+    from_full_access: Option<&str>,
+    to_full_access: Option<&str>,
+) -> Option<String> {
+    let trimmed = from_mode.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if from_kind == to_kind {
+        return Some(trimmed.to_owned());
+    }
+    if from_full_access.is_some_and(|full| full == trimmed) {
+        return to_full_access.map(str::to_owned);
+    }
+    match to_kind {
+        AgentKind::Codex => Some("on-request".to_owned()),
+        AgentKind::Agy => Some("default".to_owned()),
+    }
+}
+
 #[cfg(test)]
 mod bot_workspace_tests {
     use super::*;
+
+    #[test]
+    fn bot_permission_mode_maps_verbatim_same_cli_and_semantically_cross_cli() {
+        assert_eq!(
+            map_permission_mode_for_agent(
+                AgentKind::Agy,
+                "accept-edits",
+                AgentKind::Agy,
+                Some("auto"),
+                Some("auto"),
+            )
+            .as_deref(),
+            Some("accept-edits")
+        );
+        assert_eq!(
+            map_permission_mode_for_agent(
+                AgentKind::Codex,
+                "danger-full-access",
+                AgentKind::Codex,
+                Some("danger-full-access"),
+                Some("danger-full-access"),
+            )
+            .as_deref(),
+            Some("danger-full-access")
+        );
+        // Cross-CLI full-access inheritance
+        assert_eq!(
+            map_permission_mode_for_agent(
+                AgentKind::Agy,
+                "auto",
+                AgentKind::Codex,
+                Some("auto"),
+                Some("danger-full-access"),
+            )
+            .as_deref(),
+            Some("danger-full-access")
+        );
+        assert_eq!(
+            map_permission_mode_for_agent(
+                AgentKind::Codex,
+                "danger-full-access",
+                AgentKind::Agy,
+                Some("danger-full-access"),
+                Some("auto"),
+            )
+            .as_deref(),
+            Some("auto")
+        );
+        // Cross-CLI supervised inheritance
+        assert_eq!(
+            map_permission_mode_for_agent(
+                AgentKind::Agy,
+                "default",
+                AgentKind::Codex,
+                Some("auto"),
+                Some("danger-full-access"),
+            )
+            .as_deref(),
+            Some("on-request")
+        );
+        assert_eq!(
+            map_permission_mode_for_agent(
+                AgentKind::Codex,
+                "untrusted",
+                AgentKind::Agy,
+                Some("danger-full-access"),
+                Some("auto"),
+            )
+            .as_deref(),
+            Some("default")
+        );
+    }
+
+    #[tokio::test]
+    async fn child_session_dispatched_by_bot_inherits_bot_permission_instead_of_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = aio_platform::Database::open_in_memory().unwrap();
+        let registry = crate::AgentRegistry::new([
+            Arc::new(aio_agent_agy::Agy) as Arc<dyn aio_agent::AgentProvider>,
+            Arc::new(aio_agent_codex::Codex),
+        ])
+        .unwrap();
+        let svc =
+            WorkbenchService::new(db, tokio::runtime::Handle::current(), registry).unwrap();
+
+        let proj_dir = dir.path().join("demo-proj");
+        let bot_dir = dir.path().join("bot-ws");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        std::fs::create_dir_all(&bot_dir).unwrap();
+        let proj = svc
+            .add_project(
+                "Demo".into(),
+                proj_dir.to_string_lossy().into_owned(),
+                aio_platform::ExecutionEnv::Local,
+            )
+            .unwrap();
+
+        // Set global default for Agy to "default" (ask approval) and Codex to "on-request",
+        // then switch the Bot session itself to full-access ("auto").
+        let mut settings = svc.agent_settings();
+        if let Some(cfg) = settings.agents.get_mut(&AgentKind::Agy) {
+            cfg.enabled = true;
+            cfg.mode = Some("default".into());
+        }
+        if let Some(cfg) = settings.agents.get_mut(&AgentKind::Codex) {
+            cfg.enabled = true;
+            cfg.mode = Some("on-request".into());
+        }
+        settings.default = AgentKind::Agy;
+        svc.save_agent_settings(settings).unwrap();
+
+        let now = chrono::Utc::now().to_rfc3339();
+        let bot_project = ProjectRecord {
+            id: BOT_PROJECT_ID.to_owned(),
+            name: "Bot 空间".to_owned(),
+            root_path: bot_dir.to_string_lossy().into_owned(),
+            env: ExecutionEnv::Local,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        svc.projects.write().unwrap().push(bot_project.clone());
+        svc.repo.upsert_project(&bot_project).unwrap();
+        let bot = svc.create_bot_session_inner(&bot_project, None).unwrap();
+        assert_eq!(bot.mode_id.as_deref(), Some("default"));
+        svc.mutate_session(&bot.id, |s| {
+            s.record.mode_id = Some("auto".into());
+            s.config.mode = Some("auto".into());
+        });
+        svc.persist_session_record(&bot.id);
+
+        // Same CLI child session inherits Bot's "auto" instead of global default "default".
+        let agy_child = svc
+            .create_session(
+                &proj.id,
+                AgentKind::Agy,
+                Some("子任务 A".into()),
+                false,
+                None,
+                vec![],
+            )
+            .await
+            .unwrap();
+        assert_eq!(agy_child.mode_id.as_deref(), Some("default"));
+        let inherited_agy = svc.sync_bot_permission_to_session(&agy_child.id).await;
+        assert_eq!(inherited_agy.as_deref(), Some("auto"));
+        let updated_agy = svc.session_record(&agy_child.id).unwrap();
+        assert_eq!(updated_agy.mode_id.as_deref(), Some("auto"));
+        assert!(svc.is_session_full_access(&agy_child.id));
+
+        // Cross-CLI child session (Codex) inherits Bot's full-access semantically as "danger-full-access".
+        let codex_child = svc
+            .create_session(
+                &proj.id,
+                AgentKind::Codex,
+                Some("子任务 B".into()),
+                false,
+                None,
+                vec![],
+            )
+            .await
+            .unwrap();
+        assert_eq!(codex_child.mode_id.as_deref(), Some("on-request"));
+        let inherited_codex = svc.sync_bot_permission_to_session(&codex_child.id).await;
+        assert_eq!(inherited_codex.as_deref(), Some("danger-full-access"));
+        let updated_codex = svc.session_record(&codex_child.id).unwrap();
+        assert_eq!(updated_codex.mode_id.as_deref(), Some("danger-full-access"));
+        assert!(svc.is_session_full_access(&codex_child.id));
+    }
 
     #[test]
     fn ensure_bot_workspace_layout_creates_starters_without_overwriting_existing_notes() {
