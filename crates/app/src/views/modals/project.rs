@@ -497,58 +497,108 @@ impl AioApp {
                                                                 TEXT_SECONDARY
                                                             }))
                                                             .child(entry.name),
-                                                    )
-                                                    .when(is_single, |d| {
-                                                        d.child(
-                                                            div()
-                                                                .h(px(18.0))
-                                                                .px_1p5()
-                                                                .flex_shrink_0()
-                                                                .rounded(px(RADIUS_SM))
-                                                                .bg(c(ACCENT_BLUE_BG))
-                                                                .flex()
-                                                                .items_center()
-                                                                .text_size(text_micro())
-                                                                .font_weight(
-                                                                    gpui::FontWeight::MEDIUM,
-                                                                )
-                                                                .text_color(c(ACCENT_BLUE))
-                                                                .child("Git"),
-                                                        )
-                                                    })
-                                                    .when_some(multi_count, |d, count| {
-                                                        d.child(
-                                                            div()
-                                                                .h(px(18.0))
-                                                                .px_1p5()
-                                                                .flex_shrink_0()
-                                                                .rounded(px(RADIUS_SM))
-                                                                .bg(c(ACCENT_AMBER_BG))
-                                                                .flex()
-                                                                .items_center()
-                                                                .text_size(text_micro())
-                                                                .font_weight(
-                                                                    gpui::FontWeight::MEDIUM,
-                                                                )
-                                                                .text_color(c(ACCENT_AMBER))
-                                                                .child(format!("多仓 · {count}")),
-                                                        )
-                                                    }),
+                                                    ),
                                             )
                                             .child(
+                                                // Right-aligned slot: repo badge stays flush-right
+                                                // on idle rows and cross-fades in-place with
+                                                // rename/delete actions on hover.
                                                 div()
+                                                    .relative()
                                                     .flex_shrink_0()
+                                                    .h(px(22.0))
+                                                    .min_w(px(46.0))
                                                     .flex()
                                                     .items_center()
-                                                    .gap_0p5()
-                                                    .opacity(0.0)
-                                                    .group_hover(row_group, |s| s.opacity(1.0))
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        |_, _, cx| {
-                                                            cx.stop_propagation();
+                                                    .justify_end()
+                                                    .when(
+                                                        is_single || multi_count.is_some(),
+                                                        |slot| {
+                                                            slot.child(
+                                                                div()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .group_hover(
+                                                                        row_group.clone(),
+                                                                        |s| s.opacity(0.0),
+                                                                    )
+                                                                    .when(is_single, |d| {
+                                                                        d.child(
+                                                                            div()
+                                                                                .h(px(18.0))
+                                                                                .px_1p5()
+                                                                                .rounded(px(
+                                                                                    RADIUS_SM,
+                                                                                ))
+                                                                                .bg(c(
+                                                                                    ACCENT_BLUE_BG,
+                                                                                ))
+                                                                                .flex()
+                                                                                .items_center()
+                                                                                .text_size(
+                                                                                    text_micro(),
+                                                                                )
+                                                                                .font_weight(
+                                                                                    gpui::FontWeight::MEDIUM,
+                                                                                )
+                                                                                .text_color(c(
+                                                                                    ACCENT_BLUE,
+                                                                                ))
+                                                                                .child("Git"),
+                                                                        )
+                                                                    })
+                                                                    .when_some(
+                                                                        multi_count,
+                                                                        |d, count| {
+                                                                            d.child(
+                                                                                div()
+                                                                                    .h(px(18.0))
+                                                                                    .px_1p5()
+                                                                                    .rounded(px(
+                                                                                        RADIUS_SM,
+                                                                                    ))
+                                                                                    .bg(c(
+                                                                                        ACCENT_AMBER_BG,
+                                                                                    ))
+                                                                                    .flex()
+                                                                                    .items_center()
+                                                                                    .text_size(
+                                                                                        text_micro(),
+                                                                                    )
+                                                                                    .font_weight(
+                                                                                        gpui::FontWeight::MEDIUM,
+                                                                                    )
+                                                                                    .text_color(c(
+                                                                                        ACCENT_AMBER,
+                                                                                    ))
+                                                                                    .child(format!(
+                                                                                        "多仓 · {count}"
+                                                                                    )),
+                                                                            )
+                                                                        },
+                                                                    ),
+                                                            )
                                                         },
                                                     )
+                                                    .child(
+                                                        div()
+                                                            .absolute()
+                                                            .right_0()
+                                                            .top_0()
+                                                            .bottom_0()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_0p5()
+                                                            .opacity(0.0)
+                                                            .group_hover(row_group, |s| {
+                                                                s.opacity(1.0)
+                                                            })
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                |_, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                },
+                                                            )
                                                             .child(
                                                                 div()
                                                                     .id(SharedString::from(
@@ -625,6 +675,7 @@ impl AioApp {
                                                                         12.0,
                                                                     )),
                                                             ),
+                                                    ),
                                             )
                                     })),
                             ),
