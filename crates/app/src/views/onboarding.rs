@@ -24,14 +24,17 @@ use gpui::{
     StatefulInteractiveElement, Styled, Task, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    ActiveTheme as _, Disableable, Sizable,
-    button::{Button, ButtonVariants},
+    ActiveTheme as _, Disableable,
+    button::ButtonVariants,
     tooltip::Tooltip,
 };
 
 use crate::app_view::AioApp;
 use crate::theme::*;
-use crate::ui::{BadgeTone, badge, modal_shadow};
+use crate::ui::{
+    BadgeTone, badge, control_inset_shadow, modal_shadow, segmented_item, segmented_track,
+    subtle_chip, surface_shadow, tactile_shadow,
+};
 
 /// Per-Agent installation lifecycle displayed on both the Onboarding cards and Settings page.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -604,23 +607,25 @@ impl AioApp {
             opts
         };
 
+        let light = is_light_theme();
         let brand_rail = div()
-            .w(px(284.0))
+            .w(px(286.0))
             .flex_shrink_0()
             .bg(c(BG_CHROME))
             .border_r_1()
             .border_color(c(BORDER_SUBTLE))
-            .p_7()
+            .px_6()
+            .py_6()
             .flex()
             .flex_col()
-            .justify_between()
-            .gap_6()
+            .gap_5()
+            // Brand lockup aligned with titlebar Vibrancy craft
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap_6()
-                    // Brand lockup
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
                     .child(
                         div()
                             .flex()
@@ -628,12 +633,16 @@ impl AioApp {
                             .gap_2p5()
                             .child(
                                 div()
-                                    .w(px(32.0))
-                                    .h(px(32.0))
-                                    .rounded_lg()
-                                    .bg(c(BG_CARD))
+                                    .size(px(32.0))
+                                    .rounded(px(RADIUS_LG))
+                                    .bg(c(if light { BG_CARD } else { BG_ACTIVE }))
                                     .border_1()
                                     .border_color(c(BORDER_STRONG))
+                                    .shadow(if light {
+                                        tactile_shadow()
+                                    } else {
+                                        control_inset_shadow()
+                                    })
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -650,65 +659,105 @@ impl AioApp {
                                     .child("All-in-One"),
                             ),
                     )
-                    // Editorial headline + lead
+                    .child(
+                        subtle_chip()
+                            .h(px(20.0))
+                            .px_2()
+                            .text_size(crate::theme::text_micro())
+                            .child(concat!("v", env!("CARGO_PKG_VERSION"))),
+                    ),
+            )
+            // Editorial headline + restrained lead
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
                     .child(
                         div()
+                            .text_size(crate::theme::text_title())
+                            .line_height(crate::theme::lh_title())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c(TEXT_PRIMARY))
+                            .child("一体化 AI 工程工作台"),
+                    )
+                    .child(
+                        div()
+                            .text_size(crate::theme::text_caption())
+                            .line_height(crate::theme::lh_caption())
+                            .text_color(c(TEXT_SECONDARY))
+                            .child("智能体协作、代码阅读、终端运维与私有知识库，集于同一原生工作台。"),
+                    ),
+            )
+            // Structured capability highlights with recessed tactile icon badges
+            .child(
+                div()
+                    .pt_4()
+                    .border_t_1()
+                    .border_color(c(BORDER_SUBTLE))
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .children([
+                        (
+                            IconName::Bot,
+                            "多智能体协同",
+                            "支持 Agy / Codex 切换与上下文交接",
+                        ),
+                        (
+                            IconName::Terminal,
+                            "原生穿透环境",
+                            "无缝覆盖本机与 WSL 工程工具链",
+                        ),
+                        (
+                            IconName::Lock,
+                            "本地加密存储",
+                            "凭据、数据与知识库始终留在本机",
+                        ),
+                    ]
+                    .into_iter()
+                    .map(|(ic, title, desc)| {
+                        div()
                             .flex()
-                            .flex_col()
-                            .gap_2()
+                            .items_start()
+                            .gap_2p5()
                             .child(
                                 div()
-                                    .text_size(crate::theme::text_title())
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(c(TEXT_PRIMARY))
-                                    .line_height(px(28.0))
-                                    .child("一体化 AI 工程工作台"),
+                                    .mt(px(1.0))
+                                    .size(px(26.0))
+                                    .flex_shrink_0()
+                                    .rounded(px(RADIUS_MD))
+                                    .bg(c(BG_INPUT))
+                                    .border_1()
+                                    .border_color(c(BORDER_SUBTLE))
+                                    .shadow(control_inset_shadow())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(icon(ic, 13.0).text_color(c(TEXT_SECONDARY))),
                             )
                             .child(
                                 div()
-                                    .text_size(crate::theme::text_ui())
-                                    .text_color(c(TEXT_SECONDARY))
-                                    .line_height(px(19.0))
-                                    .child("在一个原生工作台内完成智能体协作、代码阅读、终端运维与知识沉淀。"),
-                            ),
-                    )
-                    // Subtle 3-line capability index (no boxes, clean outline icons)
-                    .child(
-                        div()
-                            .pt_2()
-                            .border_t_1()
-                            .border_color(c(BORDER_SUBTLE))
-                            .flex()
-                            .flex_col()
-                            .gap_2p5()
-                            .children([
-                                (IconName::Bot, "多智能体协同与上下文交接"),
-                                (IconName::Terminal, "原生穿透本机与 WSL 环境"),
-                                (IconName::Lock, "本地加密凭据与私有知识库"),
-                            ]
-                            .into_iter()
-                            .map(|(ic, label)| {
-                                div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
-                                    .items_center()
-                                    .gap_2p5()
-                                    .text_size(crate::theme::text_caption())
-                                    .text_color(c(TEXT_MUTED))
+                                    .flex_col()
+                                    .gap_0p5()
                                     .child(
-                                        icon(ic, 13.5)
-                                            .flex_shrink_0()
-                                            .text_color(c(TEXT_SECONDARY)),
+                                        div()
+                                            .text_size(crate::theme::text_caption())
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(c(TEXT_PRIMARY))
+                                            .child(title),
                                     )
-                                    .child(label)
-                            })),
-                    ),
-            )
-            // Quiet bottom privacy / local-first note
-            .child(
-                div()
-                    .text_size(crate::theme::text_caption())
-                    .text_color(c(TEXT_MUTED))
-                    .child("本地 CLI 驱动 · 数据与凭据留在本机"),
+                                    .child(
+                                        div()
+                                            .text_size(crate::theme::text_micro())
+                                            .text_color(c(TEXT_MUTED))
+                                            .child(desc),
+                                    ),
+                            )
+                    })),
             );
 
         let stage_header = div()
@@ -741,11 +790,11 @@ impl AioApp {
                                 "正在检测当前环境已安装的智能体 CLI…".to_owned()
                             } else if any_installed {
                                 format!(
-                                    "已检测到 {}，确认后点击下一步进入工作台，后续可在「设置 → 智能体」中管理",
+                                    "已检测到 {}，确认后进入工作台，后续可在「设置 → 智能体」中管理",
                                     installed_names.join("、")
                                 )
                             } else {
-                                "未检测到可用智能体，可立即一键安装，后续也可在「设置 → 智能体」中安装".to_owned()
+                                "可立即一键安装，后续也可随时在「设置 → 智能体」中安装".to_owned()
                             }),
                     ),
             )
@@ -754,56 +803,34 @@ impl AioApp {
                     .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .gap_1p5()
+                    .gap_2()
                     .when(env_options.len() > 1, |row| {
-                        row.child(
-                            div()
-                                .p(px(2.0))
-                                .rounded_lg()
-                                .bg(c(BG_CANVAS))
-                                .border_1()
-                                .border_color(c(BORDER_SUBTLE))
-                                .flex()
-                                .items_center()
-                                .gap_0p5()
-                                .children(env_options.into_iter().map(|(opt_env, opt_label)| {
-                                    let active = opt_env == env;
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "onboarding-env-{}",
-                                            opt_env.label()
-                                        )))
-                                        .px_2p5()
-                                        .py(px(3.0))
-                                        .rounded_md()
-                                        .cursor_pointer()
-                                        .bg(if active { c(BG_CARD) } else { c(BG_CANVAS) })
-                                        .when(!active, |s| s.hover(|h| h.bg(c(BG_HOVER))))
-                                        .text_size(crate::theme::text_caption())
-                                        .font_weight(if active {
-                                            FontWeight::MEDIUM
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .text_color(c(if active {
-                                            TEXT_PRIMARY
-                                        } else {
-                                            TEXT_MUTED
-                                        }))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.select_onboarding_env(opt_env.clone(), cx);
-                                        }))
-                                        .child(opt_label)
-                                })),
-                        )
+                        row.child(segmented_track().children(
+                            env_options.into_iter().map(|(opt_env, opt_label)| {
+                                let active = opt_env == env;
+                                segmented_item(
+                                    SharedString::from(format!(
+                                        "onboarding-env-{}",
+                                        opt_env.label()
+                                    )),
+                                    active,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.select_onboarding_env(opt_env.clone(), cx);
+                                }))
+                                .child(opt_label)
+                            }),
+                        ))
                     })
                     .child(
-                        Button::new("onboarding-reprobe")
-                            .xsmall()
-                            .ghost()
-                            .icon(IconName::RefreshCw)
+                        compact_button("onboarding-reprobe")
+                            .px_2p5()
+                            .label(if self.onboarding.probing {
+                                "检测中…"
+                            } else {
+                                "重新检测"
+                            })
                             .loading(self.onboarding.probing)
-                            .tooltip("重新检测当前环境")
                             .disabled(self.onboarding.probing || any_installing)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let env = this.onboarding.env.clone();
@@ -815,13 +842,13 @@ impl AioApp {
         let agent_rows = div()
             .id("onboarding-agent-list")
             .flex_1()
-            .min_h(px(240.0))
+            .min_h(px(236.0))
             .max_h(px(380.0))
             .overflow_y_scroll()
-            .p_3()
+            .p_5()
             .flex()
             .flex_col()
-            .gap_1()
+            .gap_2p5()
             .children(AgentKind::ALL.into_iter().map(|kind| {
                 self.render_onboarding_agent_row(
                     kind,
@@ -870,14 +897,20 @@ impl AioApp {
                 })
         } else {
             div()
+                .flex()
+                .items_center()
+                .gap_2()
                 .text_size(crate::theme::text_caption())
                 .text_color(c(TEXT_MUTED))
-                .child("点击上方「安装」一键部署官方 CLI，后续也可在设置中安装")
+                .child(icon(IconName::Lock, 12.5).text_color(c(TEXT_MUTED)))
+                .child("本地 CLI 驱动 · 数据与凭据留在本机")
         };
 
         let stage_footer = div()
+            .h(px(58.0))
+            .w_full()
+            .flex_shrink_0()
             .px_6()
-            .py_4()
             .bg(c(BG_CHROME))
             .border_t_1()
             .border_color(c(BORDER_SUBTLE))
@@ -895,7 +928,7 @@ impl AioApp {
                     .when(!any_installed, |d| {
                         d.child(
                             action_button("onboarding-skip")
-                                .ghost()
+                                .secondary()
                                 .label(if self.onboarding.probing {
                                     "跳过，进入工作台"
                                 } else {
@@ -913,10 +946,11 @@ impl AioApp {
                                 .id("onboarding-start")
                                 .h(px(32.0))
                                 .px_4()
-                                .rounded_lg()
+                                .rounded(px(RADIUS_MD))
                                 .cursor_pointer()
                                 .bg(c(CTA_BG))
                                 .hover(|s| s.bg(c(CTA_HOVER)))
+                                .shadow(tactile_shadow())
                                 .flex()
                                 .items_center()
                                 .gap_1p5()
@@ -938,8 +972,8 @@ impl AioApp {
 
         let stage_shell = div()
             .w_full()
-            .max_w(px(if show_brand_rail { 880.0 } else { 580.0 }))
-            .min_h(px(456.0))
+            .max_w(px(if show_brand_rail { 900.0 } else { 580.0 }))
+            .min_h(px(452.0))
             .rounded(px(16.0))
             .bg(c(BG_PANEL))
             .border_1()
@@ -947,17 +981,24 @@ impl AioApp {
             .shadow(modal_shadow())
             .overflow_hidden()
             .flex()
-            .when(show_brand_rail, |s| s.child(brand_rail))
+            .flex_col()
             .child(
                 div()
                     .flex_1()
-                    .min_w_0()
+                    .min_h_0()
                     .flex()
-                    .flex_col()
-                    .child(stage_header)
-                    .child(agent_rows)
-                    .child(stage_footer),
-            );
+                    .when(show_brand_rail, |s| s.child(brand_rail))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(stage_header)
+                            .child(agent_rows),
+                    ),
+            )
+            .child(stage_footer);
 
         div()
             .flex_1()
@@ -1027,25 +1068,28 @@ impl AioApp {
                     .items_center()
                     .gap_1p5()
                     .child(
-                        Button::new(SharedString::from(format!("onboarding-copy-{}", kind.id())))
-                            .xsmall()
-                            .ghost()
-                            .icon(if copied { IconName::Check } else { IconName::Copy })
-                            .tooltip(cmd_tip)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.copy_text_with_feedback(
-                                    copy_key.clone(),
-                                    copy_cmd.clone(),
-                                    Some("已复制官方安装命令"),
-                                    cx,
-                                );
-                            })),
+                        compact_ghost_button(SharedString::from(format!(
+                            "onboarding-copy-{}",
+                            kind.id()
+                        )))
+                        .icon(if copied { IconName::Check } else { IconName::Copy })
+                        .label(if copied { "已复制" } else { "复制命令" })
+                        .tooltip(cmd_tip)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.copy_text_with_feedback(
+                                copy_key.clone(),
+                                copy_cmd.clone(),
+                                Some("已复制官方安装命令"),
+                                cx,
+                            );
+                        })),
                     )
                     .child(
                         compact_button(SharedString::from(format!(
                             "onboarding-install-{}",
                             kind.id()
                         )))
+                        .px_3()
                         .icon(IconName::Download)
                         .label("安装")
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -1225,10 +1269,14 @@ impl AioApp {
         div()
             .id(SharedString::from(format!("onboarding-row-{}", kind.id())))
             .w_full()
-            .px_3p5()
-            .py_3()
-            .rounded_lg()
-            .hover(|s| s.bg(c(BG_CARD)))
+            .px_4()
+            .py_3p5()
+            .rounded(px(RADIUS_LG))
+            .bg(c(BG_CARD))
+            .border_1()
+            .border_color(c(BORDER_SUBTLE))
+            .shadow(surface_shadow())
+            .hover(|s| s.border_color(c(BORDER_STRONG)))
             .flex()
             .flex_col()
             .gap_2p5()
@@ -1254,13 +1302,13 @@ impl AioApp {
                             })
                             .child(
                                 div()
-                                    .w(px(34.0))
-                                    .h(px(34.0))
-                                    .rounded_lg()
+                                    .size(px(36.0))
+                                    .rounded(px(RADIUS_MD))
                                     .flex_shrink_0()
-                                    .bg(c(BG_CARD))
+                                    .bg(c(BG_INPUT))
                                     .border_1()
                                     .border_color(c(BORDER_SUBTLE))
+                                    .shadow(control_inset_shadow())
                                     .flex()
                                     .items_center()
                                     .justify_center()
