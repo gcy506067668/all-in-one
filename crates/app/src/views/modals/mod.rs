@@ -225,7 +225,11 @@ pub(in crate::views) fn form_textarea(
         )
 }
 
-pub(super) fn field_label(label: &'static str, hint: Option<&'static str>, required: bool) -> impl IntoElement {
+pub(in crate::views) fn field_label(
+    label: &'static str,
+    hint: Option<&'static str>,
+    required: bool,
+) -> impl IntoElement {
     field_label_with_error(label, hint, required, None)
 }
 
@@ -266,7 +270,7 @@ pub(super) fn field_label_with_error(
         })
 }
 
-pub(super) fn inline_error(err: Option<String>) -> impl IntoElement {
+pub(in crate::views) fn inline_error(err: Option<String>) -> impl IntoElement {
     div()
         .flex_1()
         .min_w_0()

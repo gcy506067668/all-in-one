@@ -5,6 +5,7 @@ pub mod code;
 pub mod code_highlight;
 pub mod commands;
 pub mod dir_browser;
+pub mod dir_browser_view;
 pub mod hosts;
 pub mod inspector;
 pub mod machine_popover;

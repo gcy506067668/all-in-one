@@ -174,24 +174,6 @@ impl ConversationSlotState {
     }
 }
 
-/// Inline directory/file management action active inside the Add Project directory browser.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ProjectBrowserFsOp {
-    Create {
-        is_dir: bool,
-    },
-    Rename {
-        env_path: String,
-        old_name: String,
-        is_dir: bool,
-    },
-    ConfirmDelete {
-        env_path: String,
-        name: String,
-        is_dir: bool,
-    },
-}
-
 /// Exclusive right-side split slot used to enforce the 2-column workspace invariant
 /// (main stage + at most ONE right-side pane/drawer at a time).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -231,7 +213,7 @@ pub struct AioApp {
 
     pub(crate) main_slot: ConversationSlotState,
     pub(crate) bot_slot: ConversationSlotState,
-    pub project_path_input: Entity<InputState>,
+    pub project_browser: Entity<crate::views::dir_browser_view::DirBrowserView>,
     pub project_name_input: Entity<InputState>,
     pub session_title_input: Entity<InputState>,
     pub worktree_branch_input: Entity<InputState>,
@@ -262,13 +244,6 @@ pub struct AioApp {
     pub usage_activity_cache: crate::views::modals::UsageActivityCache,
     pub active_modal: Option<ActiveModal>,
     pub modal_error: Option<ModalError>,
-    pub new_project_env: ExecutionEnv,
-    pub show_hidden_dirs: bool,
-    pub project_browse_entries: Vec<crate::views::dir_browser::BrowserEntry>,
-    pub project_browse_loading: bool,
-    pub project_fs_input: Entity<InputState>,
-    pub project_browse_fs_op: Option<ProjectBrowserFsOp>,
-    project_browse_seq: u64,
     pub wsl_distros: Vec<String>,
     pub new_session_workdir: NewSessionWorkdir,
     pub worktree_fetch_remote: bool,
@@ -543,14 +518,22 @@ impl AioApp {
             window,
             cx,
         );
-        let project_path_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("/home/user/repo")
+        let project_browser = cx.new(|cx| {
+            crate::views::dir_browser_view::DirBrowserView::new(
+                crate::views::dir_browser_view::DirBrowserConfig {
+                    id_prefix: "add-project-browser",
+                    path_label: "项目目录",
+                    path_required: true,
+                    path_placeholder: "/home/user/repo",
+                    list_height: 268.0,
+                },
+                service.runtime().clone(),
+                window,
+                cx,
+            )
         });
         let project_name_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("例如 all-in-one")
-        });
-        let project_fs_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("输入目录或文件名称…")
         });
         let session_title_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("自动生成")
@@ -594,19 +577,22 @@ impl AioApp {
         );
         let rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("输入新名称"));
 
-        let sub_project_path = cx.subscribe_in(
-            &project_path_input,
+        let sub_project_browser = cx.subscribe_in(
+            &project_browser,
             window,
-            |this, _state, event: &InputEvent, window, cx| match event {
-                InputEvent::Change => {
-                    this.modal_error = None;
-                    this.refresh_project_browse_entries(cx);
-                    cx.notify();
+            |this, _state, event: &crate::views::dir_browser_view::DirBrowserEvent, window, cx| {
+                match event {
+                    crate::views::dir_browser_view::DirBrowserEvent::Changed => {
+                        this.modal_error = None;
+                        cx.notify();
+                    }
+                    crate::views::dir_browser_view::DirBrowserEvent::Submit => {
+                        this.confirm_add_project(window, cx);
+                    }
+                    crate::views::dir_browser_view::DirBrowserEvent::Toast(msg) => {
+                        this.show_toast(msg.clone(), cx);
+                    }
                 }
-                InputEvent::PressEnter { .. } => {
-                    this.confirm_add_project(window, cx);
-                }
-                _ => {}
             },
         );
         let sub_project_name = cx.subscribe_in(
@@ -617,26 +603,6 @@ impl AioApp {
                     this.modal_error = None;
                     cx.notify();
                 }
-            },
-        );
-        let sub_project_fs = cx.subscribe_in(
-            &project_fs_input,
-            window,
-            |this, _state, event: &InputEvent, window, cx| match event {
-                InputEvent::Change => {
-                    if this
-                        .modal_error
-                        .as_ref()
-                        .is_some_and(|e| e.field == ModalErrorField::ProjectPath)
-                    {
-                        this.modal_error = None;
-                        cx.notify();
-                    }
-                }
-                InputEvent::PressEnter { .. } => {
-                    this.confirm_project_browse_fs_op(window, cx);
-                }
-                _ => {}
             },
         );
         let sub_worktree_base_ref = cx.subscribe_in(
@@ -727,6 +693,9 @@ impl AioApp {
                 let distros_ui = distros.clone();
                 let _ = this.update(cx, |app, cx| {
                     app.wsl_distros = distros_ui;
+                    app.project_browser.update(cx, |b, cx| {
+                        b.set_wsl_distros(app.wsl_distros.clone(), cx);
+                    });
                     app.terminal.update(cx, |view, cx| {
                         view.profiles.extend(
                             app.wsl_distros
@@ -1066,7 +1035,7 @@ impl AioApp {
             expanded_projects,
             main_slot,
             bot_slot,
-            project_path_input,
+            project_browser,
             project_name_input,
             session_title_input,
             worktree_branch_input,
@@ -1098,9 +1067,8 @@ impl AioApp {
                 sub_credentials,
                 sub_terminal,
                 sub_composer,
-                sub_project_path,
+                sub_project_browser,
                 sub_project_name,
-                sub_project_fs,
                 sub_worktree_base_ref,
                 sub_search,
                 sub_sidebar_filter,
@@ -1119,13 +1087,6 @@ impl AioApp {
             usage_activity_cache: crate::views::modals::UsageActivityCache::default(),
             active_modal: None,
             modal_error: None,
-            new_project_env: ExecutionEnv::Local,
-            show_hidden_dirs: false,
-            project_browse_entries: Vec::new(),
-            project_browse_loading: false,
-            project_fs_input,
-            project_browse_fs_op: None,
-            project_browse_seq: 0,
             wsl_distros: Vec::new(),
             new_session_workdir: NewSessionWorkdir::ProjectRoot,
             worktree_fetch_remote: false,
@@ -1596,32 +1557,6 @@ impl AioApp {
         .detach();
     }
 
-    pub fn refresh_project_browse_entries(&mut self, cx: &mut Context<Self>) {
-        self.project_browse_seq = self.project_browse_seq.wrapping_add(1);
-        let seq = self.project_browse_seq;
-        let env = self.new_project_env.clone();
-        let dir = self.project_path_input.read(cx).value().to_string();
-        let include_hidden = self.show_hidden_dirs;
-        self.project_browse_loading = true;
-        let runtime = self.service.runtime().clone();
-        cx.spawn(async move |this, cx| {
-            let entries = runtime
-                .spawn_blocking(move || {
-                    crate::views::dir_browser::list_directory_entries(&env, &dir, include_hidden)
-                })
-                .await
-                .unwrap_or_default();
-            let _ = this.update(cx, |app, cx| {
-                if app.project_browse_seq == seq {
-                    app.project_browse_entries = entries;
-                    app.project_browse_loading = false;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
     pub fn open_rename_project_modal(
         &mut self,
         project_id: String,
@@ -1953,216 +1888,15 @@ impl AioApp {
             });
 
         self.modal_error = None;
-        self.project_browse_fs_op = None;
-        self.new_project_env = env;
         self.active_modal = Some(ActiveModal::AddProject);
-        self.project_path_input.update(cx, |st, cx| {
-            st.set_value(start_dir, window, cx);
+        let distros = self.wsl_distros.clone();
+        self.project_browser.update(cx, |b, cx| {
+            b.reset(env, start_dir, distros, false, window, cx);
         });
         self.project_name_input.update(cx, |st, cx| {
             st.set_value("", window, cx);
         });
-        self.refresh_project_browse_entries(cx);
         cx.notify();
-    }
-
-    pub fn select_new_project_env(
-        &mut self,
-        env: ExecutionEnv,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.new_project_env == env {
-            return;
-        }
-        self.new_project_env = env.clone();
-        self.modal_error = None;
-        let fallback = crate::views::dir_browser::initial_env_browse_dir(&env);
-        self.set_browse_dir(fallback, window, cx);
-        if env.is_wsl() {
-            self.browse_home_dir(window, cx);
-        }
-    }
-
-    pub fn set_browse_dir(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.modal_error = None;
-        self.project_browse_fs_op = None;
-        self.project_path_input.update(cx, |st, cx| {
-            st.set_value(path, window, cx);
-        });
-        self.refresh_project_browse_entries(cx);
-        cx.notify();
-    }
-
-    pub fn start_project_browse_create(
-        &mut self,
-        is_dir: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.modal_error = None;
-        self.project_browse_fs_op = Some(ProjectBrowserFsOp::Create { is_dir });
-        self.project_fs_input.update(cx, |st, cx| {
-            st.set_value("", window, cx);
-            st.focus(window, cx);
-        });
-        cx.notify();
-    }
-
-    pub fn start_project_browse_rename(
-        &mut self,
-        env_path: String,
-        old_name: String,
-        is_dir: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.modal_error = None;
-        let prefill = old_name.clone();
-        self.project_browse_fs_op = Some(ProjectBrowserFsOp::Rename {
-            env_path,
-            old_name,
-            is_dir,
-        });
-        self.project_fs_input.update(cx, |st, cx| {
-            st.set_value(prefill, window, cx);
-            st.focus(window, cx);
-        });
-        cx.notify();
-    }
-
-    pub fn start_project_browse_delete(
-        &mut self,
-        env_path: String,
-        name: String,
-        is_dir: bool,
-        cx: &mut Context<Self>,
-    ) {
-        self.modal_error = None;
-        self.project_browse_fs_op = Some(ProjectBrowserFsOp::ConfirmDelete {
-            env_path,
-            name,
-            is_dir,
-        });
-        cx.notify();
-    }
-
-    pub fn cancel_project_browse_fs_op(&mut self, cx: &mut Context<Self>) {
-        if self.project_browse_fs_op.take().is_some() {
-            if self
-                .modal_error
-                .as_ref()
-                .is_some_and(|e| e.field == ModalErrorField::ProjectPath)
-            {
-                self.modal_error = None;
-            }
-            cx.notify();
-        }
-    }
-
-    pub fn confirm_project_browse_fs_op(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some(op) = self.project_browse_fs_op.clone() else {
-            return;
-        };
-        let env = self.new_project_env.clone();
-        let parent_dir = self.project_path_input.read(cx).value().to_string();
-        let input_name = self.project_fs_input.read(cx).value().to_string();
-        let runtime = self.service.runtime().clone();
-
-        cx.spawn(async move |this, cx| {
-            let res: anyhow::Result<String> = runtime
-                .spawn_blocking(move || match op {
-                    ProjectBrowserFsOp::Create { is_dir } => {
-                        crate::views::dir_browser::create_entry(&env, &parent_dir, &input_name, is_dir)?;
-                        Ok(if is_dir {
-                            format!("已创建文件夹「{}」", input_name.trim())
-                        } else {
-                            format!("已创建文件「{}」", input_name.trim())
-                        })
-                    }
-                    ProjectBrowserFsOp::Rename {
-                        env_path,
-                        old_name,
-                        ..
-                    } => {
-                        crate::views::dir_browser::rename_entry(&env, &env_path, &input_name)?;
-                        Ok(format!("已将「{old_name}」重命名为「{}」", input_name.trim()))
-                    }
-                    ProjectBrowserFsOp::ConfirmDelete {
-                        env_path,
-                        name,
-                        is_dir,
-                    } => {
-                        crate::views::dir_browser::delete_entry(&env, &env_path)?;
-                        Ok(if is_dir {
-                            format!("已删除文件夹「{name}」")
-                        } else {
-                            format!("已删除文件「{name}」")
-                        })
-                    }
-                })
-                .await
-                .unwrap_or_else(|e| Err(anyhow::anyhow!("文件操作任务异常：{e}")));
-
-            let _ = this.update(cx, |app, cx| match res {
-                Ok(msg) => {
-                    app.project_browse_fs_op = None;
-                    app.modal_error = None;
-                    app.refresh_project_browse_entries(cx);
-                    app.show_toast(msg, cx);
-                }
-                Err(err) => {
-                    app.modal_error = Some(ModalError {
-                        field: ModalErrorField::ProjectPath,
-                        message: err.to_string(),
-                    });
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
-    pub fn browse_home_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let env = self.new_project_env.clone();
-        if !env.is_wsl() {
-            let home = dirs::home_dir()
-                .map(|d| d.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "/".to_string());
-            self.set_browse_dir(home, window, cx);
-            return;
-        }
-        let runtime = self.service.runtime().clone();
-        let target_env = env.clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let home = runtime
-                .spawn(async move { target_env.home_directory().await })
-                .await
-                .ok()
-                .and_then(|r| r.ok())
-                .unwrap_or_else(|| "/home".to_string());
-            let _ = this.update_in(cx, |view, window, cx| {
-                if view.new_project_env == env {
-                    view.set_browse_dir(home, window, cx);
-                }
-            });
-        })
-        .detach();
-    }
-
-    pub fn browse_parent_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let cur = self.project_path_input.read(cx).value().to_string();
-        let fallback = if self.new_project_env.is_wsl() {
-            "/".to_string()
-        } else {
-            cur.trim().to_string()
-        };
-        let parent = self
-            .new_project_env
-            .parent_directory(cur.trim())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(fallback);
-        self.set_browse_dir(parent, window, cx);
     }
 
     pub fn open_new_session_modal(
@@ -2430,28 +2164,24 @@ impl AioApp {
             cx.notify();
             return;
         }
-        let path = self.project_path_input.read(cx).value().trim().to_string();
+        let (path, env) = {
+            let browser = self.project_browser.read(cx);
+            (browser.path_value(cx), browser.env().clone())
+        };
         if path.is_empty() {
-            self.modal_error = Some(ModalError {
-                field: ModalErrorField::ProjectPath,
-                message: "请选择或输入项目目录".to_string(),
+            self.project_browser.update(cx, |b, cx| {
+                b.set_path_error(Some("请选择或输入项目目录".to_string()), cx);
             });
-            cx.notify();
             return;
         }
-        if matches!(self.new_project_env, ExecutionEnv::Local) && !Path::new(&path).is_dir() {
-            self.modal_error = Some(ModalError {
-                field: ModalErrorField::ProjectPath,
-                message: "目录不存在或不是有效文件夹".to_string(),
+        if matches!(env, ExecutionEnv::Local) && !Path::new(&path).is_dir() {
+            self.project_browser.update(cx, |b, cx| {
+                b.set_path_error(Some("目录不存在或不是有效文件夹".to_string()), cx);
             });
-            cx.notify();
             return;
         }
 
-        match self
-            .service
-            .add_project(name, path, self.new_project_env.clone())
-        {
+        match self.service.add_project(name, path, env) {
             Ok(proj) => {
                 self.selected_project_id = Some(proj.id.clone());
                 self.expanded_projects.insert(proj.id);

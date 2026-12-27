@@ -9,15 +9,6 @@ use aio_platform::worktree::{RepoKind, detect_repo_kind_local};
 use aio_workbench::is_image_path;
 use anyhow::{Context, Result, bail};
 
-/// A single subdirectory returned by [`list_subdirectories`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DirEntry {
-    pub name: String,
-    pub env_path: String,
-    pub host_path: PathBuf,
-    pub repo_kind: RepoKind,
-}
-
 /// A directory or file entry returned by [`list_directory_entries`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrowserEntry {
@@ -59,49 +50,6 @@ pub fn resolve_input_host_path(env: &ExecutionEnv, trimmed: &str) -> PathBuf {
     } else {
         PathBuf::from(trimmed)
     }
-}
-
-/// Lists child directories of `dir_path` inside `env`, classified as SingleGit, MultiRepo, or Plain.
-///
-/// Maps WSL POSIX paths to Windows UNC (`\\wsl.localhost\<distro>\...`) when browsing a WSL
-/// environment from a Windows host, and maps discovered entries back to env-native paths.
-pub fn list_subdirectories(
-    env: &ExecutionEnv,
-    dir_path: &str,
-    include_hidden: bool,
-) -> Vec<DirEntry> {
-    let trimmed = dir_path.trim();
-    if trimmed.is_empty() {
-        return Vec::new();
-    }
-    let host_dir = env.to_host_path(trimmed);
-    let Ok(entries) = std::fs::read_dir(&host_dir) else {
-        return Vec::new();
-    };
-    let mut dirs = Vec::new();
-    for entry in entries.flatten() {
-        let host_path = entry.path();
-        if !host_path.is_dir() {
-            continue;
-        }
-        let Some(name) = host_path.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if name == ".git" || (!include_hidden && name.starts_with('.')) {
-            continue;
-        }
-        let repo_kind = detect_repo_kind_local(&host_path);
-        let env_path = env.to_env_path(&host_path);
-        dirs.push(DirEntry {
-            name: name.to_string(),
-            env_path,
-            host_path,
-            repo_kind,
-        });
-    }
-    dirs.sort_by_key(|a| a.name.to_lowercase());
-    dirs.truncate(200);
-    dirs
 }
 
 /// Lists both subdirectories and files of `dir_path` inside `env`, sorted directories-first
@@ -307,15 +255,17 @@ mod tests {
         std::fs::create_dir_all(root.join("Alpha/.git")).unwrap();
         std::fs::write(root.join("plain.txt"), "x").unwrap();
 
-        let visible = list_subdirectories(&ExecutionEnv::Local, &root.to_string_lossy(), false);
+        let visible = list_directory_entries(&ExecutionEnv::Local, &root.to_string_lossy(), false);
         let names: Vec<_> = visible.iter().map(|d| d.name.as_str()).collect();
-        assert_eq!(names, vec!["Alpha", "zeta"]);
+        assert_eq!(names, vec!["Alpha", "zeta", "plain.txt"]);
         assert_eq!(visible[0].repo_kind, RepoKind::SingleGit);
         assert_eq!(visible[1].repo_kind, RepoKind::Plain);
+        assert!(!visible[2].is_dir);
 
-        let with_hidden = list_subdirectories(&ExecutionEnv::Local, &root.to_string_lossy(), true);
+        let with_hidden =
+            list_directory_entries(&ExecutionEnv::Local, &root.to_string_lossy(), true);
         let names_hidden: Vec<_> = with_hidden.iter().map(|d| d.name.as_str()).collect();
-        assert_eq!(names_hidden, vec![".hidden", "Alpha", "zeta"]);
+        assert_eq!(names_hidden, vec![".hidden", "Alpha", "zeta", "plain.txt"]);
 
         let _ = std::fs::remove_dir_all(&root);
     }

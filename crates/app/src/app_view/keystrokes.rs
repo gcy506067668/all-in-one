@@ -147,9 +147,8 @@ impl AioApp {
         }
         if matches!(self.active_modal, Some(ActiveModal::AddProject))
             && keystroke.key == "escape"
-            && self.project_browse_fs_op.is_some()
+            && self.project_browser.update(cx, |b, cx| b.handle_escape(cx))
         {
-            self.cancel_project_browse_fs_op(cx);
             return true;
         }
         if matches!(
