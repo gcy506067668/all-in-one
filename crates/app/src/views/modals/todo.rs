@@ -25,6 +25,11 @@ use crate::ui::{
 };
 use crate::views::markdown_editor::MarkdownEditorMode;
 
+/// Shared fixed dimensions for both `TodoDetail` and `TodoEditor` so toggling between
+/// preview and edit stays pixel-locked with zero vertical/horizontal jump.
+const TODO_MODAL_HEIGHT: f32 = 600.0;
+const TODO_MODAL_HEADER_MIN_H: f32 = 53.0;
+
 const ALL_TODO_STATUSES: [TodoStatus; 4] = [
     TodoStatus::Backlog,
     TodoStatus::InProgress,
@@ -389,11 +394,14 @@ impl AioApp {
         };
 
         modal_shell(ModalSize::Lg.width_px())
+            .h(px(TODO_MODAL_HEIGHT))
+            .max_h_full()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 // Header: status toggle circle + direct frameless title input + close button
                 // (mirrors TodoDetail's title-first header layout)
                 div()
+                    .min_h(px(TODO_MODAL_HEADER_MIN_H))
                     .px_5()
                     .py_3()
                     .rounded_t(px(RADIUS_LG - 1.0))
@@ -523,9 +531,9 @@ impl AioApp {
             .child(
                 // Spacious borderless Markdown canvas (Edit / Split / Preview)
                 div()
-                    .h(px(360.0))
+                    .flex_1()
+                    .min_h_0()
                     .w_full()
-                    .flex_shrink_0()
                     .flex()
                     .overflow_hidden()
                     .when(editor_mode != MarkdownEditorMode::Preview, |canvas| {
@@ -900,19 +908,22 @@ impl AioApp {
             });
 
         modal_shell(ModalSize::Lg.width_px())
+            .h(px(TODO_MODAL_HEIGHT))
+            .max_h_full()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 // Header: completion checkbox + full title + delete/close triggers
                 div()
+                    .min_h(px(TODO_MODAL_HEADER_MIN_H))
                     .px_5()
-                    .py_3p5()
+                    .py_3()
                     .rounded_t(px(RADIUS_LG - 1.0))
                     .bg(c(BG_PANEL))
                     .border_b_1()
                     .border_color(c(BORDER_SUBTLE))
                     .flex_shrink_0()
                     .flex()
-                    .items_start()
+                    .items_center()
                     .justify_between()
                     .gap_3()
                     .child(
@@ -920,12 +931,11 @@ impl AioApp {
                             .flex_1()
                             .min_w_0()
                             .flex()
-                            .items_start()
+                            .items_center()
                             .gap_2p5()
                             .child(
                                 div()
                                     .id("todo-detail-check")
-                                    .mt(px(3.0))
                                     .size(px(17.0))
                                     .flex_shrink_0()
                                     .rounded_full()
@@ -1073,7 +1083,9 @@ impl AioApp {
                 // from compressing the Markdown prose card when tags/files are also present.
                 div()
                     .id("todo-detail-scroll")
-                    .max_h(px(560.0))
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
                     .overflow_y_scroll()
                     .child(
                         div()
