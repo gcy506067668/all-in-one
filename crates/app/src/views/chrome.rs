@@ -21,6 +21,7 @@ impl AioApp {
     pub fn render_titlebar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_maximized = window.is_maximized();
         let is_macos = cfg!(target_os = "macos");
+        let is_windows = cfg!(target_os = "windows");
         let macos_traffic_light_pad = is_macos && !window.is_fullscreen();
         let radii = window_corner_radii(window, cx);
         let light = is_light_theme();
@@ -40,12 +41,22 @@ impl AioApp {
             .justify_between()
             .gap_3()
             .window_control_area(WindowControlArea::Drag)
-            .on_mouse_down(MouseButton::Left, |ev, window, _cx| {
-                if ev.click_count >= 2 {
-                    window.zoom_window();
-                } else {
-                    window.start_window_move();
-                }
+            // On Windows, `WindowControlArea::Drag` maps to `HTCAPTION` so DefWindowProc natively
+            // handles dragging, Aero Snap, and double-click maximize/restore; intercepting mouse_down
+            // here would swallow `HTCAPTION`/`HTMAXBUTTON` and `window.zoom_window()` on Windows
+            // unconditionally calls `SW_MAXIMIZE` without restoring.
+            .when(!is_windows, |bar| {
+                bar.on_mouse_down(MouseButton::Left, move |ev, window, _cx| {
+                    if ev.click_count >= 2 {
+                        if is_macos {
+                            window.titlebar_double_click();
+                        } else {
+                            window.zoom_window();
+                        }
+                    } else {
+                        window.start_window_move();
+                    }
+                })
             })
             .child(
                 div()
@@ -593,6 +604,11 @@ impl AioApp {
 }
 
 fn render_window_controls(is_maximized: bool) -> Div {
+    let is_windows = cfg!(target_os = "windows");
+    // On Windows, `WindowControlArea::{Min, Max, Close}` maps to Win32 `HTMINBUTTON` /
+    // `HTMAXBUTTON` / `HTCLOSE`, and `gpui_platform_windows` natively toggles `SW_NORMAL` /
+    // `SW_MAXIMIZE` (plus Windows 11 Snap Layouts) ONLY when GPUI does not swallow the NC mouse
+    // events via `stop_propagation()` / `on_click()`.
     div()
         .flex()
         .items_center()
@@ -612,10 +628,12 @@ fn render_window_controls(is_maximized: bool) -> Div {
                 .text_color(c(TEXT_SECONDARY))
                 .window_control_area(WindowControlArea::Min)
                 .tooltip(tip("最小化"))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
+                .when(!is_windows, |btn| {
+                    btn.on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(|_, window, _| window.minimize_window())
                 })
-                .on_click(|_, window, _| window.minimize_window())
                 .child(icon(IconName::Minus, 14.0)),
         )
         .child(
@@ -632,10 +650,12 @@ fn render_window_controls(is_maximized: bool) -> Div {
                 .text_color(c(TEXT_SECONDARY))
                 .window_control_area(WindowControlArea::Max)
                 .tooltip(tip(if is_maximized { "还原" } else { "最大化" }))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
+                .when(!is_windows, |btn| {
+                    btn.on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(|_, window, _| window.zoom_window())
                 })
-                .on_click(|_, window, _| window.zoom_window())
                 .child(icon(
                     if is_maximized {
                         IconName::Copy
@@ -659,10 +679,12 @@ fn render_window_controls(is_maximized: bool) -> Div {
                 .text_color(c(TEXT_SECONDARY))
                 .window_control_area(WindowControlArea::Close)
                 .tooltip(tip("关闭"))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
+                .when(!is_windows, |btn| {
+                    btn.on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(|_, window, _| window.remove_window())
                 })
-                .on_click(|_, window, _| window.remove_window())
                 .child(icon(IconName::X, 14.0)),
         )
 }
