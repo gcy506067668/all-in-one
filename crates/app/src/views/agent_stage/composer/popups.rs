@@ -173,6 +173,23 @@ impl AioApp {
     ) -> impl IntoElement {
         let prefix = slot.id_prefix();
         let slot_project_id = self.project_id_for(slot);
+        let has_cross_project_todo = at_suggestions.iter().any(|item| {
+            matches!(
+                item,
+                AtMentionSuggestion::Todo(todo)
+                    if todo.project_id.as_deref().is_some_and(|pid| slot_project_id.as_deref() != Some(pid))
+            )
+        });
+        let todo_project_names: std::collections::HashMap<String, String> =
+            if has_cross_project_todo {
+                self.service
+                    .list_projects()
+                    .into_iter()
+                    .map(|p| (p.id, p.name))
+                    .collect()
+            } else {
+                std::collections::HashMap::new()
+            };
                             div()
                                 .w_full()
                                 .min_w_0()
@@ -202,9 +219,9 @@ impl AioApp {
                                                 ];
                                                 if let Some(pid) = &todo.project_id
                                                     && slot_project_id.as_deref() != Some(pid.as_str())
-                                                    && let Some(p) = self.service.get_project(pid)
+                                                    && let Some(name) = todo_project_names.get(pid)
                                                 {
-                                                    meta.push(p.name);
+                                                    meta.push(name.clone());
                                                 }
                                                 let badge = if todo.status.is_open() {
                                                     "需求".to_owned()

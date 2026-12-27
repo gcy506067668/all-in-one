@@ -181,7 +181,9 @@ pub struct WorkbenchService {
     live: RwLock<HashMap<String, LiveSession>>,
     pub(crate) agents: Agents,
     vault_entries: RwLock<Vec<VaultEntry>>,
+    vault_persist_lock: std::sync::Mutex<()>,
     vault_secrets: OsSecretStore,
+    wiki_root_cache: RwLock<Option<PathBuf>>,
     todos: RwLock<Vec<crate::todo::TodoItem>>,
     pub(crate) remote: crate::remote::RemoteBridge,
     hosts_cache: RwLock<Option<Vec<aio_platform::ssh::Host>>>,
@@ -280,7 +282,9 @@ impl WorkbenchService {
             live: RwLock::new(HashMap::new()),
             agents,
             vault_entries: RwLock::new(vault_entries),
+            vault_persist_lock: std::sync::Mutex::new(()),
             vault_secrets,
+            wiki_root_cache: RwLock::new(None),
             todos: RwLock::new(todos),
             remote,
             hosts_cache: RwLock::new(None),
@@ -319,6 +323,16 @@ impl WorkbenchService {
     pub fn save_ui_prefs(&self, prefs: &UiPrefs) {
         if let Err(err) = self.repo.save_ui_prefs(prefs) {
             tracing::warn!(%err, "failed to persist ui prefs");
+        }
+        let resolved_wiki_root = prefs
+            .wiki_root
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| aio_platform::profile::app_data_dir().join("knowledge"));
+        if let Ok(mut cache) = self.wiki_root_cache.write() {
+            *cache = Some(resolved_wiki_root);
         }
     }
 
@@ -945,44 +959,53 @@ impl WorkbenchService {
         (running, waiting)
     }
 
-    /// Collects pending permission requests from non-archived coding sessions under a single
-    /// read lock, performing zero allocations in the common case where no permissions are pending.
+    /// Collects pending permission requests from non-archived coding sessions without holding
+    /// nested `sessions` and `projects` locks, performing zero allocations in the common case.
     pub fn list_child_pending_permissions(
         &self,
     ) -> Vec<(String, String, String, aio_agent::PermissionRequest)> {
-        let sessions = self.sessions.read().expect("sessions lock");
-        let has_any = sessions.values().any(|s| {
-            !s.record.archived
-                && !crate::remote::is_internal_project_id(&s.record.project_id)
-                && !s.pending_permissions.is_empty()
-        });
-        if !has_any {
-            return Vec::new();
-        }
+        let raw_entries: Vec<(String, String, String, aio_agent::PermissionRequest)> = {
+            let sessions = self.sessions.read().expect("sessions lock");
+            let has_any = sessions.values().any(|s| {
+                !s.record.archived
+                    && !crate::remote::is_internal_project_id(&s.record.project_id)
+                    && !s.pending_permissions.is_empty()
+            });
+            if !has_any {
+                return Vec::new();
+            }
+            let mut entries = Vec::new();
+            for snap in sessions.values() {
+                if snap.record.archived
+                    || crate::remote::is_internal_project_id(&snap.record.project_id)
+                    || snap.pending_permissions.is_empty()
+                {
+                    continue;
+                }
+                for perm in &snap.pending_permissions {
+                    entries.push((
+                        snap.record.id.clone(),
+                        snap.record.project_id.clone(),
+                        snap.record.title.clone(),
+                        perm.clone(),
+                    ));
+                }
+            }
+            entries
+        };
+
         let projects = self.projects.read().expect("projects lock");
-        let mut out = Vec::new();
-        for snap in sessions.values() {
-            if snap.record.archived
-                || crate::remote::is_internal_project_id(&snap.record.project_id)
-                || snap.pending_permissions.is_empty()
-            {
-                continue;
-            }
-            let proj_name = projects
-                .iter()
-                .find(|p| p.id == snap.record.project_id)
-                .map(|p| p.name.clone())
-                .unwrap_or_default();
-            for perm in &snap.pending_permissions {
-                out.push((
-                    snap.record.id.clone(),
-                    proj_name.clone(),
-                    snap.record.title.clone(),
-                    perm.clone(),
-                ));
-            }
-        }
-        out
+        raw_entries
+            .into_iter()
+            .map(|(sid, pid, title, perm)| {
+                let proj_name = projects
+                    .iter()
+                    .find(|p| p.id == pid)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_default();
+                (sid, proj_name, title, perm)
+            })
+            .collect()
     }
 
     pub async fn create_session(
@@ -1258,23 +1281,24 @@ impl WorkbenchService {
             .cloned()
     }
 
-    /// Builds the compact L0 workspace/session overview across all regular projects.
+    /// Builds the compact L0 workspace/session overview across all regular projects without
+    /// cloning session snapshots or timelines.
     pub(crate) fn workspace_l0_index(
         &self,
         focus_project_id: Option<&str>,
         focus_session_id: Option<&str>,
     ) -> String {
         let projects = self.list_projects();
-        let sessions: Vec<SessionViewSnapshot> = self
-            .sessions
-            .read()
-            .expect("sessions lock")
+        let sessions = self.sessions.read().expect("sessions lock");
+        let session_refs: Vec<&SessionViewSnapshot> = sessions
             .values()
-            .cloned()
+            .filter(|s| {
+                !s.record.archived && !crate::remote::is_internal_project_id(&s.record.project_id)
+            })
             .collect();
         crate::remote::build_l0_workspace_index(
             &projects,
-            &sessions,
+            &session_refs,
             focus_project_id,
             focus_session_id,
         )

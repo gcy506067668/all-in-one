@@ -205,6 +205,7 @@ pub(crate) struct RemoteBridge {
     watched: Mutex<HashMap<String, WatchedSession>>,
     approvals: Mutex<approvals::ApprovalRegistry>,
     last_full_reply: Mutex<Option<(String, String)>>,
+    http_client: std::sync::OnceLock<IlinkClient>,
     pub(crate) mcp_hub: mcp_server::BotMcpHub,
     qr_task: Mutex<Option<JoinHandle<()>>>,
     worker_task: Mutex<Option<JoinHandle<()>>>,
@@ -228,6 +229,7 @@ impl RemoteBridge {
             watched: Mutex::new(HashMap::new()),
             approvals: Mutex::new(approvals::ApprovalRegistry::new()),
             last_full_reply: Mutex::new(None),
+            http_client: std::sync::OnceLock::new(),
             mcp_hub: mcp_server::BotMcpHub::new(),
             qr_task: Mutex::new(None),
             worker_task: Mutex::new(None),
@@ -238,6 +240,15 @@ impl RemoteBridge {
     pub fn should_auto_start(&self) -> bool {
         let cfg = self.config.read().unwrap();
         cfg.is_bound() && cfg.enabled
+    }
+
+    pub(crate) fn ilink_client(&self) -> Result<IlinkClient> {
+        if let Some(client) = self.http_client.get() {
+            return Ok(client.clone());
+        }
+        let created = IlinkClient::new()?;
+        let _ = self.http_client.set(created.clone());
+        Ok(self.http_client.get().cloned().unwrap_or(created))
     }
 
     /// Zero-allocation status dot indicator for high-frequency chrome rendering.
@@ -1076,7 +1087,7 @@ impl WorkbenchService {
             .ok_or_else(|| anyhow!("微信通道令牌缺失，请在设置中重新扫码绑定"))?;
 
         let host_path = self.resolve_bot_image_host_path(raw_path)?;
-        let client = IlinkClient::new()?;
+        let client = self.remote.ilink_client()?;
         if let Some(cap) = caption.map(str::trim).filter(|s| !s.is_empty()) {
             self.send_weixin_reply(
                 &client,
@@ -1166,42 +1177,71 @@ impl WorkbenchService {
     /// and settled turn replies back to WeChat.
     async fn run_bot_event_forwarder(self: Arc<Self>) {
         let mut rx = self.subscribe();
-        let client = match IlinkClient::new() {
+        let client = match self.remote.ilink_client() {
             Ok(c) => c,
             Err(_) => return,
         };
 
-        while let Ok(ev) = rx.recv().await {
-            let WorkbenchEvent::SessionUpdated { session_id } = ev else {
-                continue;
-            };
-            let Some(watch) = self.remote.watched.lock().unwrap().get(&session_id).cloned() else {
-                continue;
-            };
-            let Some(snap) = self.session_snapshot(&session_id) else {
-                self.remote.watched.lock().unwrap().remove(&session_id);
-                continue;
-            };
+        loop {
+            match rx.recv().await {
+                Ok(WorkbenchEvent::SessionUpdated { session_id }) => {
+                    self.forward_watched_session_update(&client, &session_id)
+                        .await;
+                }
+                Ok(_) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    // Never exit on burst lag; reconcile every watched session so no settled reply
+                    // or permission prompt is lost.
+                    tracing::warn!(skipped, "bot event forwarder lagged; reconciling watched sessions");
+                    let watched_ids: Vec<String> = self
+                        .remote
+                        .watched
+                        .lock()
+                        .unwrap()
+                        .keys()
+                        .cloned()
+                        .collect();
+                    for session_id in watched_ids {
+                        self.forward_watched_session_update(&client, &session_id)
+                            .await;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    }
 
-            let load_send_creds = || {
-                let cfg = self.remote.config.read().unwrap().clone();
-                let base_url = if cfg.base_url.trim().is_empty() {
-                    DEFAULT_ILINK_BASE_URL.to_owned()
-                } else {
-                    cfg.base_url
-                };
-                let token = self
-                    .remote
-                    .secrets
-                    .load(WEIXIN_TOKEN_SECRET_KEY)
-                    .ok()
-                    .flatten()
-                    .filter(|t| !t.trim().is_empty())?;
-                Some((base_url, token))
-            };
+    async fn forward_watched_session_update(
+        self: &Arc<Self>,
+        client: &IlinkClient,
+        session_id: &str,
+    ) {
+        let Some(watch) = self.remote.watched.lock().unwrap().get(session_id).cloned() else {
+            return;
+        };
 
-            // 1. Forward newly arrived permission requests (both Bot workspace & child sessions).
-            let mut newly_sent_perms = Vec::new();
+        // Inspect session state in-place under read lock without cloning SessionViewSnapshot
+        // on every streaming token delta.
+        enum ForwardAction {
+            Missing,
+            StillActive {
+                mark_saw_active: bool,
+                new_perms: Vec<(String, String)>,
+            },
+            NotSettled {
+                new_perms: Vec<(String, String)>,
+            },
+            Settled {
+                new_perms: Vec<(String, String)>,
+                project_id: String,
+                title: String,
+                cwd: String,
+                raw_reply: Option<String>,
+            },
+        }
+
+        let action = match self.with_session(session_id, |snap| {
+            let mut new_perms = Vec::new();
             for perm in &snap.pending_permissions {
                 let key = rpc_id_key(&perm.request_id);
                 if !watch.sent_permission_ids.contains(&key) {
@@ -1210,27 +1250,138 @@ impl WorkbenchService {
                         .approvals
                         .lock()
                         .unwrap()
-                        .ensure_code(&session_id, &perm.request_id);
-                    newly_sent_perms.push((
+                        .ensure_code(session_id, &perm.request_id);
+                    new_perms.push((
                         key,
                         format_permission_prompt_with_code(Some(code), &snap.record.title, perm),
                     ));
                 }
             }
-            if !newly_sent_perms.is_empty() {
+
+            if matches!(
+                snap.record.status,
+                SessionStatus::Connecting
+                    | SessionStatus::Running
+                    | SessionStatus::WaitingPermission
+            ) {
+                return ForwardAction::StillActive {
+                    mark_saw_active: !watch.saw_active,
+                    new_perms,
+                };
+            }
+
+            let settled = watch.saw_active || snap.timeline.len() > watch.baseline_timeline_len;
+            if !settled {
+                return ForwardAction::NotSettled { new_perms };
+            }
+
+            let raw_reply = extract_turn_reply(
+                &snap.timeline,
+                watch.baseline_timeline_len,
+                snap.record.status,
+            );
+            ForwardAction::Settled {
+                new_perms,
+                project_id: snap.record.project_id.clone(),
+                title: snap.record.title.clone(),
+                cwd: snap.record.cwd.clone(),
+                raw_reply,
+            }
+        }) {
+            Some(act) => act,
+            None => ForwardAction::Missing,
+        };
+
+        let load_send_creds = || {
+            let cfg = self.remote.config.read().unwrap().clone();
+            let base_url = if cfg.base_url.trim().is_empty() {
+                DEFAULT_ILINK_BASE_URL.to_owned()
+            } else {
+                cfg.base_url
+            };
+            let token = self
+                .remote
+                .secrets
+                .load(WEIXIN_TOKEN_SECRET_KEY)
+                .ok()
+                .flatten()
+                .filter(|t| !t.trim().is_empty())?;
+            Some((base_url, token))
+        };
+
+        let send_new_perms = |new_perms: &[(String, String)]| {
+            if new_perms.is_empty() {
+                return;
+            }
+            let mut guard = self.remote.watched.lock().unwrap();
+            if let Some(entry) = guard.get_mut(session_id) {
+                entry.saw_active = true;
+                for (key, _) in new_perms {
+                    entry.sent_permission_ids.insert(key.clone());
+                }
+            }
+        };
+
+        match action {
+            ForwardAction::Missing => {
+                self.remote.watched.lock().unwrap().remove(session_id);
+            }
+            ForwardAction::StillActive {
+                mark_saw_active,
+                new_perms,
+            } => {
+                if !new_perms.is_empty() {
+                    send_new_perms(&new_perms);
+                    if let Some((base_url, tok)) = load_send_creds() {
+                        for (_, prompt_msg) in new_perms {
+                            self.send_weixin_reply(
+                                client,
+                                &base_url,
+                                &tok,
+                                &watch.to_user_id,
+                                &watch.context_token,
+                                &prompt_msg,
+                            )
+                            .await;
+                        }
+                    }
+                } else if mark_saw_active
+                    && let Some(entry) = self.remote.watched.lock().unwrap().get_mut(session_id)
                 {
-                    let mut guard = self.remote.watched.lock().unwrap();
-                    if let Some(entry) = guard.get_mut(&session_id) {
-                        entry.saw_active = true;
-                        for (key, _) in &newly_sent_perms {
-                            entry.sent_permission_ids.insert(key.clone());
+                    entry.saw_active = true;
+                }
+            }
+            ForwardAction::NotSettled { new_perms } => {
+                if !new_perms.is_empty() {
+                    send_new_perms(&new_perms);
+                    if let Some((base_url, tok)) = load_send_creds() {
+                        for (_, prompt_msg) in new_perms {
+                            self.send_weixin_reply(
+                                client,
+                                &base_url,
+                                &tok,
+                                &watch.to_user_id,
+                                &watch.context_token,
+                                &prompt_msg,
+                            )
+                            .await;
                         }
                     }
                 }
-                if let Some((base_url, tok)) = load_send_creds() {
-                    for (_, prompt_msg) in newly_sent_perms {
+            }
+            ForwardAction::Settled {
+                new_perms,
+                project_id,
+                title,
+                cwd,
+                raw_reply,
+            } => {
+                if !new_perms.is_empty()
+                    && let Some((base_url, tok)) = load_send_creds()
+                {
+                    for (_, prompt_msg) in new_perms {
                         self.send_weixin_reply(
-                            &client,
+                            client,
                             &base_url,
                             &tok,
                             &watch.to_user_id,
@@ -1240,92 +1391,68 @@ impl WorkbenchService {
                         .await;
                     }
                 }
-            }
+                let Some(watch) = self.remote.watched.lock().unwrap().remove(session_id) else {
+                    return;
+                };
+                let Some(raw_reply) = raw_reply else {
+                    return;
+                };
+                let Some((base_url, tok)) = load_send_creds() else {
+                    return;
+                };
 
-            // 2. Track active transitions before deciding the turn has settled.
-            if matches!(
-                snap.record.status,
-                SessionStatus::Connecting
-                    | SessionStatus::Running
-                    | SessionStatus::WaitingPermission
-            ) {
-                if let Some(entry) = self.remote.watched.lock().unwrap().get_mut(&session_id) {
-                    entry.saw_active = true;
+                let project = self.get_project(&project_id);
+                let header = if watch.is_bot_session {
+                    String::new()
+                } else {
+                    let proj_name = project
+                        .as_ref()
+                        .map(|p| p.name.as_str())
+                        .unwrap_or("项目");
+                    format!("📌 [{proj_name} · {title}]\n")
+                };
+
+                let mobile_reply = if raw_reply.chars().count() > WECHAT_DIRECT_REPLY_THRESHOLD {
+                    *self.remote.last_full_reply.lock().unwrap() =
+                        Some((title.clone(), raw_reply.clone()));
+                    let preview = compact_excerpt(&raw_reply, WECHAT_DIRECT_REPLY_THRESHOLD);
+                    format!("{header}{preview}\n\n（回复「看全文」可查看完整内容）")
+                } else {
+                    format!("{header}{raw_reply}")
+                };
+
+                self.send_weixin_reply(
+                    client,
+                    &base_url,
+                    &tok,
+                    &watch.to_user_id,
+                    &watch.context_token,
+                    &mobile_reply,
+                )
+                .await;
+
+                // Automatically upload & forward any existing local images referenced in the reply
+                // (Markdown `![alt](path)` or local image paths), skipping any already sent via MCP.
+                let proj_env = project.map(|p| p.env).unwrap_or(ExecutionEnv::Local);
+                let reply_images = extract_reply_image_paths(&raw_reply, &cwd, &proj_env);
+                let mut already_sent = watch.sent_image_paths;
+                for img_path in reply_images {
+                    let canonical =
+                        std::fs::canonicalize(&img_path).unwrap_or_else(|_| img_path.clone());
+                    if !already_sent.insert(canonical) {
+                        continue;
+                    }
+                    let _ = self
+                        .send_weixin_image(
+                            client,
+                            &base_url,
+                            &tok,
+                            &watch.to_user_id,
+                            &watch.context_token,
+                            &img_path,
+                        )
+                        .await;
                 }
-                continue;
-            }
-
-            let settled = watch.saw_active || snap.timeline.len() > watch.baseline_timeline_len;
-            if !settled {
-                continue;
-            }
-
-            let Some(watch) = self.remote.watched.lock().unwrap().remove(&session_id) else {
-                continue;
-            };
-            let Some(raw_reply) =
-                extract_turn_reply(&snap.timeline, watch.baseline_timeline_len, snap.record.status)
-            else {
-                continue;
-            };
-
-            let Some((base_url, tok)) = load_send_creds() else {
-                continue;
-            };
-
-            let header = if watch.is_bot_session {
-                String::new()
-            } else {
-                let proj_name = self
-                    .get_project(&snap.record.project_id)
-                    .map(|p| p.name)
-                    .unwrap_or_else(|| "项目".to_owned());
-                format!("📌 [{proj_name} · {}]\n", snap.record.title)
-            };
-
-            let mobile_reply = if raw_reply.chars().count() > WECHAT_DIRECT_REPLY_THRESHOLD {
-                *self.remote.last_full_reply.lock().unwrap() =
-                    Some((snap.record.title.clone(), raw_reply.clone()));
-                let preview = compact_excerpt(&raw_reply, WECHAT_DIRECT_REPLY_THRESHOLD);
-                format!("{header}{preview}\n\n（回复「看全文」可查看完整内容）")
-            } else {
-                format!("{header}{raw_reply}")
-            };
-
-            self.send_weixin_reply(
-                &client,
-                &base_url,
-                &tok,
-                &watch.to_user_id,
-                &watch.context_token,
-                &mobile_reply,
-            )
-            .await;
-
-            // Automatically upload & forward any existing local images referenced in the reply
-            // (Markdown `![alt](path)` or local image paths), skipping any already sent via MCP.
-            let proj_env = self
-                .get_project(&snap.record.project_id)
-                .map(|p| p.env)
-                .unwrap_or(ExecutionEnv::Local);
-            let reply_images = extract_reply_image_paths(&raw_reply, &snap.record.cwd, &proj_env);
-            let mut already_sent = watch.sent_image_paths;
-            for img_path in reply_images {
-                let canonical =
-                    std::fs::canonicalize(&img_path).unwrap_or_else(|_| img_path.clone());
-                if !already_sent.insert(canonical) {
-                    continue;
-                }
-                let _ = self
-                    .send_weixin_image(
-                        &client,
-                        &base_url,
-                        &tok,
-                        &watch.to_user_id,
-                        &watch.context_token,
-                        &img_path,
-                    )
-                    .await;
             }
         }
     }

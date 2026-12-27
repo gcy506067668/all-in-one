@@ -145,12 +145,12 @@ impl AioApp {
         let rev = rctx.timeline_revision;
 
         {
-            let mut cache = self.assistant_reply_cache.borrow_mut();
+            let cache = self.assistant_reply_cache.borrow();
             // O(1) fast path: unchanged immutable snapshot buffer skips hashing long replies on hover/scroll.
             if let Some(hit) = cache.get(&key).and_then(|entry| {
                 (entry.text_len == text_len
-                    && entry.text_ptr == text_ptr
-                    && entry.timeline_revision == rev
+                    && entry.text_ptr.get() == text_ptr
+                    && entry.timeline_revision.get() == rev
                     && (!allow_interactive_choices || entry.interactive_checked)
                     && (is_streaming || entry.inline_images_checked))
                     .then(|| Rc::clone(entry))
@@ -165,15 +165,10 @@ impl AioApp {
                     && (is_streaming || entry.inline_images_checked))
                     .then(|| Rc::clone(entry))
             }) {
-                // Refresh pointer/revision so subsequent frames hit the O(1) fast path.
-                if hit.text_ptr != text_ptr || hit.timeline_revision != rev {
-                    let mut refreshed = (*hit).clone();
-                    refreshed.text_ptr = text_ptr;
-                    refreshed.timeline_revision = rev;
-                    let updated = Rc::new(refreshed);
-                    cache.insert(key, Rc::clone(&updated));
-                    return updated;
-                }
+                // Refresh pointer/revision in-place via Cell so historical messages never
+                // deep-clone CachedReplyMeta or break normalized_markdown pointer stability.
+                hit.text_ptr.set(text_ptr);
+                hit.timeline_revision.set(rev);
                 return hit;
             }
         }
@@ -228,8 +223,8 @@ impl AioApp {
         };
         let entry = Rc::new(CachedReplyMeta {
             text_len,
-            text_ptr,
-            timeline_revision: rev,
+            text_ptr: std::cell::Cell::new(text_ptr),
+            timeline_revision: std::cell::Cell::new(rev),
             text_hash,
             inline_images,
             inline_images_checked,
@@ -276,10 +271,7 @@ impl AioApp {
         let wiki_sid = session_id.to_owned();
         let select_sid = session_id.to_owned();
         let toggle_sid = session_id.to_owned();
-        let is_wiki_session = self
-            .service
-            .session_record(session_id)
-            .is_some_and(|r| r.project_id == aio_workbench::WIKI_PROJECT_ID);
+        let is_wiki_session = rctx.is_wiki_session;
         let is_selecting = self.is_timeline_selecting(session_id);
         let is_selected = is_selecting && self.timeline_selected_indices.contains(&idx);
         let can_select_this = !is_streaming && !text.trim().is_empty();
@@ -1107,8 +1099,8 @@ mod tests {
 
         let meta_a = CachedReplyMeta {
             text_len: a.len(),
-            text_ptr: a.as_ptr() as usize,
-            timeline_revision: 1,
+            text_ptr: std::cell::Cell::new(a.as_ptr() as usize),
+            timeline_revision: std::cell::Cell::new(1),
             text_hash: hash_reply_text(a),
             inline_images: Vec::new(),
             inline_images_checked: true,

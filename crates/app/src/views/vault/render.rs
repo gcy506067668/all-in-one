@@ -936,6 +936,11 @@ impl VaultView {
                         },
                     )
                     .when(!entry.notes.trim().is_empty(), |col| {
+                        let tv_state = self.markdown_cache.get_or_update(
+                            &format!("sec-notes-{}", entry.id),
+                            &entry.notes,
+                            cx,
+                        );
                         col.child(
                             div()
                                 .flex()
@@ -944,9 +949,8 @@ impl VaultView {
                                 .child(section_heading("备注"))
                                 .child(
                                     surface_card().px_4().py_3().child(
-                                        crate::theme::apply_prose_text_view(TextView::markdown(
-                                            SharedString::from(format!("sec-notes-{}", entry.id)),
-                                            entry.notes.clone(),
+                                        crate::theme::apply_prose_text_view(TextView::new(
+                                            &tv_state,
                                         ))
                                         .selectable(true),
                                     ),

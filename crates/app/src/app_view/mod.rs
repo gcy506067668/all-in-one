@@ -763,17 +763,23 @@ impl AioApp {
         let mut rx = service.subscribe();
         cx.spawn_in(window, async move |this, cx| {
             let apply_ev = |ev: WorkbenchEvent,
-                                vault_changed: &mut bool,
-                                sessions_changed: &mut bool,
-                                todos_changed: &mut bool,
-                                updated_sessions: &mut HashSet<String>,
-                                auto_switched: &mut Vec<(String, AgentKind, usize, bool)>,
-                                wiki_raw_captured: &mut Vec<(
-                                    String,
-                                    Option<String>,
-                                    Option<String>,
-                                )>| {
+                            projects_changed: &mut bool,
+                            vault_changed: &mut bool,
+                            sessions_changed: &mut bool,
+                            todos_changed: &mut bool,
+                            cli_health_updated: &mut bool,
+                            remote_status_changed: &mut bool,
+                            updated_sessions: &mut HashSet<String>,
+                            auto_switched: &mut Vec<(String, AgentKind, usize, bool)>,
+                            wiki_raw_captured: &mut Vec<(
+                                String,
+                                Option<String>,
+                                Option<String>,
+                            )>| {
                 match ev {
+                    WorkbenchEvent::ProjectsChanged => {
+                        *projects_changed = true;
+                    }
                     WorkbenchEvent::SessionUpdated { session_id } => {
                         updated_sessions.insert(session_id);
                     }
@@ -790,6 +796,9 @@ impl AioApp {
                         updated_sessions.insert(session_id.clone());
                         auto_switched.push((session_id, to, inherited_turns, fallback));
                     }
+                    WorkbenchEvent::CliHealthUpdated => {
+                        *cli_health_updated = true;
+                    }
                     WorkbenchEvent::VaultChanged => {
                         *vault_changed = true;
                     }
@@ -804,14 +813,23 @@ impl AioApp {
                     WorkbenchEvent::TodosChanged => {
                         *todos_changed = true;
                     }
-                    _ => {}
+                    WorkbenchEvent::RemoteStatusChanged => {
+                        *remote_status_changed = true;
+                    }
                 }
             };
 
+            // Tracks last-notified `(status, pending_permissions_len)` for background sessions so
+            // streaming token deltas on non-visible sessions don't trigger 50 FPS full-window repaints.
+            let mut last_bg_session_state: HashMap<String, (SessionStatus, usize)> = HashMap::new();
+
             loop {
+                let mut projects_changed = false;
                 let mut vault_changed = false;
                 let mut sessions_changed = false;
                 let mut todos_changed = false;
+                let mut cli_health_updated = false;
+                let mut remote_status_changed = false;
                 let mut updated_sessions: HashSet<String> = HashSet::new();
                 let mut auto_switched: Vec<(String, AgentKind, usize, bool)> = Vec::new();
                 let mut wiki_raw_captured: Vec<(String, Option<String>, Option<String>)> =
@@ -822,9 +840,12 @@ impl AioApp {
                 match rx.recv().await {
                     Ok(ev) => apply_ev(
                         ev,
+                        &mut projects_changed,
                         &mut vault_changed,
                         &mut sessions_changed,
                         &mut todos_changed,
+                        &mut cli_health_updated,
+                        &mut remote_status_changed,
                         &mut updated_sessions,
                         &mut auto_switched,
                         &mut wiki_raw_captured,
@@ -839,9 +860,12 @@ impl AioApp {
                     match rx.try_recv() {
                         Ok(ev) => apply_ev(
                             ev,
+                            &mut projects_changed,
                             &mut vault_changed,
                             &mut sessions_changed,
                             &mut todos_changed,
+                            &mut cli_health_updated,
+                            &mut remote_status_changed,
                             &mut updated_sessions,
                             &mut auto_switched,
                             &mut wiki_raw_captured,
@@ -860,14 +884,14 @@ impl AioApp {
                     if vault_changed || sessions_changed || todos_changed {
                         app.at_mentions_revision = app.at_mentions_revision.wrapping_add(1);
                     }
-                    if matches!(app.active_modal, Some(ActiveModal::CommandPalette))
+                    let palette_open = matches!(app.active_modal, Some(ActiveModal::CommandPalette));
+                    let usage_open = matches!(app.active_modal, Some(ActiveModal::Usage { .. }));
+                    if palette_open
                         && (sessions_changed || vault_changed || !updated_sessions.is_empty())
                     {
                         app.palette.invalidate();
                     }
-                    if matches!(app.active_modal, Some(ActiveModal::Usage { .. }))
-                        && (sessions_changed || !updated_sessions.is_empty())
-                    {
+                    if usage_open && (sessions_changed || !updated_sessions.is_empty()) {
                         app.usage_activity_cache.invalidate();
                     }
                     if vault_changed {
@@ -876,6 +900,7 @@ impl AioApp {
                     for (rel_path, src_pid, src_sid) in wiki_raw_captured {
                         app.dispatch_wiki_auto_cluster_from_raw(rel_path, src_pid, src_sid, cx);
                     }
+                    let had_auto_switch = !auto_switched.is_empty();
                     for (sid, to, inherited, fallback) in auto_switched {
                         app.connect_session(sid.clone(), cx);
                         if app.selected_session_id.as_deref() == Some(sid.as_str()) {
@@ -898,6 +923,17 @@ impl AioApp {
                         .selected_session_id
                         .as_deref()
                         .is_some_and(|sid| updated_sessions.contains(sid));
+                    let bot_visible_updated = app.bot_dock_open
+                        && app
+                            .bot_session_id
+                            .as_deref()
+                            .is_some_and(|sid| updated_sessions.contains(sid));
+                    let wiki_visible_updated = app.domain == DomainTab::Vault
+                        && app.wiki_ai_open
+                        && app
+                            .wiki_session_id
+                            .as_deref()
+                            .is_some_and(|sid| updated_sessions.contains(sid));
                     let wiki_settled = updated_sessions.iter().any(|sid| {
                         app.service.session_record(sid).is_some_and(|r| {
                             r.project_id == WIKI_PROJECT_ID && r.status == SessionStatus::Idle
@@ -934,6 +970,7 @@ impl AioApp {
                     if app.bot_dock_open {
                         app.sync_bot_dock_seen();
                     }
+                    let mut bot_discovered = false;
                     if app.bot_session_id.is_none()
                         && let Some(rec) = app
                             .service
@@ -942,8 +979,50 @@ impl AioApp {
                             .find(|s| !s.archived)
                     {
                         app.bot_session_id = Some(rec.id);
+                        bot_discovered = true;
                     }
-                    cx.notify();
+
+                    // For non-visible background sessions, only repaint when status or pending
+                    // permission count changes (visible in sidebar/status dot/unread badge).
+                    let mut bg_status_changed = false;
+                    for sid in &updated_sessions {
+                        let summary = app.service.with_session(sid, |s| {
+                            (s.record.status, s.pending_permissions.len())
+                        });
+                        match summary {
+                            Some(state) => {
+                                if last_bg_session_state.insert(sid.clone(), state) != Some(state) {
+                                    bg_status_changed = true;
+                                }
+                            }
+                            None => {
+                                if last_bg_session_state.remove(sid).is_some() {
+                                    bg_status_changed = true;
+                                }
+                            }
+                        }
+                    }
+                    if sessions_changed && last_bg_session_state.len() > 256 {
+                        last_bg_session_state.clear();
+                    }
+
+                    let needs_notify = projects_changed
+                        || sessions_changed
+                        || vault_changed
+                        || todos_changed
+                        || cli_health_updated
+                        || remote_status_changed
+                        || had_auto_switch
+                        || active_updated
+                        || bot_visible_updated
+                        || wiki_visible_updated
+                        || wiki_settled
+                        || bot_discovered
+                        || bg_status_changed
+                        || ((palette_open || usage_open) && !updated_sessions.is_empty());
+                    if needs_notify {
+                        cx.notify();
+                    }
                 });
                 if closed {
                     break;

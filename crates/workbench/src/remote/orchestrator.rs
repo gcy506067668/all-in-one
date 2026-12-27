@@ -131,9 +131,9 @@ pub enum BotAction {
 /// Builds the ultra-compact L0 workspace index injected into every Orchestrator prompt.
 /// Gives the Bot global visibility over projects, recent sessions, statuses, and pending approvals
 /// while keeping token overhead tiny (< ~1.5K chars).
-pub fn build_l0_workspace_index(
+pub fn build_l0_workspace_index<S: std::borrow::Borrow<SessionViewSnapshot>>(
     projects: &[ProjectRecord],
-    sessions: &[SessionViewSnapshot],
+    sessions: &[S],
     focus_project_id: Option<&str>,
     focus_session_id: Option<&str>,
 ) -> String {
@@ -165,6 +165,7 @@ pub fn build_l0_workspace_index(
     out.push_str("\n## Recent Active Sessions\n");
     let mut active: Vec<&SessionViewSnapshot> = sessions
         .iter()
+        .map(std::borrow::Borrow::borrow)
         .filter(|s| !s.record.archived && project_names.contains_key(s.record.project_id.as_str()))
         .collect();
     active.sort_by(|a, b| {

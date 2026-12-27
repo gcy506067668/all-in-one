@@ -437,7 +437,13 @@ impl WorkbenchService {
         let report = self.agent_report_for_env(kind, env);
         push_all(&report.available_models);
 
-        let projects = self.projects.read().unwrap();
+        let project_envs: HashMap<String, ExecutionEnv> = self
+            .projects
+            .read()
+            .unwrap()
+            .iter()
+            .map(|p| (p.id.clone(), p.env.clone()))
+            .collect();
         let sessions = self.sessions.read().unwrap();
         let mut same_env = Vec::new();
         let mut other_env = Vec::new();
@@ -445,10 +451,9 @@ impl WorkbenchService {
             if runtime.record.agent_kind != kind || runtime.config.available_models.is_empty() {
                 continue;
             }
-            let matches_env = projects
-                .iter()
-                .find(|p| p.id == runtime.record.project_id)
-                .is_some_and(|p| &p.env == env);
+            let matches_env = project_envs
+                .get(&runtime.record.project_id)
+                .is_some_and(|p_env| p_env == env);
             if matches_env {
                 same_env.push(runtime.config.available_models.clone());
             } else {
@@ -456,7 +461,6 @@ impl WorkbenchService {
             }
         }
         drop(sessions);
-        drop(projects);
 
         for list in same_env.into_iter().chain(other_env) {
             push_all(&list);
@@ -551,6 +555,8 @@ impl WorkbenchService {
                 !(old.enabled != new.enabled || old.path(env) != new.path(env))
             });
         *current = settings;
+        // Release settings write lock before disconnecting sessions (which acquires live/session locks).
+        drop(current);
         for id in disconnect {
             self.disconnect_session(&id)?;
         }
@@ -642,9 +648,12 @@ impl WorkbenchService {
                 Ok(Err(err)) => report.health.error = Some(err.to_string()),
                 Err(_) => report.health.error = Some("探测超时，请重试".into()),
             }
-            let settings = this.agents.settings.read().unwrap();
-            let active = &settings.agents[&kind];
-            if !active.enabled || active.path(&env) != config.path(&env) {
+            let still_matches = {
+                let settings = this.agents.settings.read().unwrap();
+                let active = &settings.agents[&kind];
+                active.enabled && active.path(&env) == config.path(&env)
+            };
+            if !still_matches {
                 return;
             }
             let mut reports = this.agents.reports.write().unwrap();
@@ -877,9 +886,12 @@ impl WorkbenchService {
                 Ok(Err(err)) => report.health.error = Some(err.to_string()),
                 Err(_) => report.health.error = Some("检测超时，请重试".into()),
             }
-            let settings = this.agents.settings.read().unwrap();
-            let active = &settings.agents[&kind];
-            if !active.enabled || active.path(&env) != config.path(&env) {
+            let still_matches = {
+                let settings = this.agents.settings.read().unwrap();
+                let active = &settings.agents[&kind];
+                active.enabled && active.path(&env) == config.path(&env)
+            };
+            if !still_matches {
                 return;
             }
             let mut reports = this.agents.env_reports.write().unwrap();

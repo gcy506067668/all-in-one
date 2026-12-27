@@ -24,31 +24,27 @@ impl AioApp {
         let path_copied = self.copied_key.as_deref() == Some("preview-path");
         let content_copied = self.copied_key.as_deref() == Some("preview-content");
 
-        let (header_title, header_path, copyable_content, can_toggle_raw) = match self.inspector_tab
-        {
-            InspectorTab::Changes => (
-                format!("工作区变更 ({})", self.changed_files.len()),
-                None,
-                None,
-                false,
-            ),
-            InspectorTab::Preview => match &self.preview {
-                Some(PreviewContent::Text {
-                    path,
-                    content,
-                    is_diff,
-                }) => (
-                    file_basename(path),
-                    Some(path.clone()),
-                    Some(content.clone()),
-                    !*is_diff && is_markdown_path(path),
+        let (header_title, header_path, has_copyable_content, can_toggle_raw) =
+            match self.inspector_tab {
+                InspectorTab::Changes => (
+                    format!("工作区变更 ({})", self.changed_files.len()),
+                    None,
+                    false,
+                    false,
                 ),
-                Some(PreviewContent::Image { path, .. }) => {
-                    (file_basename(path), Some(path.clone()), None, false)
-                }
-                _ => ("文件 / 图片预览".to_string(), None, None, false),
-            },
-        };
+                InspectorTab::Preview => match &self.preview {
+                    Some(PreviewContent::Text { path, is_diff, .. }) => (
+                        file_basename(path),
+                        Some(path.clone()),
+                        true,
+                        !*is_diff && is_markdown_path(path),
+                    ),
+                    Some(PreviewContent::Image { path, .. }) => {
+                        (file_basename(path), Some(path.clone()), false, false)
+                    }
+                    _ => ("文件 / 图片预览".to_string(), None, false, false),
+                },
+            };
         let is_preview_tab = self.inspector_tab == InspectorTab::Preview;
 
         layout
@@ -324,7 +320,7 @@ impl AioApp {
                                         .child(if self.preview_raw { "渲染" } else { "原文" }),
                                 )
                             })
-                            .when_some(copyable_content, |d, text_to_copy| {
+                            .when(has_copyable_content, |d| {
                                 d.child(
                                     div()
                                         .id("preview-copy-content")
@@ -343,13 +339,18 @@ impl AioApp {
                                         } else {
                                             c(TEXT_MUTED)
                                         })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.copy_text_with_feedback(
-                                                "preview-content",
-                                                text_to_copy.clone(),
-                                                Some("已复制文件内容"),
-                                                cx,
-                                            );
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if let Some(PreviewContent::Text { content, .. }) =
+                                                &this.preview
+                                            {
+                                                let text = content.clone();
+                                                this.copy_text_with_feedback(
+                                                    "preview-content",
+                                                    text,
+                                                    Some("已复制文件内容"),
+                                                    cx,
+                                                );
+                                            }
                                         }))
                                         .child(
                                             icon(

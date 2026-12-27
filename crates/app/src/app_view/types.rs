@@ -53,8 +53,8 @@ pub struct ReplyCacheKey {
 #[derive(Clone)]
 pub struct CachedReplyMeta {
     pub text_len: usize,
-    pub text_ptr: usize,
-    pub timeline_revision: u64,
+    pub text_ptr: std::cell::Cell<usize>,
+    pub timeline_revision: std::cell::Cell<u64>,
     pub text_hash: u64,
     pub inline_images: Vec<String>,
     /// True once non-streaming inline image path checks have all resolved (no in-flight probes).

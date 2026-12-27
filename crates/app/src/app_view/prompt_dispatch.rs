@@ -677,13 +677,36 @@ impl AioApp {
         if self.composer_history_for(slot).is_browsing() {
             return Vec::new();
         }
-        let draft = self.composer_input_for(slot).read(cx).value().to_string();
-        let Some(prefix) = draft
-            .trim_start()
-            .strip_prefix('/')
-            .filter(|rest| !rest.contains(char::is_whitespace))
-        else {
-            return Vec::new();
+        // Zero-copy fast path on Rope: skip allocation whenever draft doesn't start with `/<token>`.
+        let prefix = {
+            let rope = self.composer_input_for(slot).read(cx).text();
+            if rope.len() == 0 {
+                return Vec::new();
+            }
+            let mut found_slash = false;
+            let mut token = String::new();
+            for chunk in rope.chunks() {
+                for ch in chunk.chars() {
+                    if !found_slash {
+                        if ch.is_whitespace() {
+                            continue;
+                        }
+                        if ch == '/' {
+                            found_slash = true;
+                            continue;
+                        }
+                        return Vec::new();
+                    }
+                    if ch.is_whitespace() {
+                        return Vec::new();
+                    }
+                    token.push(ch);
+                }
+            }
+            if !found_slash {
+                return Vec::new();
+            }
+            token
         };
 
         let q = prefix.to_lowercase();
@@ -750,7 +773,12 @@ impl AioApp {
         if self.composer_history_for(slot).is_browsing() {
             return None;
         }
-        let draft = self.composer_input_for(slot).read(cx).value().to_string();
+        // Zero-copy fast path on Rope: skip materializing draft string when no `@` is present.
+        let rope = self.composer_input_for(slot).read(cx).text();
+        if rope.len() == 0 || !rope.chunks().any(|chunk| chunk.contains('@')) {
+            return None;
+        }
+        let draft = rope.to_string();
         let at_pos = draft.rfind('@')?;
         if at_pos > 0 {
             let prev = draft[..at_pos].chars().next_back()?;

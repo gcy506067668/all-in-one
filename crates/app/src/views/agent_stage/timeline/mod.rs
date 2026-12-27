@@ -228,6 +228,7 @@ pub(crate) struct TimelineBlockContext<'a> {
     pub slot: TimelineSlot,
     pub block_ix: usize,
     pub session_id: &'a str,
+    pub is_wiki_session: bool,
     pub timeline_revision: u64,
     pub cwd: &'a str,
     pub env: &'a aio_platform::ExecutionEnv,

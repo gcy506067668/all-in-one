@@ -587,23 +587,29 @@ pub fn resolve_wsl_symlinks_batch(
     let mut by_distro: std::collections::HashMap<String, Vec<(PathBuf, String)>> =
         std::collections::HashMap::new();
 
+    let mut uncached = Vec::new();
     {
         let cache = wsl_symlink_cache().lock().ok();
         for p in paths {
             if let Some(hit) = cache.as_ref().and_then(|c| c.get(p)) {
                 out.insert(p.clone(), hit.clone());
-                continue;
-            }
-            if std::fs::metadata(p).is_ok() {
-                out.insert(p.clone(), p.clone());
-                continue;
-            }
-            if let ExecutionEnv::Wsl { distro } = detect_wsl_env_from_host_path(p) {
-                let posix = map_host_to_wsl_path(&distro, &p.to_string_lossy());
-                by_distro.entry(distro).or_default().push((p.clone(), posix));
             } else {
-                out.insert(p.clone(), p.clone());
+                uncached.push(p);
             }
+        }
+    }
+
+    // Perform blocking filesystem metadata probes outside the global cache mutex.
+    for p in uncached {
+        if std::fs::metadata(p).is_ok() {
+            out.insert(p.clone(), p.clone());
+            continue;
+        }
+        if let ExecutionEnv::Wsl { distro } = detect_wsl_env_from_host_path(p) {
+            let posix = map_host_to_wsl_path(&distro, &p.to_string_lossy());
+            by_distro.entry(distro).or_default().push((p.clone(), posix));
+        } else {
+            out.insert(p.clone(), p.clone());
         }
     }
 

@@ -97,12 +97,16 @@ impl AioApp {
         let thought_label = option_label(&thought_options, &thought_raw, "原生强度");
 
         let input_entity = self.composer_input_for(slot);
-        let draft = input_entity.read(cx).value().to_string();
+        let has_text_draft = input_entity
+            .read(cx)
+            .text()
+            .chunks()
+            .any(|chunk| !chunk.trim().is_empty());
         let (is_wiki_domain, wiki_mode, wiki_raw_count) = match composer_ctx {
             ComposerContext::Standard => (false, None, 0),
             ComposerContext::Wiki { mode, raw_count } => (true, mode, raw_count),
         };
-        let has_draft = !draft.trim().is_empty()
+        let has_draft = has_text_draft
             || !self.pending_images_for(slot).is_empty()
             || !self.pending_code_refs_for(slot).is_empty()
             || !self.pending_vault_refs_for(slot).is_empty()

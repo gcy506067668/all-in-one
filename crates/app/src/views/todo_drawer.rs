@@ -1507,9 +1507,10 @@ impl AioApp {
                     ),
             );
 
-        let batch_preferred_pid = selected_ordered_ids
+        let batch_preferred_pid = items
             .iter()
-            .find_map(|id| self.service.get_todo(id).and_then(|t| t.project_id))
+            .find(|item| self.todo_drawer.selected_ids.contains(&item.id))
+            .and_then(|item| item.project_id.clone())
             .or_else(|| match &self.todo_drawer.scope {
                 TodoDrawerScope::Project(pid) => Some(pid.clone()),
                 _ => None,
@@ -1665,6 +1666,14 @@ impl AioApp {
                 .into_any_element()
         } else {
             let show_project_badge = matches!(self.todo_drawer.scope, TodoDrawerScope::All);
+            let project_names: std::collections::HashMap<&str, &str> = if show_project_badge {
+                projects
+                    .iter()
+                    .map(|p| (p.id.as_str(), p.name.as_str()))
+                    .collect()
+            } else {
+                std::collections::HashMap::new()
+            };
             div()
                 .id("todo-drawer-list")
                 .flex_1()
@@ -1676,7 +1685,14 @@ impl AioApp {
                 .gap_2()
                 .children(items.into_iter().map(|item| {
                     let is_selected = self.todo_drawer.selected_ids.contains(&item.id);
-                    self.render_todo_card(item, show_project_badge, batch_mode, is_selected, cx)
+                    let project_name = if show_project_badge {
+                        item.project_id
+                            .as_deref()
+                            .and_then(|pid| project_names.get(pid).copied())
+                    } else {
+                        None
+                    };
+                    self.render_todo_card(item, project_name, batch_mode, is_selected, cx)
                 }))
                 .into_any_element()
         };
@@ -1740,7 +1756,7 @@ impl AioApp {
     fn render_todo_card(
         &self,
         item: TodoItem,
-        show_project_badge: bool,
+        project_name: Option<&str>,
         batch_mode: bool,
         is_selected: bool,
         cx: &mut Context<Self>,
@@ -1758,14 +1774,7 @@ impl AioApp {
             TodoPriority::Medium => (ACCENT_AMBER_BG, ACCENT_AMBER, ACCENT_AMBER, "中优"),
             TodoPriority::Low => (BG_INPUT, TEXT_MUTED, TEXT_MUTED, "低优"),
         };
-        let proj_name = if show_project_badge {
-            item.project_id
-                .as_deref()
-                .and_then(|pid| self.service.get_project(pid))
-                .map(|p| p.name)
-        } else {
-            None
-        };
+        let proj_name = project_name.map(str::to_owned);
 
         let id_toggle = item.id.clone();
         let next_status = item.status.toggle_done();

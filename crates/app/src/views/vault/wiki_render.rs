@@ -725,7 +725,7 @@ impl VaultView {
     }
 
     fn render_wiki_center_stage(
-        &mut self,
+        &self,
         ai_open: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -738,8 +738,8 @@ impl VaultView {
             .overflow_hidden()
             .child(if self.capture_open {
                 self.render_wiki_capture_view(cx)
-            } else if let Some(doc) = self.active_doc.clone() {
-                self.render_wiki_document_view(&doc, ai_open, cx)
+            } else if let Some(doc) = self.active_doc.as_ref() {
+                self.render_wiki_document_view(doc, ai_open, cx)
             } else {
                 self.render_wiki_empty_stage(cx)
             })
@@ -1114,16 +1114,41 @@ impl VaultView {
                     ))
                     .into_any_element()
             } else {
-                let body_md = aio_workbench::extract_wiki_body_without_title(
-                    &doc.content,
-                    &doc.summary.title,
-                );
-                let rendered_md = aio_workbench::render_wiki_markdown_links(&body_md);
-                let tv_state = self.markdown_cache.get_or_update(
-                    &format!("wiki-md-{rel_path}"),
-                    &rendered_md,
-                    cx,
-                );
+                let tv_state = {
+                    use std::collections::hash_map::DefaultHasher;
+                    use std::hash::{Hash as _, Hasher as _};
+                    let mut h = DefaultHasher::new();
+                    doc.content.hash(&mut h);
+                    doc.summary.title.hash(&mut h);
+                    let content_hash = h.finish();
+                    let content_len = doc.content.len();
+
+                    let mut md_cache = self.rendered_wiki_md_cache.borrow_mut();
+                    let rendered_md = match md_cache.as_ref() {
+                        Some((p, len, hash, md))
+                            if p == &rel_path && *len == content_len && *hash == content_hash =>
+                        {
+                            md.as_str()
+                        }
+                        _ => {
+                            let body_md = aio_workbench::extract_wiki_body_without_title(
+                                &doc.content,
+                                &doc.summary.title,
+                            );
+                            let rendered = aio_workbench::render_wiki_markdown_links(&body_md);
+                            *md_cache = Some((rel_path.clone(), content_len, content_hash, rendered));
+                            md_cache
+                                .as_ref()
+                                .map(|(_, _, _, md)| md.as_str())
+                                .unwrap_or("")
+                        }
+                    };
+                    self.markdown_cache.get_or_update(
+                        &format!("wiki-md-{rel_path}"),
+                        rendered_md,
+                        cx,
+                    )
+                };
                 let weak_vault = cx.entity().downgrade();
                 let has_meta_row = !doc.summary.updated_at.trim().is_empty()
                     || !doc.summary.tags.is_empty()

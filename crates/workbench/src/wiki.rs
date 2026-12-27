@@ -1607,7 +1607,8 @@ fn collect_markdown_recursive(
 fn open_fts_conn(path: &Path) -> Result<Connection> {
     let conn = Connection::open(path)?;
     conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
+        "PRAGMA busy_timeout = 5000;
+         PRAGMA journal_mode = WAL;
          CREATE TABLE IF NOT EXISTS wiki_docs_meta (
              rel_path TEXT PRIMARY KEY,
              title TEXT NOT NULL,
@@ -1647,6 +1648,16 @@ fn sync_fts_index(
     }
 
     let current_paths: HashSet<&str> = rows.iter().map(|r| r.0.as_str()).collect();
+    let has_deletions = existing
+        .keys()
+        .any(|old_path| !current_paths.contains(old_path.as_str()));
+    let has_upserts = rows.iter().any(|(rel_path, _, _, _, mtime, byte_len)| {
+        existing.get(rel_path) != Some(&(*mtime, *byte_len))
+    });
+    if !has_deletions && !has_upserts {
+        return Ok(());
+    }
+
     let tx = conn.unchecked_transaction()?;
 
     for old_path in existing.keys() {

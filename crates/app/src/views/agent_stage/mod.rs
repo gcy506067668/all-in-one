@@ -352,6 +352,8 @@ impl AioApp {
                                     slot,
                                     block_ix: ix,
                                     session_id: &snap_ref.record.id,
+                                    is_wiki_session: snap_ref.record.project_id
+                                        == aio_workbench::WIKI_PROJECT_ID,
                                     timeline_revision: snap_ref.timeline_revision,
                                     cwd: &snap_ref.record.cwd,
                                     env: &env_for_list,

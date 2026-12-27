@@ -104,75 +104,98 @@ impl WorkbenchService {
             updated_at: now,
         };
 
-        {
-            let mut guard = self
-                .vault_entries
-                .write()
-                .map_err(|_| anyhow!("vault lock poisoned"))?;
-            if let Some(slot) = guard.iter_mut().find(|e| e.id == entry_id) {
+        self.mutate_vault_entries(|entries| {
+            if let Some(slot) = entries.iter_mut().find(|e| e.id == entry_id) {
                 *slot = record.clone();
             } else {
-                guard.push(record.clone());
+                entries.push(record.clone());
             }
-            self.repo.save_vault_entries(&guard)?;
-        }
+            Ok(())
+        })?;
         let _ = self.events_tx.send(WorkbenchEvent::VaultChanged);
         Ok(record)
     }
 
+    /// Serializes vault persistence while keeping `vault_entries` read/write locks off SQLite I/O,
+    /// and commits the updated snapshot to memory only after SQLite succeeds.
+    fn mutate_vault_entries<T>(
+        &self,
+        mutate: impl FnOnce(&mut Vec<VaultEntry>) -> Result<T>,
+    ) -> Result<T> {
+        let _persist_guard = self
+            .vault_persist_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut next = self
+            .vault_entries
+            .read()
+            .map_err(|_| anyhow!("vault lock poisoned"))?
+            .clone();
+        let output = mutate(&mut next)?;
+        self.repo.save_vault_entries(&next)?;
+        *self
+            .vault_entries
+            .write()
+            .map_err(|_| anyhow!("vault lock poisoned"))? = next;
+        Ok(output)
+    }
+
     pub fn delete_vault_entry(&self, entry_id: &str) -> Result<()> {
         self.vault_secrets.forget(entry_id)?;
-        {
-            let mut guard = self
-                .vault_entries
-                .write()
-                .map_err(|_| anyhow!("vault lock poisoned"))?;
-            guard.retain(|e| e.id != entry_id);
-            self.repo.save_vault_entries(&guard)?;
-        }
+        self.mutate_vault_entries(|entries| {
+            entries.retain(|e| e.id != entry_id);
+            Ok(())
+        })?;
         let _ = self.events_tx.send(WorkbenchEvent::VaultChanged);
         Ok(())
     }
 
     pub fn toggle_vault_pin(&self, entry_id: &str) -> Result<bool> {
-        let pinned = {
-            let mut guard = self
-                .vault_entries
-                .write()
-                .map_err(|_| anyhow!("vault lock poisoned"))?;
-            let Some(entry) = guard.iter_mut().find(|e| e.id == entry_id) else {
+        let pinned = self.mutate_vault_entries(|entries| {
+            let Some(entry) = entries.iter_mut().find(|e| e.id == entry_id) else {
                 bail!("知识库条目不存在");
             };
             entry.pinned = !entry.pinned;
             entry.updated_at = chrono::Utc::now().to_rfc3339();
-            let pinned = entry.pinned;
-            self.repo.save_vault_entries(&guard)?;
-            pinned
-        };
+            Ok(entry.pinned)
+        })?;
         let _ = self.events_tx.send(WorkbenchEvent::VaultChanged);
         Ok(pinned)
     }
 
     pub fn record_vault_use(&self, entry_id: &str) {
-        let Ok(mut guard) = self.vault_entries.write() else {
-            return;
-        };
-        if let Some(entry) = guard.iter_mut().find(|e| e.id == entry_id) {
+        let updated = self.mutate_vault_entries(|entries| {
+            let Some(entry) = entries.iter_mut().find(|e| e.id == entry_id) else {
+                return Ok(false);
+            };
             entry.use_count = entry.use_count.saturating_add(1);
             entry.last_used_at = Some(chrono::Utc::now().to_rfc3339());
-            let _ = self.repo.save_vault_entries(&guard);
-            drop(guard);
+            Ok(true)
+        });
+        if matches!(updated, Ok(true)) {
             let _ = self.events_tx.send(WorkbenchEvent::VaultChanged);
         }
     }
 
     /// Resolves the active local LLM Wiki directory (user-configured path or profile-isolated default).
     pub fn wiki_root(&self) -> PathBuf {
-        let prefs = self.load_ui_prefs();
-        if let Some(custom) = prefs.wiki_root.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            return PathBuf::from(custom);
+        if let Ok(cache) = self.wiki_root_cache.read()
+            && let Some(cached) = cache.as_ref()
+        {
+            return cached.clone();
         }
-        aio_platform::profile::app_data_dir().join("knowledge")
+        let prefs = self.load_ui_prefs();
+        let resolved = prefs
+            .wiki_root
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| aio_platform::profile::app_data_dir().join("knowledge"));
+        if let Ok(mut cache) = self.wiki_root_cache.write() {
+            *cache = Some(resolved.clone());
+        }
+        resolved
     }
 
     /// Updates the custom LLM Wiki root path (or resets to default when `None` / empty).
@@ -188,6 +211,9 @@ impl WorkbenchService {
         crate::wiki::ensure_wiki_layout(&resolved)?;
         prefs.wiki_root = cleaned;
         self.save_ui_prefs(&prefs);
+        if let Ok(mut cache) = self.wiki_root_cache.write() {
+            *cache = Some(resolved.clone());
+        }
         let _ = self.ensure_wiki_project();
         let _ = self.events_tx.send(WorkbenchEvent::VaultChanged);
         Ok(resolved)

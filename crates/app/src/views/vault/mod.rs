@@ -69,6 +69,9 @@ pub struct VaultView {
     pub(super) doc_dirty: bool,
     pub(super) confirm_delete_doc: Option<String>,
     pub(super) markdown_cache: crate::views::markdown::MarkdownTextViewCache,
+    /// Memoized `(rel_path, content_len, content_hash, rendered_md)` so reading-mode frames
+    /// don't re-run `extract_wiki_body_without_title` + `render_wiki_markdown_links` on every paint.
+    pub(super) rendered_wiki_md_cache: std::cell::RefCell<Option<(String, usize, u64, String)>>,
 
     // Quick Raw Capture (Inbox) composer state
     pub(super) capture_open: bool,
@@ -273,6 +276,7 @@ impl VaultView {
             doc_dirty: false,
             confirm_delete_doc: None,
             markdown_cache: crate::views::markdown::MarkdownTextViewCache::default(),
+            rendered_wiki_md_cache: std::cell::RefCell::new(None),
             capture_open: false,
             capture_title_input,
             capture_body_input,
