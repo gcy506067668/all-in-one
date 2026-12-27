@@ -145,6 +145,13 @@ impl AioApp {
             self.open_shortcuts_modal(window, cx);
             return true;
         }
+        if matches!(self.active_modal, Some(ActiveModal::AddProject))
+            && keystroke.key == "escape"
+            && self.project_browse_fs_op.is_some()
+        {
+            self.cancel_project_browse_fs_op(cx);
+            return true;
+        }
         if matches!(
             self.active_modal,
             Some(ActiveModal::Shortcuts | ActiveModal::ImagePreview { .. })

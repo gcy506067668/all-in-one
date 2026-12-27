@@ -2,11 +2,12 @@
 //! and the Code Workbench "Open Workspace" modal so path normalization, hidden-directory
 //! filtering, and repository classification stay in a single source of truth.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use aio_platform::ExecutionEnv;
 use aio_platform::worktree::{RepoKind, detect_repo_kind_local};
 use aio_workbench::is_image_path;
+use anyhow::{Context, Result, bail};
 
 /// A single subdirectory returned by [`list_subdirectories`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,6 +15,16 @@ pub struct DirEntry {
     pub name: String,
     pub env_path: String,
     pub host_path: PathBuf,
+    pub repo_kind: RepoKind,
+}
+
+/// A directory or file entry returned by [`list_directory_entries`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserEntry {
+    pub name: String,
+    pub env_path: String,
+    pub host_path: PathBuf,
+    pub is_dir: bool,
     pub repo_kind: RepoKind,
 }
 
@@ -93,6 +104,163 @@ pub fn list_subdirectories(
     dirs
 }
 
+/// Lists both subdirectories and files of `dir_path` inside `env`, sorted directories-first
+/// then case-insensitively by name.
+pub fn list_directory_entries(
+    env: &ExecutionEnv,
+    dir_path: &str,
+    include_hidden: bool,
+) -> Vec<BrowserEntry> {
+    let trimmed = dir_path.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let host_dir = resolve_input_host_path(env, trimmed);
+    let Ok(entries) = std::fs::read_dir(&host_dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let host_path = entry.path();
+        let is_dir = host_path.is_dir();
+        if !is_dir && !host_path.is_file() {
+            continue;
+        }
+        let Some(name) = host_path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if name == ".git" || (!include_hidden && name.starts_with('.')) {
+            continue;
+        }
+        let repo_kind = if is_dir {
+            detect_repo_kind_local(&host_path)
+        } else {
+            RepoKind::Plain
+        };
+        let env_path = env.to_env_path(&host_path);
+        out.push(BrowserEntry {
+            name: name.to_string(),
+            env_path,
+            host_path,
+            is_dir,
+            repo_kind,
+        });
+    }
+    out.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    out.truncate(300);
+    out
+}
+
+/// Validates a single directory or file name (rejecting path separators and traversal segments).
+pub fn validate_entry_name(raw: &str) -> Result<String> {
+    let name = raw.trim();
+    if name.is_empty() {
+        bail!("名称不能为空");
+    }
+    if name == "." || name == ".." {
+        bail!("不能使用 . 或 .. 作为名称");
+    }
+    if name.contains('/') || name.contains('\\') || name.contains('\0') {
+        bail!("名称不能包含路径分隔符");
+    }
+    Ok(name.to_owned())
+}
+
+/// Creates a new subdirectory or empty file inside `parent_dir` for `env`.
+pub fn create_entry(
+    env: &ExecutionEnv,
+    parent_dir: &str,
+    raw_name: &str,
+    is_dir: bool,
+) -> Result<String> {
+    let name = validate_entry_name(raw_name)?;
+    let parent_trimmed = parent_dir.trim();
+    if parent_trimmed.is_empty() {
+        bail!("当前目录路径为空");
+    }
+    let host_parent = resolve_input_host_path(env, parent_trimmed);
+    if !host_parent.is_dir() {
+        bail!("父目录不存在：{}", host_parent.display());
+    }
+    let target = host_parent.join(&name);
+    if target.exists() {
+        bail!("同名条目已存在：{name}");
+    }
+    if is_dir {
+        std::fs::create_dir(&target)
+            .with_context(|| format!("创建文件夹失败：{name}"))?;
+    } else {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+            .with_context(|| format!("创建文件失败：{name}"))?;
+    }
+    Ok(env.to_env_path(&target))
+}
+
+/// Renames a directory or file inside its existing parent directory for `env`.
+pub fn rename_entry(
+    env: &ExecutionEnv,
+    old_env_path: &str,
+    raw_new_name: &str,
+) -> Result<String> {
+    let new_name = validate_entry_name(raw_new_name)?;
+    let host_old = resolve_input_host_path(env, old_env_path.trim());
+    if !host_old.exists() {
+        bail!("目标不存在");
+    }
+    let parent = host_old
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .context("无法修改根目录")?;
+    let host_new = parent.join(&new_name);
+    if host_new == host_old {
+        return Ok(env.to_env_path(&host_old));
+    }
+    if host_new.exists() {
+        bail!("目标名称已存在：{new_name}");
+    }
+    std::fs::rename(&host_old, &host_new)
+        .with_context(|| format!("重命名失败：{new_name}"))?;
+    Ok(env.to_env_path(&host_new))
+}
+
+/// Deletes a file or directory (recursively) for `env`, refusing root or home directories.
+pub fn delete_entry(env: &ExecutionEnv, target_env_path: &str) -> Result<()> {
+    let host_target = resolve_input_host_path(env, target_env_path.trim());
+    if !host_target.exists() {
+        bail!("目标不存在");
+    }
+    if is_protected_root(&host_target) {
+        bail!("禁止删除系统根目录或主目录");
+    }
+    if host_target.is_dir() {
+        std::fs::remove_dir_all(&host_target)
+            .with_context(|| format!("删除目录失败：{}", host_target.display()))?;
+    } else {
+        std::fs::remove_file(&host_target)
+            .with_context(|| format!("删除文件失败：{}", host_target.display()))?;
+    }
+    Ok(())
+}
+
+fn is_protected_root(path: &Path) -> bool {
+    if path.parent().is_none() {
+        return true;
+    }
+    if let Some(home) = dirs::home_dir()
+        && path == home
+    {
+        return true;
+    }
+    false
+}
+
 /// Lists subdirectories and image files under a host-readable directory path.
 pub fn list_dirs_and_images(dir_path: &str) -> Vec<(String, String, bool)> {
     let trimmed = dir_path.trim();
@@ -148,6 +316,46 @@ mod tests {
         let with_hidden = list_subdirectories(&ExecutionEnv::Local, &root.to_string_lossy(), true);
         let names_hidden: Vec<_> = with_hidden.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(names_hidden, vec![".hidden", "Alpha", "zeta"]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lists_creates_renames_and_deletes_directories_and_files() {
+        let root = std::env::temp_dir().join(format!("aio-dir-crud-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root_str = root.to_string_lossy().into_owned();
+        let env = ExecutionEnv::Local;
+
+        // Validation rejects empty & path traversal names.
+        assert!(create_entry(&env, &root_str, "", true).is_err());
+        assert!(create_entry(&env, &root_str, "../escape", true).is_err());
+        assert!(create_entry(&env, &root_str, "a/b", false).is_err());
+
+        // Create folder and file.
+        let dir_path = create_entry(&env, &root_str, "docs", true).unwrap();
+        let file_path = create_entry(&env, &root_str, "README.md", false).unwrap();
+        assert!(create_entry(&env, &root_str, "docs", true).is_err());
+
+        // Directories sort before files.
+        let listed = list_directory_entries(&env, &root_str, false);
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].name, "docs");
+        assert!(listed[0].is_dir);
+        assert_eq!(listed[1].name, "README.md");
+        assert!(!listed[1].is_dir);
+
+        // Rename both.
+        let dir_renamed = rename_entry(&env, &dir_path, "notes").unwrap();
+        let file_renamed = rename_entry(&env, &file_path, "CHANGELOG.md").unwrap();
+        assert!(Path::new(&dir_renamed).is_dir());
+        assert!(Path::new(&file_renamed).is_file());
+
+        // Nested file inside renamed dir is deleted cleanly with dir.
+        let _ = create_entry(&env, &dir_renamed, "inner.txt", false).unwrap();
+        delete_entry(&env, &dir_renamed).unwrap();
+        delete_entry(&env, &file_renamed).unwrap();
+        assert!(list_directory_entries(&env, &root_str, false).is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -9,16 +9,18 @@ use gpui_component::button::ButtonVariants as _;
 use super::{
     field_label, field_label_with_error, form_input, inline_error, modal_footer, modal_shell,
 };
-use crate::app_view::{AioApp, ModalErrorField};
+use crate::app_view::{AioApp, ModalErrorField, ProjectBrowserFsOp};
 use crate::theme::{
-    ACCENT_AMBER, ACCENT_BLUE, ACCENT_RED, BG_CANVAS, BG_CHROME, BG_HOVER, BG_PANEL, BORDER_STRONG,
-    BORDER_SUBTLE, IconName, ModalSize, RADIUS_LG, RADIUS_MD, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_SECONDARY, action_button, c, compact_button, icon, primary_button, text_caption,
-    text_micro, text_ui, tip,
+    ACCENT_AMBER, ACCENT_BLUE, ACCENT_RED, ACCENT_RED_BG, ACCENT_RED_TEXT, BG_CANVAS, BG_CHROME,
+    BG_HOVER, BG_INPUT, BG_PANEL, BORDER_STRONG, BORDER_SUBTLE, IconName, ModalSize, RADIUS_LG,
+    RADIUS_MD, RADIUS_SM, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, action_button, c,
+    compact_button, compact_danger_button, compact_primary_button, icon, primary_button,
+    text_caption, text_micro, text_ui, tip,
 };
 use crate::ui::{
     BadgeTone, badge, icon_action_trigger, icon_badge_box, path_picker_nav_capsule,
-    segmented_item, segmented_track, surface_card,
+    segmented_item, segmented_track, surface_card, toolbar_group, toolbar_group_divider,
+    toolbar_group_item,
 };
 
 impl AioApp {
@@ -157,63 +159,276 @@ impl AioApp {
                                                 )
                                             }),
                                     )
-                                    .child(path_picker_nav_capsule(
-                                        "browse",
-                                        cx.listener(|this, _, window, cx| {
-                                            this.browse_parent_dir(window, cx);
-                                        }),
-                                        cx.listener(|this, _, window, cx| {
-                                            this.browse_home_dir(window, cx);
-                                        }),
-                                        Some(crate::ui::PathPickerHiddenToggle {
-                                            show_hidden: self.show_hidden_dirs,
-                                            hide_tip: "隐藏 . 开头目录",
-                                            show_tip: "显示隐藏目录",
-                                            on_toggle: Box::new(cx.listener(|this, _, _, cx| {
-                                                this.show_hidden_dirs = !this.show_hidden_dirs;
-                                                this.refresh_project_browse_entries(cx);
-                                                cx.notify();
-                                            })),
-                                        }),
-                                    )),
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child({
+                                                let creating_dir = matches!(
+                                                    self.project_browse_fs_op,
+                                                    Some(ProjectBrowserFsOp::Create {
+                                                        is_dir: true
+                                                    })
+                                                );
+                                                let creating_file = matches!(
+                                                    self.project_browse_fs_op,
+                                                    Some(ProjectBrowserFsOp::Create {
+                                                        is_dir: false
+                                                    })
+                                                );
+                                                toolbar_group()
+                                                    .h(px(26.0))
+                                                    .child(
+                                                        toolbar_group_item(
+                                                            "browse-new-dir",
+                                                            creating_dir,
+                                                        )
+                                                        .w(px(24.0))
+                                                        .h(px(20.0))
+                                                        .tooltip(tip("在当前目录新建文件夹"))
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.start_project_browse_create(
+                                                                    true, window, cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child(icon(IconName::FolderPlus, 13.0)),
+                                                    )
+                                                    .child(toolbar_group_divider())
+                                                    .child(
+                                                        toolbar_group_item(
+                                                            "browse-new-file",
+                                                            creating_file,
+                                                        )
+                                                        .w(px(24.0))
+                                                        .h(px(20.0))
+                                                        .tooltip(tip("在当前目录新建文件"))
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.start_project_browse_create(
+                                                                    false, window, cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child(icon(IconName::FilePlus, 13.0)),
+                                                    )
+                                            })
+                                            .child(path_picker_nav_capsule(
+                                                "browse",
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.browse_parent_dir(window, cx);
+                                                }),
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.browse_home_dir(window, cx);
+                                                }),
+                                                Some(crate::ui::PathPickerHiddenToggle {
+                                                    show_hidden: self.show_hidden_dirs,
+                                                    hide_tip: "隐藏 . 开头条目",
+                                                    show_tip: "显示隐藏条目",
+                                                    on_toggle: Box::new(cx.listener(
+                                                        |this, _, _, cx| {
+                                                            this.show_hidden_dirs =
+                                                                !this.show_hidden_dirs;
+                                                            this.refresh_project_browse_entries(cx);
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                                }),
+                                            )),
+                                    ),
                             )
                             .child(form_input(&self.project_path_input, path_err.is_some())),
                     )
                     .child(
-                        // Lifted surface_card directory picker with concentric scrollable rows
-                        surface_card().h(px(268.0)).child(
-                            div()
-                                .id("folder-browser-scroll")
-                                .flex_1()
-                                .min_h_0()
-                                .overflow_y_scroll()
-                                .p_1p5()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .when(subdirs.is_empty(), |d| {
-                                    d.child(
+                        // Lifted surface_card directory & file manager with inline create/rename/delete
+                        surface_card()
+                            .h(px(268.0))
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .when_some(self.project_browse_fs_op.clone(), |card, op| {
+                                card.child(match op {
+                                    ProjectBrowserFsOp::Create { is_dir }
+                                    | ProjectBrowserFsOp::Rename { is_dir, .. } => {
+                                        let is_create = matches!(
+                                            self.project_browse_fs_op,
+                                            Some(ProjectBrowserFsOp::Create { .. })
+                                        );
+                                        let label = if is_create {
+                                            if is_dir { "新建文件夹" } else { "新建文件" }
+                                        } else {
+                                            "重命名"
+                                        };
+                                        let op_icon = if is_create {
+                                            if is_dir {
+                                                IconName::FolderPlus
+                                            } else {
+                                                IconName::FilePlus
+                                            }
+                                        } else {
+                                            IconName::Pencil
+                                        };
                                         div()
-                                            .flex_1()
-                                            .h(px(240.0))
+                                            .px_2p5()
+                                            .py_1p5()
+                                            .bg(c(BG_PANEL))
+                                            .border_b_1()
+                                            .border_color(c(BORDER_SUBTLE))
+                                            .flex_shrink_0()
                                             .flex()
                                             .items_center()
-                                            .justify_center()
-                                            .text_size(text_caption())
-                                            .text_color(c(TEXT_MUTED))
-                                            .child(if self.project_browse_loading {
-                                                "正在读取目录…"
-                                            } else {
-                                                "当前路径下无可进入的子目录"
-                                            }),
-                                    )
+                                            .gap_2()
+                                            .child(
+                                                icon(op_icon, 13.5)
+                                                    .flex_shrink_0()
+                                                    .text_color(c(ACCENT_BLUE)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .h(px(26.0))
+                                                    .px_2()
+                                                    .rounded(px(RADIUS_SM))
+                                                    .bg(c(BG_INPUT))
+                                                    .border_1()
+                                                    .border_color(c(ACCENT_BLUE))
+                                                    .flex()
+                                                    .items_center()
+                                                    .child(
+                                                        gpui_component::input::Input::new(
+                                                            &self.project_fs_input,
+                                                        )
+                                                        .appearance(false)
+                                                        .bordered(false)
+                                                        .h(px(24.0))
+                                                        .px_0()
+                                                        .text_size(text_caption()),
+                                                    ),
+                                            )
+                                            .child(
+                                                compact_primary_button("browse-fs-confirm")
+                                                    .h(px(26.0))
+                                                    .px_2p5()
+                                                    .label(label)
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.confirm_project_browse_fs_op(
+                                                                window, cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                compact_button("browse-fs-cancel")
+                                                    .h(px(26.0))
+                                                    .px_2()
+                                                    .label("取消")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.cancel_project_browse_fs_op(cx);
+                                                    })),
+                                            )
+                                    }
+                                    ProjectBrowserFsOp::ConfirmDelete { name, is_dir, .. } => {
+                                        let kind_zh = if is_dir { "文件夹" } else { "文件" };
+                                        div()
+                                            .px_2p5()
+                                            .py_1p5()
+                                            .bg(c(ACCENT_RED_BG))
+                                            .border_b_1()
+                                            .border_color(c(ACCENT_RED))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_size(text_caption())
+                                                    .text_color(c(ACCENT_RED_TEXT))
+                                                    .child(format!(
+                                                        "确认永久删除{kind_zh}「{name}」？"
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        compact_button("browse-del-cancel")
+                                                            .h(px(26.0))
+                                                            .px_2()
+                                                            .label("取消")
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.cancel_project_browse_fs_op(
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        compact_danger_button("browse-del-confirm")
+                                                            .h(px(26.0))
+                                                            .px_2p5()
+                                                            .label("确认删除")
+                                                            .on_click(cx.listener(
+                                                                |this, _, window, cx| {
+                                                                    this.confirm_project_browse_fs_op(
+                                                                        window, cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    ),
+                                            )
+                                    }
                                 })
-                                .children(subdirs.into_iter().enumerate().map(
-                                    |(i, (name, full_path, repo_kind))| {
-                                        let is_single = matches!(repo_kind, RepoKind::SingleGit);
-                                        let multi_count = match &repo_kind {
-                                            RepoKind::MultiRepo(list) => Some(list.len()),
-                                            _ => None,
+                            })
+                            .child(
+                                div()
+                                    .id("folder-browser-scroll")
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .p_1p5()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .when(subdirs.is_empty(), |d| {
+                                        d.child(
+                                            div()
+                                                .flex_1()
+                                                .h(px(210.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(text_caption())
+                                                .text_color(c(TEXT_MUTED))
+                                                .child(if self.project_browse_loading {
+                                                    "正在读取目录…"
+                                                } else {
+                                                    "当前目录为空，可点击右上角新建文件夹或文件"
+                                                }),
+                                        )
+                                    })
+                                    .children(subdirs.into_iter().enumerate().map(|(i, entry)| {
+                                        let is_dir = entry.is_dir;
+                                        let is_single =
+                                            is_dir && matches!(entry.repo_kind, RepoKind::SingleGit);
+                                        let multi_count = if is_dir {
+                                            match &entry.repo_kind {
+                                                RepoKind::MultiRepo(list) => Some(list.len()),
+                                                _ => None,
+                                            }
+                                        } else {
+                                            None
                                         };
                                         let is_git_like = is_single || multi_count.is_some();
                                         let icon_col = if is_single {
@@ -223,20 +438,34 @@ impl AioApp {
                                         } else {
                                             TEXT_MUTED
                                         };
+                                        let row_group = SharedString::from(format!("dir-row-{i}"));
+                                        let nav_path = entry.env_path.clone();
+                                        let ren_path = entry.env_path.clone();
+                                        let ren_name = entry.name.clone();
+                                        let del_path = entry.env_path.clone();
+                                        let del_name = entry.name.clone();
+
                                         div()
                                             .id(SharedString::from(format!("dir-entry-{i}")))
+                                            .group(row_group.clone())
                                             .h(px(30.0))
                                             .px_2p5()
                                             .rounded(px(RADIUS_MD))
-                                            .cursor_pointer()
+                                            .when(is_dir, |r| r.cursor_pointer())
                                             .hover(|s| s.bg(c(BG_HOVER)))
                                             .flex()
                                             .items_center()
                                             .justify_between()
                                             .gap_2()
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.set_browse_dir(full_path.clone(), window, cx);
-                                            }))
+                                            .when(is_dir, |r| {
+                                                r.on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.set_browse_dir(
+                                                        nav_path.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }))
+                                            })
                                             .child(
                                                 div()
                                                     .flex_1()
@@ -246,7 +475,9 @@ impl AioApp {
                                                     .gap_2()
                                                     .child(
                                                         icon(
-                                                            if is_git_like {
+                                                            if !is_dir {
+                                                                IconName::File
+                                                            } else if is_git_like {
                                                                 IconName::FolderGit2
                                                             } else {
                                                                 IconName::Folder
@@ -261,32 +492,134 @@ impl AioApp {
                                                             .min_w_0()
                                                             .truncate()
                                                             .text_size(text_caption())
-                                                            .text_color(c(TEXT_PRIMARY))
-                                                            .child(name),
+                                                            .text_color(c(if is_dir {
+                                                                TEXT_PRIMARY
+                                                            } else {
+                                                                TEXT_SECONDARY
+                                                            }))
+                                                            .child(entry.name),
                                                     ),
                                             )
-                                            .when(is_single, |d| {
-                                                d.child(
-                                                    badge("Git", BadgeTone::Blue)
-                                                        .h(px(20.0))
-                                                        .px_2()
-                                                        .text_size(text_micro()),
-                                                )
-                                            })
-                                            .when_some(multi_count, |d, count| {
-                                                d.child(
-                                                    badge(
-                                                        format!("多仓 · {count}"),
-                                                        BadgeTone::Amber,
-                                                    )
-                                                    .h(px(20.0))
-                                                    .px_2()
-                                                    .text_size(text_micro()),
-                                                )
-                                            })
-                                    },
-                                )),
-                        ),
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .when(is_single, |d| {
+                                                        d.child(
+                                                            badge("Git", BadgeTone::Blue)
+                                                                .h(px(20.0))
+                                                                .px_2()
+                                                                .text_size(text_micro()),
+                                                        )
+                                                    })
+                                                    .when_some(multi_count, |d, count| {
+                                                        d.child(
+                                                            badge(
+                                                                format!("多仓 · {count}"),
+                                                                BadgeTone::Amber,
+                                                            )
+                                                            .h(px(20.0))
+                                                            .px_2()
+                                                            .text_size(text_micro()),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_0p5()
+                                                            .opacity(0.0)
+                                                            .group_hover(row_group, |s| {
+                                                                s.opacity(1.0)
+                                                            })
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                |_, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                },
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .id(SharedString::from(
+                                                                        format!("dir-ren-{i}"),
+                                                                    ))
+                                                                    .w(px(22.0))
+                                                                    .h(px(22.0))
+                                                                    .rounded(px(RADIUS_SM))
+                                                                    .cursor_pointer()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .text_color(c(TEXT_MUTED))
+                                                                    .hover(|s| {
+                                                                        s.bg(c(BG_PANEL))
+                                                                            .text_color(c(
+                                                                                TEXT_PRIMARY,
+                                                                            ))
+                                                                    })
+                                                                    .tooltip(tip("重命名"))
+                                                                    .on_click(cx.listener(
+                                                                        move |this,
+                                                                              _,
+                                                                              window,
+                                                                              cx| {
+                                                                            cx.stop_propagation();
+                                                                            this.start_project_browse_rename(
+                                                                                ren_path.clone(),
+                                                                                ren_name.clone(),
+                                                                                is_dir,
+                                                                                window,
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    ))
+                                                                    .child(icon(
+                                                                        IconName::Pencil,
+                                                                        12.0,
+                                                                    )),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .id(SharedString::from(
+                                                                        format!("dir-del-{i}"),
+                                                                    ))
+                                                                    .w(px(22.0))
+                                                                    .h(px(22.0))
+                                                                    .rounded(px(RADIUS_SM))
+                                                                    .cursor_pointer()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .text_color(c(TEXT_MUTED))
+                                                                    .hover(|s| {
+                                                                        s.bg(c(ACCENT_RED_BG))
+                                                                            .text_color(c(
+                                                                                ACCENT_RED,
+                                                                            ))
+                                                                    })
+                                                                    .tooltip(tip("删除"))
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            cx.stop_propagation();
+                                                                            this.start_project_browse_delete(
+                                                                                del_path.clone(),
+                                                                                del_name.clone(),
+                                                                                is_dir,
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    ))
+                                                                    .child(icon(
+                                                                        IconName::Trash,
+                                                                        12.0,
+                                                                    )),
+                                                            ),
+                                                    ),
+                                            )
+                                    })),
+                            ),
                     ),
             )
             .child(
