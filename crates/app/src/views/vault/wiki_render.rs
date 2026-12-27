@@ -1038,13 +1038,14 @@ impl VaultView {
                                     )
                                 } else {
                                     row.child(
-                                        icon_action_trigger("wiki-del-doc-btn", false)
-                                            .tooltip(tip("删除此文档"))
+                                        compact_button("wiki-del-doc-btn")
+                                            .icon(IconName::Trash)
+                                            .label("删除")
+                                            .tooltip("删除此文档")
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.confirm_delete_doc = Some(del_path.clone());
                                                 cx.notify();
-                                            }))
-                                            .child(icon(IconName::Trash, 14.0)),
+                                            })),
                                     )
                                 }
                             })
