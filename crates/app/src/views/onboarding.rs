@@ -131,19 +131,6 @@ impl OnboardingState {
 }
 
 impl AioApp {
-    /// Opens the full-screen Agent onboarding / CLI installer wizard on demand (from the empty
-    /// workbench, Settings → 智能体, or Command Palette) and refreshes CLI detection for `env`.
-    pub fn open_onboarding(&mut self, env: Option<ExecutionEnv>, cx: &mut Context<Self>) {
-        let target_env = env.unwrap_or_else(|| self.onboarding.env.clone());
-        self.active_modal = None;
-        self.modal_error = None;
-        self.onboarding.env = target_env.clone();
-        self.onboarding.login_terminal_kind = None;
-        self.onboarding.visible = true;
-        self.probe_onboarding_env(target_env, cx);
-        cx.notify();
-    }
-
     /// Switches target installation environment (Local / WSL distro) inside onboarding and re-probes.
     pub fn select_onboarding_env(&mut self, env: ExecutionEnv, cx: &mut Context<Self>) {
         if self.onboarding.env == env {
@@ -187,12 +174,8 @@ impl AioApp {
                 }
                 app.onboarding.probing = false;
                 let mut needs_auth_check = Vec::new();
-                let mut any_installed_in_env = false;
                 for probe in results {
                     let kind = probe.kind;
-                    if probe.installed {
-                        any_installed_in_env = true;
-                    }
                     let cached_signed_in = app
                         .service
                         .agent_report_for_env(kind, &env)
@@ -205,11 +188,6 @@ impl AioApp {
                             needs_auth_check.push(kind);
                         }
                     }
-                }
-                if any_installed_in_env {
-                    app.startup_any_agent_installed = Some(true);
-                } else if env == ExecutionEnv::Local && app.wsl_distros.is_empty() {
-                    app.startup_any_agent_installed = Some(false);
                 }
                 for kind in needs_auth_check {
                     app.check_onboarding_agent_auth(kind, env.clone(), true, cx);
@@ -316,7 +294,6 @@ impl AioApp {
         cx: &mut Context<Self>,
     ) {
         let mut settings = self.service.agent_settings();
-        self.startup_any_agent_installed = Some(true);
         if let Some(cfg) = settings.agents.get_mut(&kind) {
             cfg.enabled = true;
             // Only record explicit path if auto-discovery wouldn't find it, or clear stale override.
@@ -451,7 +428,6 @@ impl AioApp {
 
         // Ensure at least one installed agent is enabled and set as default if available.
         let mut settings = self.service.agent_settings();
-        self.startup_any_agent_installed = Some(true);
         let mut changed = false;
         let mut first_installed = None;
         for kind in AgentKind::ALL {
@@ -503,8 +479,15 @@ impl AioApp {
             })
             .count();
         let any_installed = installed_count > 0;
-        let any_signed_in = ready_count > 0;
         let any_installing = self.onboarding.any_installing();
+        let any_checking_auth = AgentKind::ALL
+            .into_iter()
+            .any(|k| self.onboarding.card(k).checking_auth);
+        let installed_names: Vec<&'static str> = AgentKind::ALL
+            .into_iter()
+            .filter(|k| self.onboarding.card(*k).phase == InstallPhase::Installed)
+            .map(AgentKind::name)
+            .collect();
 
         let env_options: Vec<(ExecutionEnv, String)> = {
             let mut opts = vec![(ExecutionEnv::Local, "本机".to_owned())];
@@ -655,7 +638,16 @@ impl AioApp {
                         div()
                             .text_size(crate::theme::text_caption())
                             .text_color(c(TEXT_MUTED))
-                            .child("安装任意一个即可开始，后续随时可扩展"),
+                            .child(if self.onboarding.probing {
+                                "正在检测当前环境已安装的智能体 CLI…".to_owned()
+                            } else if any_installed {
+                                format!(
+                                    "已检测到 {}，确认后点击下一步进入工作台，后续可在「设置 → 智能体」中管理",
+                                    installed_names.join("、")
+                                )
+                            } else {
+                                "未检测到可用智能体，可立即一键安装，后续也可在「设置 → 智能体」中安装".to_owned()
+                            }),
                     ),
             )
             .child(
@@ -740,7 +732,16 @@ impl AioApp {
                 )
             }));
 
-        let footer_status = if ready_count > 0 {
+        let footer_status = if self.onboarding.probing {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_size(crate::theme::text_caption())
+                .text_color(c(TEXT_MUTED))
+                .child(div().size(px(6.0)).rounded_full().bg(c(ACCENT_BLUE)))
+                .child("正在检测本机智能体环境…")
+        } else if ready_count > 0 {
             div()
                 .flex()
                 .items_center()
@@ -748,21 +749,31 @@ impl AioApp {
                 .text_size(crate::theme::text_caption())
                 .text_color(c(TEXT_SECONDARY))
                 .child(div().size(px(6.0)).rounded_full().bg(c(ACCENT_GREEN)))
-                .child(format!("已就绪 {ready_count} / {} 个智能体", AgentKind::ALL.len()))
+                .child(format!(
+                    "已检测到 {} 已就绪，可直接进入工作台",
+                    installed_names.join("、")
+                ))
         } else if installed_count > 0 {
             div()
                 .flex()
                 .items_center()
                 .gap_2()
                 .text_size(crate::theme::text_caption())
-                .text_color(c(TEXT_MUTED))
+                .text_color(c(TEXT_SECONDARY))
                 .child(div().size(px(6.0)).rounded_full().bg(c(ACCENT_AMBER)))
-                .child(format!("已安装 {installed_count} 个，建议完成登录"))
+                .child(if any_checking_auth {
+                    format!("已检测到 {}，正在确认登录状态…", installed_names.join("、"))
+                } else {
+                    format!(
+                        "已检测到 {}，可先登录或直接进入工作台",
+                        installed_names.join("、")
+                    )
+                })
         } else {
             div()
                 .text_size(crate::theme::text_caption())
                 .text_color(c(TEXT_MUTED))
-                .child("点击右侧安装按钮一键部署官方 CLI")
+                .child("点击上方「安装」一键部署官方 CLI，后续也可在设置中安装")
         };
 
         let stage_footer = div()
@@ -786,10 +797,10 @@ impl AioApp {
                         d.child(
                             action_button("onboarding-skip")
                                 .ghost()
-                                .label(if self.onboarding_completed {
-                                    "返回工作台"
+                                .label(if self.onboarding.probing {
+                                    "跳过，进入工作台"
                                 } else {
-                                    "暂不安装，直接进入"
+                                    "暂不安装，进入工作台"
                                 })
                                 .disabled(any_installing)
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -797,18 +808,7 @@ impl AioApp {
                                 })),
                         )
                     })
-                    .when(any_installed && !any_signed_in, |d| {
-                        d.child(
-                            action_button("onboarding-enter-later")
-                                .secondary()
-                                .label("稍后登录，直接进入")
-                                .disabled(any_installing)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.finish_onboarding(cx);
-                                })),
-                        )
-                    })
-                    .when(any_signed_in, |d| {
+                    .when(any_installed, |d| {
                         d.child(
                             div()
                                 .id("onboarding-start")
@@ -829,7 +829,7 @@ impl AioApp {
                                         this.finish_onboarding(cx);
                                     }))
                                 })
-                                .child("进入工作台")
+                                .child("下一步，进入工作台")
                                 .child(
                                     icon(IconName::ArrowRight, 13.5).text_color(c(CTA_FG)),
                                 ),

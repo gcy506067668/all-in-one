@@ -161,14 +161,15 @@ pub fn format_login_command(
 }
 
 /// Decides whether the first-run onboarding screen should automatically appear.
-/// Only shown on a fresh workspace when the user has not completed/skipped onboarding yet
-/// AND no supported Agent CLI is detected in the probed environments.
+/// Shown exclusively on a user's first visit (`!onboarding_completed && !has_existing_projects`),
+/// regardless of whether an Agent CLI is already installed — when installed, onboarding confirms
+/// detected Agents before proceeding into the workbench; when missing, it guides installation.
+/// Subsequent CLI installation and management happen in Settings.
 pub fn should_auto_show_onboarding(
     onboarding_completed: bool,
     has_existing_projects: bool,
-    any_agent_installed: bool,
 ) -> bool {
-    !onboarding_completed && !has_existing_projects && !any_agent_installed
+    !onboarding_completed && !has_existing_projects
 }
 
 /// Strips ANSI CSI/OSC escape sequences and trailing carriage returns from installer output
@@ -421,11 +422,11 @@ mod tests {
     }
 
     #[test]
-    fn onboarding_trigger_only_fires_for_fresh_uninstalled_users() {
-        assert!(should_auto_show_onboarding(false, false, false));
-        assert!(!should_auto_show_onboarding(true, false, false));
-        assert!(!should_auto_show_onboarding(false, true, false));
-        assert!(!should_auto_show_onboarding(false, false, true));
+    fn onboarding_trigger_only_fires_on_first_visit() {
+        assert!(should_auto_show_onboarding(false, false));
+        assert!(!should_auto_show_onboarding(true, false));
+        assert!(!should_auto_show_onboarding(false, true));
+        assert!(!should_auto_show_onboarding(true, true));
     }
 
     #[test]

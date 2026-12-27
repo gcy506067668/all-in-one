@@ -140,7 +140,6 @@ enum PaletteAction {
     OpenMcp,
     OpenShortcuts,
     OpenSettings,
-    OpenOnboarding,
     SelectSession { session_id: String, project_id: String },
     SelectProject { project_id: String },
     ConnectHost(Host),
@@ -422,9 +421,6 @@ impl AioApp {
             PaletteAction::OpenSettings => {
                 self.open_settings(window, cx);
             }
-            PaletteAction::OpenOnboarding => {
-                self.open_onboarding(None, cx);
-            }
             PaletteAction::SelectSession {
                 session_id,
                 project_id,
@@ -654,15 +650,6 @@ impl AioApp {
                 shortcut: None,
                 keywords: "settings preferences config agent 设置 配置",
                 action: PaletteAction::OpenSettings,
-            },
-            ActionDef {
-                id: "act-onboarding",
-                icon: IconName::Sparkles,
-                title: "智能体安装引导",
-                subtitle: Some("一键检测、安装并登录 Agy / Codex CLI"),
-                shortcut: None,
-                keywords: "onboarding setup wizard install cli agy codex 引导 安装 向导",
-                action: PaletteAction::OpenOnboarding,
             },
         ];
         if self.domain != DomainTab::Terminal {

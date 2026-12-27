@@ -550,7 +550,6 @@ impl AioApp {
                     ),
             );
 
-        let open_env = env.clone();
         div()
             .w_full()
             .max_w(px(780.))
@@ -573,38 +572,24 @@ impl AioApp {
                             .text_color(c(TEXT_PRIMARY))
                             .child("智能体"),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .when(env_options.len() > 1, |d| {
-                                d.child(crate::ui::segmented_track().children(
-                                    env_options.into_iter().map(|(opt_env, opt_label)| {
-                                        let active = opt_env == env;
-                                        crate::ui::segmented_item(
-                                            SharedString::from(format!(
-                                                "settings-env-{}",
-                                                opt_env.label()
-                                            )),
-                                            active,
-                                        )
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.select_settings_env(opt_env.clone(), window, cx);
-                                        }))
-                                        .child(opt_label)
-                                    }),
-                                ))
-                            })
-                            .child(
-                                compact_button("settings-open-onboarding")
-                                    .icon(IconName::Sparkles)
-                                    .label("安装引导")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.open_onboarding(Some(open_env.clone()), cx);
-                                    })),
-                            ),
-                    ),
+                    .when(env_options.len() > 1, |d| {
+                        d.child(crate::ui::segmented_track().children(
+                            env_options.into_iter().map(|(opt_env, opt_label)| {
+                                let active = opt_env == env;
+                                crate::ui::segmented_item(
+                                    SharedString::from(format!(
+                                        "settings-env-{}",
+                                        opt_env.label()
+                                    )),
+                                    active,
+                                )
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.select_settings_env(opt_env.clone(), window, cx);
+                                }))
+                                .child(opt_label)
+                            }),
+                        ))
+                    }),
             )
             .child(provider_cards)
             .when_some(
