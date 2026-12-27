@@ -113,17 +113,26 @@ impl TodoDrawerState {
                 cx.notify();
             }
         });
-        let title_sub = cx.subscribe(&editor_title_input, |this, _, ev: &InputEvent, cx| {
-            if matches!(ev, InputEvent::Change)
-                && this
-                    .modal_error
-                    .as_ref()
-                    .is_some_and(|e| e.field == ModalErrorField::TodoTitle)
-            {
-                this.modal_error = None;
-                cx.notify();
-            }
-        });
+        let title_sub = cx.subscribe_in(
+            &editor_title_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => {
+                    if this
+                        .modal_error
+                        .as_ref()
+                        .is_some_and(|e| e.field == ModalErrorField::TodoTitle)
+                    {
+                        this.modal_error = None;
+                        cx.notify();
+                    }
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.confirm_todo_editor(window, cx);
+                }
+                _ => {}
+            },
+        );
         Self {
             open: false,
             scope: TodoDrawerScope::All,
@@ -638,10 +647,7 @@ impl AioApp {
 
         self.close_modal(cx);
         self.todo_drawer.clear_batch_selection();
-        if self.domain == DomainTab::Ssh {
-            self.hosts.update(cx, |v, _| v.on_leave_domain());
-        }
-        self.domain = DomainTab::Agent;
+        self.transition_domain_to(DomainTab::Agent, cx);
         if !is_internal_project_id(&rec.project_id) {
             self.selected_project_id = Some(rec.project_id.clone());
             self.expanded_projects.insert(rec.project_id.clone());
@@ -771,10 +777,7 @@ impl AioApp {
                                 },
                             );
                         }
-                        if app.domain == DomainTab::Ssh {
-                            app.hosts.update(cx, |v, _| v.on_leave_domain());
-                        }
-                        app.domain = DomainTab::Agent;
+                        app.transition_domain_to(DomainTab::Agent, cx);
                         app.selected_project_id = Some(project_id.clone());
                         app.expanded_projects.insert(project_id);
                         app.close_terminal_dock(cx);

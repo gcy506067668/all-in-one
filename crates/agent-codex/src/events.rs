@@ -8,9 +8,9 @@ use crate::rpc::Rpc;
 
 #[derive(Default)]
 pub struct Stream {
-    pub thread: Option<String>,
+    thread: Option<String>,
     turn: Option<String>,
-    pub starting: bool,
+    starting: bool,
     compacting: bool,
     cancel_requested: bool,
     streamed: HashSet<String>,
@@ -21,6 +21,18 @@ pub struct Stream {
 }
 
 impl Stream {
+    pub fn set_thread(&mut self, thread_id: String) {
+        self.thread = Some(thread_id);
+    }
+
+    pub fn begin_turn(&mut self) {
+        self.starting = true;
+    }
+
+    pub fn abort_turn_start(&mut self) {
+        self.starting = false;
+    }
+
     pub fn active_turn(&self) -> Option<String> {
         self.turn.clone()
     }

@@ -65,12 +65,8 @@ impl AgentEditor {
 impl AioApp {
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_modal(cx);
-        self.close_machine_load_popover(cx);
-        if self.domain == DomainTab::Ssh {
-            self.hosts.update(cx, |view, _| view.on_leave_domain());
-        }
         self.settings_section = SettingsSection::Agent;
-        self.domain = DomainTab::Settings;
+        self.transition_domain_to(DomainTab::Settings, cx);
         let (kind, _) = self.current_scope();
         let env = self.current_project_env();
         self.editor.env = env.clone();

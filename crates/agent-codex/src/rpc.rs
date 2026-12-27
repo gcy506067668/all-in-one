@@ -114,8 +114,20 @@ impl Rpc {
                 });
             }
         });
-        rpc.call("initialize", json!({"clientInfo":{"name":"all-in-one","title":"All-in-One","version":env!("CARGO_PKG_VERSION")}})).await?;
-        rpc.send(json!({"method":"initialized"}))?;
+        let init_res = async {
+            rpc.call(
+                "initialize",
+                json!({"clientInfo":{"name":"all-in-one","title":"All-in-One","version":env!("CARGO_PKG_VERSION")}}),
+            )
+            .await?;
+            rpc.send(json!({"method":"initialized"}))?;
+            Ok::<(), anyhow::Error>(())
+        }
+        .await;
+        if let Err(err) = init_res {
+            rpc.shutdown().await;
+            return Err(err);
+        }
         Ok((rpc, receiver))
     }
 

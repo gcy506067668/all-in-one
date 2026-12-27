@@ -1126,29 +1126,158 @@ impl WorkbenchService {
             created_at: now.clone(),
             updated_at: now,
         };
+        self.register_new_session(record)
+    }
+
+    /// Resolves the preferred execution environment for reserved internal workspaces (Bot / Wiki):
+    /// prefers `Local` when the primary enabled agent has a local CLI path, otherwise selects a
+    /// configured WSL distro so the Agent CLI can directly access the internal workspace directory.
+    pub(crate) fn preferred_internal_workspace_env(&self) -> ExecutionEnv {
+        let settings = self.agent_settings();
+        let primary = if settings
+            .agents
+            .get(&settings.default)
+            .is_some_and(|c| c.enabled)
+        {
+            Some(settings.default)
+        } else {
+            settings.enabled().next()
+        };
+        if let Some(kind) = primary
+            && let Some(cfg) = settings.agents.get(&kind)
+        {
+            if cfg.local_path.is_some() {
+                return ExecutionEnv::Local;
+            }
+            if let Some(distro) = cfg.wsl_paths.keys().next() {
+                return ExecutionEnv::Wsl {
+                    distro: distro.clone(),
+                };
+            }
+        }
+        for project in self.list_projects() {
+            if matches!(project.env, ExecutionEnv::Wsl { .. }) {
+                return project.env;
+            }
+        }
+        ExecutionEnv::Local
+    }
+
+    /// Returns the default agent if enabled, otherwise the first enabled agent.
+    pub(crate) fn preferred_enabled_agent(&self) -> AgentKind {
+        let settings = self.agent_settings();
+        if settings
+            .agents
+            .get(&settings.default)
+            .is_some_and(|c| c.enabled)
+        {
+            settings.default
+        } else {
+            settings.enabled().next().unwrap_or(settings.default)
+        }
+    }
+
+    /// Ensures a reserved internal project (`BOT_PROJECT_ID` / `WIKI_PROJECT_ID`) exists and
+    /// points at `real_root` in the preferred internal workspace environment.
+    pub(crate) fn ensure_internal_project(
+        &self,
+        id: &str,
+        name: &str,
+        real_root: &Path,
+    ) -> Result<ProjectRecord> {
+        let env = self.preferred_internal_workspace_env();
+        let root_path = env.to_env_path(real_root);
+        let now = chrono::Utc::now().to_rfc3339();
+
+        let record = {
+            let mut guard = self.projects.write().expect("projects lock");
+            if let Some(existing) = guard.iter_mut().find(|p| p.id == id) {
+                if existing.root_path == root_path && existing.env == env {
+                    return Ok(existing.clone());
+                }
+                existing.root_path = root_path;
+                existing.env = env;
+                existing.updated_at = now;
+                existing.clone()
+            } else {
+                let created = ProjectRecord {
+                    id: id.to_owned(),
+                    name: name.to_owned(),
+                    root_path,
+                    env,
+                    pinned: false,
+                    created_at: now.clone(),
+                    updated_at: now,
+                };
+                guard.push(created.clone());
+                created
+            }
+        };
+        self.repo.upsert_project(&record)?;
+        Ok(record)
+    }
+
+    /// Persists a newly constructed [`SessionRecord`], inserts its initial [`SessionViewSnapshot`],
+    /// registers persistence tracking, and notifies listeners of `SessionsChanged`.
+    pub(crate) fn register_new_session(&self, record: SessionRecord) -> Result<SessionRecord> {
         self.repo.upsert_session(&record)?;
-        self.sessions.write().expect("sessions lock").insert(
-            record.id.clone(),
-            SessionViewSnapshot {
-                record: record.clone(),
-                config: SessionConfigState {
-                    mode: record.mode_id.clone(),
-                    model: record.model_id.clone(),
-                    thought_level: record.thought_level.clone(),
-                    ..self.provider(agent_kind).options()
-                },
-                commands: Vec::new(),
-                timeline: Arc::new(Vec::new()),
-                timeline_revision: 0,
-                pending_permissions: Vec::new(),
-                queued_prompts: Vec::new(),
-                connected: false,
-                generation_speed: GenerationSpeed::default(),
+        let snapshot = SessionViewSnapshot {
+            record: record.clone(),
+            config: SessionConfigState {
+                mode: record.mode_id.clone(),
+                model: record.model_id.clone(),
+                thought_level: record.thought_level.clone(),
+                ..self.provider(record.agent_kind).options()
             },
-        );
+            commands: Vec::new(),
+            timeline: Arc::new(Vec::new()),
+            timeline_revision: 0,
+            pending_permissions: Vec::new(),
+            queued_prompts: Vec::new(),
+            connected: false,
+            generation_speed: GenerationSpeed::default(),
+        };
+        self.sessions
+            .write()
+            .expect("sessions lock")
+            .insert(record.id.clone(), snapshot);
         self.persistence.register_new(&record.id, 0);
         let _ = self.events_tx.send(WorkbenchEvent::SessionsChanged);
         Ok(record)
+    }
+
+    /// Reads the cached L1 summary for `session_id` from memory without scanning SQLite.
+    pub(crate) fn cached_session_ref_summary(
+        &self,
+        session_id: &str,
+    ) -> Option<crate::CachedSessionSummary> {
+        self.session_ref_summaries
+            .read()
+            .expect("session_ref_summaries lock")
+            .get(session_id)
+            .cloned()
+    }
+
+    /// Builds the compact L0 workspace/session overview across all regular projects.
+    pub(crate) fn workspace_l0_index(
+        &self,
+        focus_project_id: Option<&str>,
+        focus_session_id: Option<&str>,
+    ) -> String {
+        let projects = self.list_projects();
+        let sessions: Vec<SessionViewSnapshot> = self
+            .sessions
+            .read()
+            .expect("sessions lock")
+            .values()
+            .cloned()
+            .collect();
+        crate::remote::build_l0_workspace_index(
+            &projects,
+            &sessions,
+            focus_project_id,
+            focus_session_id,
+        )
     }
 
     pub async fn list_native_sessions(
@@ -1184,13 +1313,15 @@ impl WorkbenchService {
             !summary.session_id.trim().is_empty() && !summary.cwd.trim().is_empty(),
             "原生会话无效"
         );
-        let mut sessions = self.sessions.write().unwrap();
-        if let Some(existing) = sessions.values().find(|s| {
-            s.record.project_id == project_id
-                && s.record.agent_kind == agent_kind
-                && s.record.native_session_id.as_deref() == Some(&summary.session_id)
-        }) {
-            return Ok(existing.record.clone());
+        {
+            let sessions = self.sessions.read().unwrap();
+            if let Some(existing) = sessions.values().find(|s| {
+                s.record.project_id == project_id
+                    && s.record.agent_kind == agent_kind
+                    && s.record.native_session_id.as_deref() == Some(&summary.session_id)
+            }) {
+                return Ok(existing.record.clone());
+            }
         }
 
         let now = chrono::Utc::now().to_rfc3339();
@@ -1219,27 +1350,7 @@ impl WorkbenchService {
             created_at: now.clone(),
             updated_at: summary.updated_at.unwrap_or(now),
         };
-        self.repo.upsert_session(&record)?;
-        sessions.insert(
-            record.id.clone(),
-            SessionViewSnapshot {
-                record: record.clone(),
-                config: SessionConfigState {
-                    ..self.provider(agent_kind).options()
-                },
-                commands: Vec::new(),
-                timeline: Arc::new(Vec::new()),
-                timeline_revision: 0,
-                pending_permissions: Vec::new(),
-                queued_prompts: Vec::new(),
-                connected: false,
-                generation_speed: GenerationSpeed::default(),
-            },
-        );
-        drop(sessions);
-        self.persistence.register_new(&record.id, 0);
-        let _ = self.events_tx.send(WorkbenchEvent::SessionsChanged);
-        Ok(record)
+        self.register_new_session(record)
     }
 
     pub async fn ensure_connected(self: &Arc<Self>, session_id: &str) -> Result<()> {
@@ -2046,84 +2157,56 @@ impl WorkbenchService {
         }
         let this = self.clone();
         self.runtime.spawn(async move {
-            let connection = this
-                .live
-                .read()
-                .unwrap()
-                .get(&session_id)
-                .map(|session| (session.client.clone(), session.native_session_id.clone()));
-            if let Some((client, id)) = &connection
-                && let Err(err) = client.configure(id, key, &value).await
-            {
-                this.record_session_error(&session_id, format!("切换配置失败 · {err}"));
-                return;
-            }
-            // ACP may acknowledge the change without echoing a configuration event.
-            this.mutate_session(&session_id, |s| match key {
-                ConfigKey::Model => {
-                    s.config.model = Some(value.clone());
-                    s.record.model_id = Some(value);
-                }
-                ConfigKey::Mode => {
-                    s.config.mode = Some(value.clone());
-                    s.record.mode_id = Some(value);
-                }
-                ConfigKey::ThoughtLevel => {
-                    s.config.thought_level = Some(value.clone());
-                    s.record.thought_level = Some(value);
-                }
-            });
-            this.persist_session_record(&session_id);
-            if key == ConfigKey::Mode
-                && this.is_session_full_access(&session_id)
-                && let Some(pending) =
-                    this.with_session(&session_id, |s| s.pending_permissions.clone())
-            {
-                for req in pending {
-                    if let Some(allow_id) = select_allow_option(&req) {
-                        let _ = this.respond_permission(&session_id, req.request_id, &allow_id);
+            match this.apply_config_option_now(&session_id, key, value).await {
+                Ok(was_connected) => {
+                    if !was_connected {
+                        let _ = this.ensure_connected(&session_id).await;
                     }
                 }
-            }
-            if connection.is_none() {
-                let _ = this.ensure_connected(&session_id).await;
+                Err(err) => {
+                    this.record_session_error(&session_id, format!("切换配置失败 · {err}"));
+                }
             }
         });
     }
 
-    /// Synchronously applies a permission mode change to a session (pushing to the live CLI if
-    /// already connected, persisting locally so future connects apply it, and auto-approving any
-    /// queued permissions when entering full-access). Returns `false` if a live CLI rejected it.
-    pub(crate) async fn apply_session_mode_now(
+    /// Synchronously applies a config option change to a session (pushing to the live CLI when
+    /// connected, persisting locally, and auto-approving pending permissions when entering
+    /// full-access). Returns `Ok(was_connected)` or an error if the live CLI rejected the change.
+    async fn apply_config_option_now(
         self: &Arc<Self>,
         session_id: &str,
-        mode: String,
-    ) -> bool {
-        let live_conn = self
+        key: ConfigKey,
+        value: String,
+    ) -> Result<bool> {
+        let connection = self
             .live
             .read()
             .unwrap()
             .get(session_id)
             .map(|session| (session.client.clone(), session.native_session_id.clone()));
-        if let Some((client, native_id)) = live_conn
-            && let Err(err) = client.configure(&native_id, ConfigKey::Mode, &mode).await
-        {
-            tracing::warn!(
-                %err,
-                session_id = %session_id,
-                mode = %mode,
-                "failed to push permission mode to live session"
-            );
-            return false;
+        if let Some((client, id)) = &connection {
+            client.configure(id, key, &value).await?;
         }
-        self.mutate_session(session_id, |s| {
-            s.config.mode = Some(mode.clone());
-            s.record.mode_id = Some(mode);
+        // ACP may acknowledge the change without echoing a configuration event.
+        self.mutate_session(session_id, |s| match key {
+            ConfigKey::Model => {
+                s.config.model = Some(value.clone());
+                s.record.model_id = Some(value);
+            }
+            ConfigKey::Mode => {
+                s.config.mode = Some(value.clone());
+                s.record.mode_id = Some(value);
+            }
+            ConfigKey::ThoughtLevel => {
+                s.config.thought_level = Some(value.clone());
+                s.record.thought_level = Some(value);
+            }
         });
         self.persist_session_record(session_id);
-        if self.is_session_full_access(session_id)
-            && let Some(pending) =
-                self.with_session(session_id, |s| s.pending_permissions.clone())
+        if key == ConfigKey::Mode
+            && self.is_session_full_access(session_id)
+            && let Some(pending) = self.with_session(session_id, |s| s.pending_permissions.clone())
         {
             for req in pending {
                 if let Some(allow_id) = select_allow_option(&req) {
@@ -2131,7 +2214,31 @@ impl WorkbenchService {
                 }
             }
         }
-        true
+        Ok(connection.is_some())
+    }
+
+    /// Synchronously applies a permission mode change to a session. Returns `false` if a live CLI
+    /// rejected the mode transition.
+    pub(crate) async fn apply_session_mode_now(
+        self: &Arc<Self>,
+        session_id: &str,
+        mode: String,
+    ) -> bool {
+        match self
+            .apply_config_option_now(session_id, ConfigKey::Mode, mode.clone())
+            .await
+        {
+            Ok(_) => true,
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    session_id = %session_id,
+                    mode = %mode,
+                    "failed to push permission mode to live session"
+                );
+                false
+            }
+        }
     }
 
     pub(crate) fn is_session_full_access(&self, session_id: &str) -> bool {

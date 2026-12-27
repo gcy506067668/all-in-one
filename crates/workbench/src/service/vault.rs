@@ -1,13 +1,12 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use aio_agent::{AgentKind, SessionConfigState};
-use aio_platform::ExecutionEnv;
+use aio_agent::AgentKind;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 
 use super::WorkbenchService;
 use crate::models::{
-    ProjectRecord, SessionRecord, SessionStatus, SessionViewSnapshot, WorkbenchEvent,
+    ProjectRecord, SessionRecord, SessionStatus, WorkbenchEvent,
 };
 use crate::vault::{VaultEntry, VaultEntryDraft, VaultEntryKind, VaultSecretPayload};
 
@@ -194,75 +193,13 @@ impl WorkbenchService {
         Ok(resolved)
     }
 
-    /// Resolves the preferred execution environment for the built-in Knowledge Base workspace:
-    /// prefers `Local` when an enabled agent has a local CLI configured or no WSL CLI is set,
-    /// otherwise selects a configured WSL distro so the Agent CLI can directly access `wiki_root`.
-    fn preferred_wiki_env(&self) -> ExecutionEnv {
-        let settings = self.agent_settings();
-        let primary = if settings.agents.get(&settings.default).is_some_and(|c| c.enabled) {
-            Some(settings.default)
-        } else {
-            settings.enabled().next()
-        };
-        if let Some(kind) = primary
-            && let Some(cfg) = settings.agents.get(&kind)
-        {
-            if cfg.local_path.is_some() {
-                return ExecutionEnv::Local;
-            }
-            if let Some(distro) = cfg.wsl_paths.keys().next() {
-                return ExecutionEnv::Wsl {
-                    distro: distro.clone(),
-                };
-            }
-        }
-        for project in self.list_projects() {
-            if matches!(project.env, ExecutionEnv::Wsl { .. }) {
-                return project.env;
-            }
-        }
-        ExecutionEnv::Local
-    }
-
     /// Ensures the reserved internal Knowledge Base project (`WIKI_PROJECT_ID`) exists and points
     /// at the current `wiki_root` directory. Hidden from `list_projects()` so it never clutters
     /// regular coding projects while enabling 100% reuse of the main Agent session engine.
     pub fn ensure_wiki_project(&self) -> Result<ProjectRecord> {
         let real_root = self.wiki_root();
         crate::wiki::ensure_wiki_layout(&real_root)?;
-        let env = self.preferred_wiki_env();
-        let root_path = env.to_env_path(&real_root);
-        let now = chrono::Utc::now().to_rfc3339();
-
-        let record = {
-            let mut guard = self.projects.write().expect("projects lock");
-            if let Some(existing) = guard
-                .iter_mut()
-                .find(|p| p.id == crate::wiki::WIKI_PROJECT_ID)
-            {
-                if existing.root_path == root_path && existing.env == env {
-                    return Ok(existing.clone());
-                }
-                existing.root_path = root_path;
-                existing.env = env;
-                existing.updated_at = now;
-                existing.clone()
-            } else {
-                let created = ProjectRecord {
-                    id: crate::wiki::WIKI_PROJECT_ID.to_owned(),
-                    name: "AI 知识库".to_owned(),
-                    root_path,
-                    env,
-                    pinned: false,
-                    created_at: now.clone(),
-                    updated_at: now,
-                };
-                guard.push(created.clone());
-                created
-            }
-        };
-        self.repo.upsert_project(&record)?;
-        Ok(record)
+        self.ensure_internal_project(crate::wiki::WIKI_PROJECT_ID, "AI 知识库", &real_root)
     }
 
     /// Creates a new Agent session pinned to the hidden Knowledge Base workspace (`WIKI_PROJECT_ID`).
@@ -273,18 +210,7 @@ impl WorkbenchService {
         title: Option<String>,
     ) -> Result<SessionRecord> {
         let project = self.ensure_wiki_project()?;
-        let settings = self.agent_settings();
-        let kind = agent_kind.unwrap_or_else(|| {
-            if settings
-                .agents
-                .get(&settings.default)
-                .is_some_and(|c| c.enabled)
-            {
-                settings.default
-            } else {
-                settings.enabled().next().unwrap_or(settings.default)
-            }
-        });
+        let kind = agent_kind.unwrap_or_else(|| self.preferred_enabled_agent());
         let defaults = self.require_enabled(kind)?;
         let custom_title = title.and_then(|t| {
             let trimmed = t.trim().to_string();
@@ -317,29 +243,7 @@ impl WorkbenchService {
             created_at: now.clone(),
             updated_at: now,
         };
-        self.repo.upsert_session(&record)?;
-        self.sessions.write().expect("sessions lock").insert(
-            record.id.clone(),
-            SessionViewSnapshot {
-                record: record.clone(),
-                config: SessionConfigState {
-                    mode: record.mode_id.clone(),
-                    model: record.model_id.clone(),
-                    thought_level: record.thought_level.clone(),
-                    ..self.provider(kind).options()
-                },
-                commands: Vec::new(),
-                timeline: Arc::new(Vec::new()),
-                timeline_revision: 0,
-                pending_permissions: Vec::new(),
-                queued_prompts: Vec::new(),
-                connected: false,
-                generation_speed: crate::models::GenerationSpeed::default(),
-            },
-        );
-        self.persistence.register_new(&record.id, 0);
-        let _ = self.events_tx.send(WorkbenchEvent::SessionsChanged);
-        Ok(record)
+        self.register_new_session(record)
     }
 
     /// Captures a chat reply (with optional preceding user question and source metadata)

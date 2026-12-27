@@ -170,7 +170,13 @@ impl AgyAcpClient {
             mcp_servers: mcp_servers.to_vec(),
         });
 
-        let init = client.initialize().await?;
+        let init = match client.initialize().await {
+            Ok(init) => init,
+            Err(err) => {
+                client.shutdown().await;
+                return Err(err);
+            }
+        };
         Ok((client, init, event_rx))
     }
 

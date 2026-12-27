@@ -22,92 +22,104 @@ pub async fn probe(target: Target<'_>, report: &mut AgentReport) -> Result<()> {
         home
     });
     let (rpc, _) = Rpc::open(&target).await?;
-    let auth = rpc
-        .call("account/read", json!({"refreshToken":false}))
-        .await?;
-    let account = auth.get("account").context("Codex 未返回账户状态")?;
-    let signed_in = !account.is_null() || auth["requiresOpenaiAuth"] == false;
-    report.health.signed_in = Some(signed_in);
-    report.health.tier_name = account["planType"]
-        .as_str()
-        .or_else(|| account["type"].as_str())
-        .map(str::to_owned);
-    let (servers, skills, models, quota) = tokio::join!(
-        rpc.pages("mcpServerStatus/list", json!({})),
-        rpc.call("skills/list", json!({"cwds":[target.cwd]})),
-        rpc.pages("model/list", json!({})),
-        async {
-            if account["type"] == "chatgpt" {
-                Some(rpc.call("account/rateLimits/read", json!({})).await)
-            } else {
-                None
-            }
-        }
-    );
-    match servers {
-        Ok(servers) => {
-            report.servers = servers
-                .iter()
-                .filter_map(|server| {
-                    Some(McpServerSummary {
-                        name: server["name"].as_str()?.into(),
-                        transport: if server["httpUrl"].is_string() {
-                            "HTTP"
-                        } else {
-                            "MCP"
-                        }
-                        .into(),
-                        source: "Codex".into(),
-                        target: server["authStatus"].as_str().unwrap_or("未知").into(),
-                    })
-                })
-                .collect()
-        }
-        Err(_) => report.warnings.push("MCP 状态不可用".into()),
-    }
-    match skills {
-        Ok(response) => {
-            for entry in response["data"].as_array().into_iter().flatten() {
-                if entry["errors"]
-                    .as_array()
-                    .is_some_and(|errors| !errors.is_empty())
-                {
-                    report.warnings.push("部分 Skills 加载失败".into());
+    let probe_res = async {
+        let auth = rpc
+            .call("account/read", json!({"refreshToken":false}))
+            .await?;
+        let account = auth.get("account").context("Codex 未返回账户状态")?;
+        let signed_in = !account.is_null() || auth["requiresOpenaiAuth"] == false;
+        report.health.signed_in = Some(signed_in);
+        report.health.tier_name = account["planType"]
+            .as_str()
+            .or_else(|| account["type"].as_str())
+            .map(str::to_owned);
+        let (servers, skills, models, quota) = tokio::join!(
+            rpc.pages("mcpServerStatus/list", json!({})),
+            rpc.call("skills/list", json!({"cwds":[target.cwd]})),
+            rpc.pages("model/list", json!({})),
+            async {
+                if account["type"] == "chatgpt" {
+                    Some(rpc.call("account/rateLimits/read", json!({})).await)
+                } else {
+                    None
                 }
-                for skill in entry["skills"].as_array().into_iter().flatten() {
-                    if let Some(name) = skill["name"].as_str()
-                        && skill["enabled"] != false
+            }
+        );
+        match servers {
+            Ok(servers) => {
+                report.servers = servers
+                    .iter()
+                    .filter_map(|server| {
+                        Some(McpServerSummary {
+                            name: server["name"].as_str()?.into(),
+                            transport: if server["httpUrl"].is_string() {
+                                "HTTP"
+                            } else {
+                                "MCP"
+                            }
+                            .into(),
+                            source: "Codex".into(),
+                            target: server["authStatus"].as_str().unwrap_or("未知").into(),
+                        })
+                    })
+                    .collect()
+            }
+            Err(_) => report.warnings.push("MCP 状态不可用".into()),
+        }
+        match skills {
+            Ok(response) => {
+                for entry in response["data"].as_array().into_iter().flatten() {
+                    if entry["errors"]
+                        .as_array()
+                        .is_some_and(|errors| !errors.is_empty())
                     {
-                        report.commands.push(SlashCommandInfo {
-                            name: format!("${name}"),
-                            description: skill["description"].as_str().unwrap_or_default().into(),
-                        });
+                        report.warnings.push("部分 Skills 加载失败".into());
+                    }
+                    for skill in entry["skills"].as_array().into_iter().flatten() {
+                        if let Some(name) = skill["name"].as_str()
+                            && skill["enabled"] != false
+                        {
+                            report.commands.push(SlashCommandInfo {
+                                name: format!("${name}"),
+                                description: skill["description"]
+                                    .as_str()
+                                    .unwrap_or_default()
+                                    .into(),
+                            });
+                        }
                     }
                 }
             }
+            Err(_) => report.warnings.push("Skills 列表不可用".into()),
         }
-        Err(_) => report.warnings.push("Skills 列表不可用".into()),
+        if let Ok(models) = models {
+            report.available_models = parse_model_options(&models);
+        }
+        match quota {
+            Some(Ok(response)) => report.quota = Some(parse_quota(&response)),
+            Some(Err(_)) => report.warnings.push("当前账户的配额不可用".into()),
+            None => {}
+        }
+        Ok::<(), anyhow::Error>(())
     }
-    if let Ok(models) = models {
-        report.available_models = models
-            .iter()
-            .filter_map(|m| {
-                let value = m["model"].as_str()?;
-                Some(SelectOption {
-                    value: value.into(),
-                    name: m["displayName"].as_str().unwrap_or(value).into(),
-                    description: m["description"].as_str().map(str::to_owned),
-                })
-            })
-            .collect();
-    }
-    match quota {
-        Some(Ok(response)) => report.quota = Some(parse_quota(&response)),
-        Some(Err(_)) => report.warnings.push("当前账户的配额不可用".into()),
-        None => {}
-    }
+    .await;
     rpc.shutdown().await;
-    Ok(())
+    probe_res
+}
+
+/// Parses Codex `model/list` entries into UI `SelectOption` records.
+pub(crate) fn parse_model_options(models: &[Value]) -> Vec<SelectOption> {
+    models
+        .iter()
+        .filter_map(|m| {
+            let value = m["model"].as_str()?;
+            Some(SelectOption {
+                value: value.into(),
+                name: m["displayName"].as_str().unwrap_or(value).into(),
+                description: m["description"].as_str().map(str::to_owned),
+            })
+        })
+        .collect()
 }
 
 /// Lightweight quota-only query for Codex ChatGPT accounts (skips MCP servers & skills scans).

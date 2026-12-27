@@ -217,7 +217,7 @@ impl AioApp {
                         action_button("modal-confirm-del-proj").danger()
                             .label("确认移除")
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.active_modal = None;
+                                this.close_modal(cx);
                                 this.delete_project(pid.clone(), cx);
                             })),
                     ),
@@ -363,7 +363,7 @@ impl AioApp {
                                 let del_wt = has_worktree
                                     && shared_wt_count <= 1
                                     && this.delete_worktree_on_remove;
-                                this.active_modal = None;
+                                this.close_modal(cx);
                                 this.delete_session(sid.clone(), del_wt, cx);
                             })),
                     ),

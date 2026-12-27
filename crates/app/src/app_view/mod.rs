@@ -555,26 +555,6 @@ impl AioApp {
             InputState::new(window, cx).placeholder("搜索快捷键名称、说明或按键...")
         });
         let todo_drawer = crate::views::todo_drawer::TodoDrawerState::new(window, cx);
-        let sub_todo_editor_title = cx.subscribe_in(
-            &todo_drawer.editor_title_input,
-            window,
-            |this, _state, event: &InputEvent, window, cx| match event {
-                InputEvent::Change => {
-                    if this
-                        .modal_error
-                        .as_ref()
-                        .is_some_and(|e| e.field == ModalErrorField::TodoTitle)
-                    {
-                        this.modal_error = None;
-                    }
-                    cx.notify();
-                }
-                InputEvent::PressEnter { .. } => {
-                    this.confirm_todo_editor(window, cx);
-                }
-                _ => {}
-            },
-        );
         let rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("输入新名称"));
 
         let sub_project_browser = cx.subscribe_in(
@@ -1074,7 +1054,6 @@ impl AioApp {
                 sub_sidebar_filter,
                 sub_shortcuts_search,
                 sub_rename,
-                sub_todo_editor_title,
                 sub_bot_dock_input,
                 sub_keys,
             ],
@@ -2345,13 +2324,9 @@ impl AioApp {
             .import_native_session(project_id, self.session_agent, item)
         {
             Ok(rec) => {
-                self.active_modal = None;
-                self.modal_error = None;
+                self.close_modal(cx);
                 if !self.is_agent_split_open_in_current_domain() {
-                    if self.domain == DomainTab::Ssh {
-                        self.hosts.update(cx, |v, _| v.on_leave_domain());
-                    }
-                    self.domain = DomainTab::Agent;
+                    self.transition_domain_to(DomainTab::Agent, cx);
                 }
                 self.selected_project_id = Some(project_id.to_string());
                 self.expanded_projects.insert(project_id.to_string());

@@ -225,6 +225,11 @@ fn configure_and_migrate(conn: &Connection) -> Result<()> {
         migrate_v6_to_v7(conn)?;
     }
 
+    let final_version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    anyhow::ensure!(
+        final_version == SCHEMA_VERSION,
+        "unexpected SQLite schema version {final_version}, expected {SCHEMA_VERSION}"
+    );
     Ok(())
 }
 
@@ -247,7 +252,7 @@ fn migrate_v6_to_v7(conn: &Connection) -> Result<()> {
             [],
         )?;
     }
-    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    tx.pragma_update(None, "user_version", 7)?;
     tx.commit()?;
     Ok(())
 }
@@ -283,7 +288,7 @@ fn migrate_v5_to_v6(conn: &Connection) -> Result<()> {
             ON todo_items(updated_at DESC);
         ",
     )?;
-    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    tx.pragma_update(None, "user_version", 6)?;
     tx.commit()?;
     Ok(())
 }
@@ -696,5 +701,19 @@ mod tests {
             assert_eq!(pinned_after, 1);
             Ok(())
         })
+    }
+
+    #[test]
+    fn migrate_v5_to_v6_stamps_exact_version_6_not_latest() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "CREATE TABLE projects (id TEXT PRIMARY KEY);
+             CREATE TABLE sessions (id TEXT PRIMARY KEY);
+             PRAGMA user_version = 5;",
+        )?;
+        migrate_v5_to_v6(&conn)?;
+        let ver: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        assert_eq!(ver, 6);
+        Ok(())
     }
 }

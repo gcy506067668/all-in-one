@@ -146,7 +146,7 @@ impl AioApp {
             Ok(()) => {
                 self.service.record_vault_use(entry_id);
                 if self.domain == DomainTab::Vault {
-                    self.domain = DomainTab::Terminal;
+                    self.select_domain(DomainTab::Terminal, window, cx);
                 }
                 let msg = if is_encrypted {
                     "已安全写入终端 PTY（未经过剪贴板）"

@@ -253,7 +253,7 @@ impl AioApp {
                     Ok(CommandOutcome::Archived(archived)) => {
                         if current && archived {
                             this.close_terminal_dock(cx);
-                            this.selected_session_id = None;
+                            this.set_selected_session_id(None, cx);
                             this.save_ui_prefs();
                         }
                         this.show_toast(

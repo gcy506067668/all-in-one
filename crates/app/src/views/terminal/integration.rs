@@ -21,28 +21,35 @@ impl TerminalView {
 }
 
 impl AioApp {
+    /// Centralized domain exit invariant helper: persists Code state, exits Wiki context,
+    /// clears SSH/SQL transient state, and updates `self.domain` to `next`.
+    pub(crate) fn transition_domain_to(&mut self, next: DomainTab, cx: &mut Context<Self>) -> DomainTab {
+        self.close_machine_load_popover(cx);
+        let prev_domain = self.domain;
+        if prev_domain == DomainTab::Code && next != DomainTab::Code {
+            self.code.update(cx, |view, cx| view.persist_state(cx));
+        }
+        if prev_domain == DomainTab::Vault && next != DomainTab::Vault {
+            self.leave_wiki_domain(cx);
+        }
+        if prev_domain == DomainTab::Ssh && next != DomainTab::Ssh {
+            self.hosts.update(cx, |view, _| view.on_leave_domain());
+            self.invalidate_at_mentions();
+        }
+        if prev_domain == DomainTab::Sql && next != DomainTab::Sql {
+            self.invalidate_at_mentions();
+        }
+        self.domain = next;
+        prev_domain
+    }
+
     pub fn select_domain(
         &mut self,
         domain: DomainTab,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.close_machine_load_popover(cx);
-        let prev_domain = self.domain;
-        if prev_domain == DomainTab::Code && domain != DomainTab::Code {
-            self.code.update(cx, |view, cx| view.persist_state(cx));
-        }
-        if prev_domain == DomainTab::Vault && domain != DomainTab::Vault {
-            self.leave_wiki_domain(cx);
-        }
-        if prev_domain == DomainTab::Ssh && domain != DomainTab::Ssh {
-            self.hosts.update(cx, |view, _| view.on_leave_domain());
-            self.invalidate_at_mentions();
-        }
-        if prev_domain == DomainTab::Sql && domain != DomainTab::Sql {
-            self.invalidate_at_mentions();
-        }
-        self.domain = domain;
+        let prev_domain = self.transition_domain_to(domain, cx);
         if self.bot_dock_open {
             self.close_other_right_splits(crate::app_view::RightSplitSlot::BotDock, cx);
         } else if self.todo_drawer.open {
@@ -225,11 +232,7 @@ impl AioApp {
         cx: &mut Context<Self>,
     ) {
         let host = &request.host;
-        if self.domain == DomainTab::Ssh {
-            self.hosts.update(cx, |view, _| view.on_leave_domain());
-        }
-        self.close_machine_load_popover(cx);
-        self.domain = DomainTab::Terminal;
+        self.transition_domain_to(DomainTab::Terminal, cx);
         self.terminal.update(cx, |view, cx| {
             view.dock_launch = None;
             if let Some(delay) = request.latency {

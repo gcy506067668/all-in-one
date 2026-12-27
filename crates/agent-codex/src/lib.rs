@@ -82,10 +82,11 @@ impl AgentProvider for Codex {
 
     async fn list_sessions(&self, target: Target<'_>) -> Result<Vec<NativeSessionSummary>> {
         let (rpc, _) = Rpc::open(&target).await?;
-        let threads = rpc
+        let threads_res = rpc
             .pages("thread/list", json!({"cwd":target.cwd,"archived":false}))
-            .await?;
+            .await;
         rpc.shutdown().await;
+        let threads = threads_res?;
         threads
             .into_iter()
             .map(|thread| {
@@ -181,21 +182,11 @@ impl AgentClient for Client {
             ensure!(id == expected, "Codex 返回了不同的线程");
             self.replay(id, &request).await?;
         }
-        self.rpc.stream.lock().unwrap().thread = Some(id.to_owned());
+        self.rpc.stream.lock().unwrap().set_thread(id.to_owned());
         let mut options = commands::SessionOptions::from_start(&request);
         if let Ok(models) = self.rpc.pages("model/list", json!({})).await {
             options.read_models(&models);
-            options.config.available_models = models
-                .iter()
-                .filter_map(|m| {
-                    let value = m["model"].as_str()?;
-                    Some(SelectOption {
-                        value: value.into(),
-                        name: m["displayName"].as_str().unwrap_or(value).into(),
-                        description: m["description"].as_str().map(str::to_owned),
-                    })
-                })
-                .collect();
+            options.config.available_models = discovery::parse_model_options(&models);
         }
         let config = options.config.clone();
         *self.config.lock().unwrap() = options;
@@ -307,11 +298,11 @@ impl AgentClient for Client {
 
         let mut params = json!({"threadId":id, "input":blocks});
         self.config.lock().unwrap().apply_turn(&mut params);
-        self.rpc.stream.lock().unwrap().starting = true;
+        self.rpc.stream.lock().unwrap().begin_turn();
         let res = match self.rpc.call("turn/start", params).await {
             Ok(res) => res,
             Err(err) => {
-                self.rpc.stream.lock().unwrap().starting = false;
+                self.rpc.stream.lock().unwrap().abort_turn_start();
                 return Err(err);
             }
         };
@@ -427,7 +418,7 @@ mod tests {
         assert_eq!(stream.active_turn(), None);
         assert!(!stream.is_starting());
 
-        stream.starting = true;
+        stream.begin_turn();
         stream.record_started_turn_if_missing("turn_001");
         assert_eq!(stream.active_turn().as_deref(), Some("turn_001"));
 

@@ -21,14 +21,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use aio_agent::{AgentKind, RpcId, SessionConfigState};
+use aio_agent::{AgentKind, RpcId};
 use aio_platform::{ExecutionEnv, OsSecretStore};
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 
 use crate::models::{
-    ProjectRecord, SessionRecord, SessionStatus, SessionViewSnapshot, TimelineItem, WorkbenchEvent,
+    ProjectRecord, SessionRecord, SessionStatus, TimelineItem, WorkbenchEvent,
 };
 use crate::service::{PromptDelivery, PromptDispatchOutcome, WorkbenchService};
 use crate::wiki::WIKI_PROJECT_ID;
@@ -353,75 +353,12 @@ impl WorkbenchService {
         Ok(dir)
     }
 
-    /// Resolves the preferred execution environment for the built-in Bot workspace:
-    /// prefers `Local` when the default enabled agent has a local CLI path, otherwise selects
-    /// a configured WSL distro so the Bot CLI can directly read/write `bot-workspace`.
-    fn preferred_bot_env(&self) -> ExecutionEnv {
-        let settings = self.agent_settings();
-        let primary = if settings
-            .agents
-            .get(&settings.default)
-            .is_some_and(|c| c.enabled)
-        {
-            Some(settings.default)
-        } else {
-            settings.enabled().next()
-        };
-        if let Some(kind) = primary
-            && let Some(cfg) = settings.agents.get(&kind)
-        {
-            if cfg.local_path.is_some() {
-                return ExecutionEnv::Local;
-            }
-            if let Some(distro) = cfg.wsl_paths.keys().next() {
-                return ExecutionEnv::Wsl {
-                    distro: distro.clone(),
-                };
-            }
-        }
-        for project in self.list_projects() {
-            if matches!(project.env, ExecutionEnv::Wsl { .. }) {
-                return project.env;
-            }
-        }
-        ExecutionEnv::Local
-    }
-
     /// Ensures the reserved internal Bot project (`BOT_PROJECT_ID`) exists and points at
     /// `bot-workspace`. Hidden from `list_projects()` while enabling 100% reuse of the main
     /// persistent Agent session engine.
     pub fn ensure_bot_project(&self) -> Result<ProjectRecord> {
         let real_root = self.ensure_bot_workspace()?;
-        let env = self.preferred_bot_env();
-        let root_path = env.to_env_path(&real_root);
-        let now = chrono::Utc::now().to_rfc3339();
-
-        let record = {
-            let mut guard = self.projects.write().expect("projects lock");
-            if let Some(existing) = guard.iter_mut().find(|p| p.id == BOT_PROJECT_ID) {
-                if existing.root_path == root_path && existing.env == env {
-                    return Ok(existing.clone());
-                }
-                existing.root_path = root_path;
-                existing.env = env;
-                existing.updated_at = now;
-                existing.clone()
-            } else {
-                let created = ProjectRecord {
-                    id: BOT_PROJECT_ID.to_owned(),
-                    name: "Bot 空间".to_owned(),
-                    root_path,
-                    env,
-                    pinned: false,
-                    created_at: now.clone(),
-                    updated_at: now,
-                };
-                guard.push(created.clone());
-                created
-            }
-        };
-        self.repo.upsert_project(&record)?;
-        Ok(record)
+        self.ensure_internal_project(BOT_PROJECT_ID, "Bot 空间", &real_root)
     }
 
     /// Returns the active persistent Bot session, creating one if none exists yet.
@@ -492,7 +429,7 @@ impl WorkbenchService {
         project: &ProjectRecord,
         agent_kind: Option<AgentKind>,
     ) -> Result<SessionRecord> {
-        let kind = agent_kind.unwrap_or_else(|| self.agent_settings().default);
+        let kind = agent_kind.unwrap_or_else(|| self.preferred_enabled_agent());
         let defaults = self.require_enabled(kind)?;
         let now = chrono::Utc::now().to_rfc3339();
         let record = SessionRecord {
@@ -520,29 +457,7 @@ impl WorkbenchService {
             created_at: now.clone(),
             updated_at: now,
         };
-        self.repo.upsert_session(&record)?;
-        self.sessions.write().unwrap().insert(
-            record.id.clone(),
-            SessionViewSnapshot {
-                record: record.clone(),
-                config: SessionConfigState {
-                    model: record.model_id.clone(),
-                    mode: record.mode_id.clone(),
-                    thought_level: record.thought_level.clone(),
-                    ..self.provider(kind).options()
-                },
-                commands: Vec::new(),
-                timeline: Arc::new(Vec::new()),
-                timeline_revision: 0,
-                pending_permissions: Vec::new(),
-                queued_prompts: Vec::new(),
-                connected: false,
-                generation_speed: crate::models::GenerationSpeed::default(),
-            },
-        );
-        self.persistence.register_new(&record.id, 0);
-        let _ = self.events_tx.send(WorkbenchEvent::SessionsChanged);
-        Ok(record)
+        self.register_new_session(record)
     }
 
     /// Reads the active Bot session's effective `(AgentKind, permission_mode)` so child sessions
@@ -1217,7 +1132,7 @@ impl WorkbenchService {
         }
 
         // 2. Resolve relative to Bot workspace or via Bot execution environment (e.g. WSL path on Windows).
-        let bot_env = self.preferred_bot_env();
+        let bot_env = self.preferred_internal_workspace_env();
         let ws_host = self.bot_workspace_host_dir();
         let env_candidate = if stripped.starts_with('/')
             || aio_platform::env::is_windows_host_path(stripped)
@@ -1460,15 +1375,7 @@ impl WorkbenchService {
         }
 
         if matches!(normalized.as_str(), "status" | "状态") {
-            let projects = self.list_projects();
-            let sessions: Vec<SessionViewSnapshot> = self
-                .sessions
-                .read()
-                .expect("sessions lock")
-                .values()
-                .cloned()
-                .collect();
-            let summary = build_l0_workspace_index(&projects, &sessions, None, None);
+            let summary = self.workspace_l0_index(None, None);
             self.send_weixin_reply(client, base_url, token, from_user_id, context_token, &summary)
                 .await;
             return;

@@ -8,10 +8,8 @@ use serde_json::{Value, json};
 
 use super::McpTokenScope;
 use super::policy::{is_production_label, resolve_non_prod_secret};
-use crate::models::{SessionStatus, SessionViewSnapshot};
-use crate::remote::orchestrator::{
-    InspectDetailLevel, build_l0_workspace_index, extract_session_content_for_bot,
-};
+use crate::models::SessionStatus;
+use crate::remote::orchestrator::{InspectDetailLevel, extract_session_content_for_bot};
 use crate::service::{SwitchAgentOutcome, WorkbenchService};
 use crate::todo::{NewTodoInput, TodoPatch, TodoPriority, TodoStatus};
 use crate::vault::{VaultEntryKind, VaultEnv};
@@ -516,17 +514,7 @@ async fn try_execute_workspace_tool(
     args: &Value,
 ) -> Option<Result<String>> {
     let res = match tool_name {
-        "aio_list_workspaces" => {
-            let projects = service.list_projects();
-            let sessions: Vec<SessionViewSnapshot> = service
-                .sessions
-                .read()
-                .expect("sessions lock")
-                .values()
-                .cloned()
-                .collect();
-            Ok(build_l0_workspace_index(&projects, &sessions, None, None))
-        }
+        "aio_list_workspaces" => Ok(service.workspace_l0_index(None, None)),
         "aio_inspect_session" => (|| {
             let sid = required_str(args, "session_id")?;
             let level = match args["detail_level"].as_str().unwrap_or("summary") {
@@ -541,11 +529,7 @@ async fn try_execute_workspace_tool(
                 .get_project(&snap.record.project_id)
                 .map(|p| p.name)
                 .unwrap_or_else(|| "项目".to_owned());
-            let cached = service
-                .repo
-                .load_session_ref_summaries()
-                .ok()
-                .and_then(|map| map.get(sid).cloned());
+            let cached = service.cached_session_ref_summary(sid);
             Ok(extract_session_content_for_bot(
                 &snap,
                 &proj_name,
