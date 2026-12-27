@@ -77,6 +77,7 @@ pub struct TodoDrawerState {
     pub expanded_id: Option<String>,
     pub editor_project_id: Option<String>,
     pub editor_priority: TodoPriority,
+    pub editor_source_session_id: Option<String>,
     pub editor_title_input: Entity<InputState>,
     pub editor_detail_input: Entity<TextareaState>,
 }
@@ -99,6 +100,7 @@ impl TodoDrawerState {
             expanded_id: None,
             editor_project_id: None,
             editor_priority: TodoPriority::Medium,
+            editor_source_session_id: None,
             editor_title_input,
             editor_detail_input,
         }
@@ -143,18 +145,43 @@ impl AioApp {
             TodoDrawerScope::GlobalOnly => None,
             _ => self.active_non_internal_project_id(),
         };
-        self.todo_drawer.editor_project_id = default_project_id;
-        self.todo_drawer.editor_priority = TodoPriority::Medium;
-        self.modal_error = None;
-        self.todo_drawer.editor_title_input.update(cx, |st, cx| {
-            st.set_value("", window, cx);
-            st.focus(window, cx);
-        });
-        self.todo_drawer.editor_detail_input.update(cx, |st, cx| {
-            st.set_value("", window, cx);
-        });
-        self.active_modal = Some(ActiveModal::TodoEditor { editing_id: None });
-        cx.notify();
+        self.open_todo_editor_with_draft(
+            None,
+            default_project_id,
+            self.selected_session_id.clone(),
+            TodoPriority::Medium,
+            String::new(),
+            String::new(),
+            window,
+            cx,
+        );
+    }
+
+    /// Opens the "新建需求" modal pre-filled from an assistant reply in `session_id`.
+    pub fn open_new_todo_modal_from_message(
+        &mut self,
+        session_id: &str,
+        markdown: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let project_id = self
+            .service
+            .session_record(session_id)
+            .map(|r| r.project_id)
+            .filter(|pid| !is_internal_project_id(pid) && self.service.get_project(pid).is_some())
+            .or_else(|| self.active_non_internal_project_id());
+        let (title, detail) = extract_todo_draft_from_markdown(markdown);
+        self.open_todo_editor_with_draft(
+            None,
+            project_id,
+            Some(session_id.to_owned()),
+            TodoPriority::Medium,
+            title,
+            detail,
+            window,
+            cx,
+        );
     }
 
     pub fn open_edit_todo_modal(
@@ -163,14 +190,38 @@ impl AioApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.todo_drawer.editor_project_id = item
+        let project_id = item
             .project_id
             .clone()
             .filter(|pid| self.service.get_project(pid).is_some());
-        self.todo_drawer.editor_priority = item.priority;
+        self.open_todo_editor_with_draft(
+            Some(item.id.clone()),
+            project_id,
+            item.source_session_id.clone(),
+            item.priority,
+            item.title.clone(),
+            item.detail.clone(),
+            window,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_todo_editor_with_draft(
+        &mut self,
+        editing_id: Option<String>,
+        project_id: Option<String>,
+        source_session_id: Option<String>,
+        priority: TodoPriority,
+        title: String,
+        detail: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.todo_drawer.editor_project_id = project_id;
+        self.todo_drawer.editor_priority = priority;
+        self.todo_drawer.editor_source_session_id = source_session_id;
         self.modal_error = None;
-        let title = item.title.clone();
-        let detail = item.detail.clone();
         self.todo_drawer.editor_title_input.update(cx, |st, cx| {
             st.set_value(title, window, cx);
             st.focus(window, cx);
@@ -178,9 +229,7 @@ impl AioApp {
         self.todo_drawer.editor_detail_input.update(cx, |st, cx| {
             st.set_value(detail, window, cx);
         });
-        self.active_modal = Some(ActiveModal::TodoEditor {
-            editing_id: Some(item.id.clone()),
-        });
+        self.active_modal = Some(ActiveModal::TodoEditor { editing_id });
         cx.notify();
     }
 
@@ -218,7 +267,11 @@ impl AioApp {
 
         match editing_id {
             None => {
-                let source_session_id = self.selected_session_id.clone();
+                let source_session_id = self
+                    .todo_drawer
+                    .editor_source_session_id
+                    .clone()
+                    .or_else(|| self.selected_session_id.clone());
                 match self.service.create_todo(NewTodoInput {
                     project_id: project_id.clone(),
                     title,
@@ -1201,5 +1254,139 @@ fn priority_visual(priority: TodoPriority) -> (u32, &'static str) {
         TodoPriority::High => (ACCENT_RED, "高"),
         TodoPriority::Medium => (ACCENT_AMBER, "中"),
         TodoPriority::Low => (TEXT_MUTED, "低"),
+    }
+}
+
+/// Extracts a concise `(title, detail)` draft from an assistant Markdown reply
+/// so "转需求" pre-fills the modal cleanly without losing any context.
+pub(crate) fn extract_todo_draft_from_markdown(markdown: &str) -> (String, String) {
+    let trimmed = markdown.trim();
+    if trimmed.is_empty() {
+        return (String::new(), String::new());
+    }
+
+    let lines: Vec<&str> = trimmed.lines().collect();
+    let Some((first_idx, first_line)) = lines
+        .iter()
+        .enumerate()
+        .find(|(_, line)| {
+            let l = line.trim();
+            !l.is_empty() && !l.chars().all(|ch| matches!(ch, '-' | '*' | '_' | '=' | ' '))
+        })
+    else {
+        return (String::new(), trimmed.to_owned());
+    };
+
+    let first_trimmed = first_line.trim();
+    let rest = lines[first_idx + 1..].join("\n").trim().to_owned();
+
+    // Case 1: Markdown heading (`# Title`, `## Title`, etc.) -> heading becomes title, rest becomes detail.
+    let hashes = first_trimmed.bytes().take_while(|&b| b == b'#').count();
+    if (1..=6).contains(&hashes) && first_trimmed.as_bytes().get(hashes) == Some(&b' ') {
+        let heading = strip_inline_md_wrappers(first_trimmed[hashes + 1..].trim());
+        if !heading.is_empty() {
+            return (truncate_chars(&heading, 80), rest);
+        }
+    }
+
+    // Case 2: Non-heading first line. Strip leading list/quote/bold markers.
+    let cleaned = strip_inline_md_wrappers(strip_leading_list_marker(first_trimmed));
+    if !cleaned.is_empty() && cleaned.chars().count() <= 60 && !rest.is_empty() {
+        return (cleaned, rest);
+    }
+
+    // Case 3: Single paragraph or long lead sentence -> synthesize a crisp title and keep full body.
+    let sentence = first_sentence(&cleaned);
+    let title = truncate_chars(sentence, 48);
+    (title, trimmed.to_owned())
+}
+
+fn strip_leading_list_marker(line: &str) -> &str {
+    let mut s = line.trim_start();
+    while let Some(rest) = s.strip_prefix('>') {
+        s = rest.trim_start();
+    }
+    for prefix in ["- ", "* ", "+ ", "• "] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            return rest.trim_start();
+        }
+    }
+    let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+    if digits > 0
+        && let Some(after) = s.get(digits..)
+        && let Some(rest) = after.strip_prefix(". ").or_else(|| after.strip_prefix("、"))
+    {
+        return rest.trim_start();
+    }
+    s
+}
+
+fn strip_inline_md_wrappers(s: &str) -> String {
+    let mut cur = s.trim();
+    loop {
+        let next = cur
+            .strip_prefix("**")
+            .and_then(|v| v.strip_suffix("**"))
+            .or_else(|| cur.strip_prefix("__").and_then(|v| v.strip_suffix("__")))
+            .or_else(|| cur.strip_prefix('`').and_then(|v| v.strip_suffix('`')))
+            .map(str::trim);
+        match next {
+            Some(inner) if !inner.is_empty() => cur = inner,
+            _ => break,
+        }
+    }
+    cur.to_owned()
+}
+
+fn first_sentence(s: &str) -> &str {
+    for (idx, ch) in s.char_indices() {
+        if matches!(ch, '。' | '！' | '？') {
+            return s[..idx].trim();
+        }
+        if matches!(ch, '.' | '!' | '?')
+            && s[idx + ch.len_utf8()..].starts_with(char::is_whitespace)
+        {
+            return s[..idx].trim();
+        }
+    }
+    s.trim()
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let collected: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{}…", collected.trim_end())
+    } else {
+        collected
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_todo_draft_from_markdown;
+
+    #[test]
+    fn extracts_markdown_heading_as_title_and_keeps_body() {
+        let md = "# WorkHub 全站自适应布局设计与实现方案\n\n假设我们正在设计一个综合工作平台。\n\n包含多端适配。";
+        let (title, detail) = extract_todo_draft_from_markdown(md);
+        assert_eq!(title, "WorkHub 全站自适应布局设计与实现方案");
+        assert!(detail.starts_with("假设我们正在设计一个综合工作平台。"));
+        assert!(!detail.contains("# WorkHub"));
+    }
+
+    #[test]
+    fn extracts_short_lead_line_and_long_paragraph_safely() {
+        let (t1, d1) = extract_todo_draft_from_markdown("**支持导出 CSV 报表**\n需要兼容 UTF-8 BOM。");
+        assert_eq!(t1, "支持导出 CSV 报表");
+        assert_eq!(d1, "需要兼容 UTF-8 BOM。");
+
+        let long = "我们需要重构整个认证模块以支持多租户 SSO 登录与细粒度权限校验，并在所有终端同步生效。其余细节见下方说明。";
+        let (t2, d2) = extract_todo_draft_from_markdown(long);
+        assert_eq!(
+            t2,
+            "我们需要重构整个认证模块以支持多租户 SSO 登录与细粒度权限校验，并在所有终端同步生效"
+        );
+        assert_eq!(d2, long);
     }
 }

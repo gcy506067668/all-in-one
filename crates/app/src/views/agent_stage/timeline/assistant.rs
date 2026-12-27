@@ -272,6 +272,7 @@ impl AioApp {
         let copy_key = format!("msg-{idx}");
         let is_copied = self.copied_key.as_deref() == Some(copy_key.as_str());
         let copy_sid = session_id.to_owned();
+        let todo_sid = session_id.to_owned();
         let copy_key_click = copy_key.clone();
         let interactive_prompt = allow_interactive_choices
             .then(|| meta.interactive_prompt.clone())
@@ -445,6 +446,36 @@ impl AioApp {
                                 }),
                             )
                             .child(if is_copied { "已复制" } else { "复制" }),
+                        )
+                        .child(
+                            crate::ui::ghost_pill_trigger(
+                                SharedString::from(format!(
+                                    "{}-todo-btn-{idx}",
+                                    rctx.slot.id_prefix()
+                                )),
+                                false,
+                            )
+                            .h(px(26.0))
+                            .px_2()
+                            .rounded(px(crate::theme::RADIUS_SM))
+                            .text_size(crate::theme::text_caption())
+                            .text_color(c(TEXT_MUTED))
+                            .tooltip(tip("将该回复转为需求池待办"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if let Some(snap) = this.service.session_snapshot(&todo_sid)
+                                    && let Some(aio_workbench::TimelineItem::AssistantMessage {
+                                        text,
+                                        ..
+                                    }) = snap.timeline.get(idx).map(AsRef::as_ref)
+                                {
+                                    let text = text.clone();
+                                    this.open_new_todo_modal_from_message(
+                                        &todo_sid, &text, window, cx,
+                                    );
+                                }
+                            }))
+                            .child(icon(IconName::Inbox, 12.0).text_color(c(TEXT_MUTED)))
+                            .child("转需求"),
                         ),
                 )
             })
