@@ -536,18 +536,24 @@ impl AioApp {
         let sub_todo_quick = cx.subscribe_in(
             &todo_drawer.quick_input,
             window,
-            |this, _state, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
+            |this, _state, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => {
                     this.submit_quick_todo(window, cx);
+                }
+                InputEvent::Change | InputEvent::Focus | InputEvent::Blur => {
+                    cx.notify();
                 }
             },
         );
         let sub_todo_edit_title = cx.subscribe_in(
             &todo_drawer.edit_title_input,
             window,
-            |this, _state, event: &InputEvent, _window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
+            |this, _state, event: &InputEvent, _window, cx| match event {
+                InputEvent::PressEnter { .. } => {
                     this.save_edit_todo(cx);
+                }
+                InputEvent::Change | InputEvent::Focus | InputEvent::Blur => {
+                    cx.notify();
                 }
             },
         );
@@ -777,6 +783,7 @@ impl AioApp {
                     WorkbenchEvent::VaultChanged => {
                         *vault_changed = true;
                     }
+                    WorkbenchEvent::TodosChanged => {}
                     _ => {}
                 }
             };

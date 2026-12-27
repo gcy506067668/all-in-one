@@ -184,6 +184,22 @@ impl AioApp {
             }
             return false;
         }
+        if self.active_modal.is_none()
+            && self.todo_drawer.open
+            && self.todo_drawer.has_input_focus(window, cx)
+        {
+            if keystroke.key == "escape" {
+                if self.todo_drawer.editing_id.is_some() {
+                    self.todo_drawer.editing_id = None;
+                    cx.notify();
+                } else {
+                    window.blur(cx);
+                    cx.notify();
+                }
+                return true;
+            }
+            return false;
+        }
         if (self.domain == DomainTab::Terminal || (self.domain == DomainTab::Agent && self.dock_open))
             && self.terminal.read(cx).has_focus(window, cx)
         {

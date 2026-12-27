@@ -84,6 +84,20 @@ pub struct TodoDrawerState {
 }
 
 impl TodoDrawerState {
+    pub fn has_input_focus(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.quick_input.read(cx).focus_handle(cx).is_focused(window)
+            || self
+                .edit_title_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .edit_detail_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+    }
+
     pub fn new(window: &mut Window, cx: &mut Context<AioApp>) -> Self {
         let quick_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("输入需求或待办标题，Enter 快速添加…")
@@ -177,6 +191,7 @@ impl AioApp {
             Ok(_) => {
                 self.todo_drawer.quick_input.update(cx, |st, cx| {
                     st.set_value("", window, cx);
+                    st.focus(window, cx);
                 });
                 if !self.todo_drawer.filter.matches(TodoStatus::Backlog) {
                     self.todo_drawer.filter = TodoStatusFilter::Open;
@@ -567,13 +582,20 @@ impl AioApp {
                     ),
             );
 
-        // Quick-add Vibrancy recessed input + priority dropdown (Enter submits directly; no white block).
+        // Quick-add Vibrancy recessed input + priority dropdown + explicit tactile submit button.
         let quick_focused = self
             .todo_drawer
             .quick_input
             .read(cx)
             .focus_handle(cx)
             .is_focused(window);
+        let quick_has_text = !self
+            .todo_drawer
+            .quick_input
+            .read(cx)
+            .value()
+            .trim()
+            .is_empty();
         let quick_focus_ent = self.todo_drawer.quick_input.clone();
         let quick_blur_ent = self.todo_drawer.quick_input.clone();
 
@@ -623,6 +645,9 @@ impl AioApp {
                                 p.update(cx, |st, cx| st.dismiss(window, cx));
                                 let _ = app.update(cx, |this, cx| {
                                     this.todo_drawer.draft_priority = prio;
+                                    this.todo_drawer.quick_input.update(cx, |st, cx| {
+                                        st.focus(window, cx);
+                                    });
                                     cx.notify();
                                 });
                             })
@@ -777,7 +802,59 @@ impl AioApp {
                                 ),
                             ),
                     )
-                    .child(draft_priority_dropdown),
+                    .child(draft_priority_dropdown)
+                    .child(
+                        div()
+                            .id("todo-quick-submit")
+                            .flex_shrink_0()
+                            .h(px(32.0))
+                            .px_2p5()
+                            .rounded(px(RADIUS_MD))
+                            .bg(c(if quick_has_text { BG_ACTIVE } else { BG_INPUT }))
+                            .border_1()
+                            .border_color(c(if quick_has_text {
+                                BORDER_STRONG
+                            } else {
+                                BORDER_SUBTLE
+                            }))
+                            .shadow(control_inset_shadow())
+                            .cursor_pointer()
+                            .hover(|s| {
+                                s.bg(c(BG_HOVER))
+                                    .border_color(c(BORDER_STRONG))
+                                    .text_color(c(TEXT_PRIMARY))
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap_1()
+                            .text_size(text_caption())
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(c(if quick_has_text {
+                                TEXT_PRIMARY
+                            } else {
+                                TEXT_SECONDARY
+                            }))
+                            .tooltip(tip("添加到需求池 (Enter)"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let empty = this
+                                    .todo_drawer
+                                    .quick_input
+                                    .read(cx)
+                                    .value()
+                                    .trim()
+                                    .is_empty();
+                                if empty {
+                                    this.todo_drawer.quick_input.update(cx, |st, cx| {
+                                        st.focus(window, cx);
+                                    });
+                                    cx.notify();
+                                } else {
+                                    this.submit_quick_todo(window, cx);
+                                }
+                            }))
+                            .child("添加"),
+                    ),
             )
             .child(
                 div()
@@ -864,9 +941,9 @@ impl AioApp {
                         .text_size(text_micro())
                         .text_color(c(TEXT_MUTED))
                         .child(if mcp_enabled {
-                            "可在上方直接输入，或在对话中让智能体帮你记录到需求池"
+                            "可在上方输入后按 Enter 或点「添加」，或在对话中让智能体帮你记录"
                         } else {
-                            "可在上方直接输入，或在「设置 → 智能体」开启对话 MCP 自动录入"
+                            "可在上方输入后按 Enter 或点「添加」，或在「设置 → 智能体」开启 MCP 自动录入"
                         }),
                 )
                 .into_any_element()
