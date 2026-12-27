@@ -1060,7 +1060,16 @@ impl VaultView {
                                     )
                                 } else {
                                     row.child(
-                                        icon_action_trigger("wiki-del-doc-btn", false)
+                                        div()
+                                            .id("wiki-del-doc-btn")
+                                            .w(px(28.0))
+                                            .h(px(28.0))
+                                            .rounded(px(RADIUS_MD))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_color(c(TEXT_SECONDARY))
                                             .hover(|s| {
                                                 s.bg(c(ACCENT_RED_BG)).text_color(c(ACCENT_RED))
                                             })
@@ -1082,17 +1091,26 @@ impl VaultView {
                                     .bg(c(BORDER_SUBTLE)),
                             )
                             .child(
-                                ghost_pill_trigger("wiki-toggle-ai-panel", ai_open)
+                                div()
+                                    .id("wiki-toggle-ai-panel")
                                     .h(px(28.0))
                                     .px_2p5()
+                                    .rounded(px(RADIUS_MD))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
                                     .text_size(text_caption())
                                     .when(ai_open, |b| {
-                                        b.bg(c(ACCENT_BLUE_BG))
-                                            .text_color(c(ACCENT_BLUE_TEXT))
-                                            .hover(|s| {
-                                                s.bg(c(ACCENT_BLUE_BG))
-                                                    .text_color(c(ACCENT_BLUE_TEXT))
-                                            })
+                                        b.bg(c(ACCENT_BLUE_BG)).text_color(c(ACCENT_BLUE_TEXT))
+                                    })
+                                    .when(!ai_open, |b| b.text_color(c(TEXT_SECONDARY)))
+                                    .hover(move |s| {
+                                        if ai_open {
+                                            s.bg(c(ACCENT_BLUE_BG)).text_color(c(ACCENT_BLUE_TEXT))
+                                        } else {
+                                            s.bg(c(BG_HOVER)).text_color(c(TEXT_PRIMARY))
+                                        }
                                     })
                                     .tooltip(tip(if ai_open {
                                         "收起右侧 AI 知识库助手"
