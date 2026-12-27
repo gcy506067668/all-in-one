@@ -24,7 +24,7 @@ use crate::theme::{
 };
 use crate::ui::{
     control_inset_shadow, icon_action_trigger, icon_badge_box, menu_divider, menu_item_row,
-    menu_panel, subtle_chip, surface_card,
+    menu_panel, surface_card,
 };
 
 const ALL_TODO_STATUSES: [TodoStatus; 4] = [
@@ -700,7 +700,7 @@ impl AioApp {
                     ),
             )
             .child(
-                // Metadata bar: status + priority dropdowns + project & tag chips
+                // Property bar: uniform-height controls on the left, project context on the right
                 div()
                     .px_5()
                     .py_2p5()
@@ -708,17 +708,31 @@ impl AioApp {
                     .border_color(c(BORDER_SUBTLE))
                     .flex_shrink_0()
                     .flex()
-                    .flex_wrap()
                     .items_center()
-                    .gap_2()
-                    .child(status_dropdown)
-                    .child(prio_dropdown)
+                    .justify_between()
+                    .gap_3()
                     .child(
-                        subtle_chip()
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(status_dropdown)
+                            .child(prio_dropdown),
+                    )
+                    .child(
+                        div()
                             .h(px(26.0))
-                            .px_2()
+                            .px_2p5()
                             .rounded(px(RADIUS_MD))
+                            .bg(c(BG_INPUT))
+                            .border_1()
+                            .border_color(c(BORDER_SUBTLE))
+                            .shadow(control_inset_shadow())
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
                             .text_size(text_micro())
+                            .text_color(c(TEXT_SECONDARY))
                             .child(
                                 icon(
                                     if proj_name.is_some() {
@@ -731,14 +745,7 @@ impl AioApp {
                                 .text_color(c(TEXT_MUTED)),
                             )
                             .child(proj_name.unwrap_or_else(|| "全局待办".to_owned())),
-                    )
-                    .children(item.tags.iter().map(|tag| {
-                        subtle_chip()
-                            .h(px(22.0))
-                            .px_2()
-                            .text_size(text_micro())
-                            .child(format!("#{tag}"))
-                    })),
+                    ),
             )
             .child(
                 // Scrollable reading body
@@ -774,6 +781,41 @@ impl AioApp {
                             .text_color(c(TEXT_MUTED))
                             .child("暂无详细描述，点击下方「编辑」可补充背景说明或验收标准。")
                             .into_any_element(),
+                    })
+                    .when(!item.tags.is_empty(), |body| {
+                        body.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_size(text_caption())
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(c(TEXT_SECONDARY))
+                                        .child("标签"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap_1p5()
+                                        .children(item.tags.iter().map(|tag| {
+                                            div()
+                                                .h(px(24.0))
+                                                .px_2()
+                                                .rounded(px(RADIUS_SM))
+                                                .bg(c(BG_INPUT))
+                                                .border_1()
+                                                .border_color(c(BORDER_SUBTLE))
+                                                .flex()
+                                                .items_center()
+                                                .text_size(text_micro())
+                                                .text_color(c(TEXT_SECONDARY))
+                                                .child(format!("#{tag}"))
+                                        })),
+                                ),
+                        )
                     })
                     .when(!item.related_files.is_empty(), |body| {
                         let count = item.related_files.len();
