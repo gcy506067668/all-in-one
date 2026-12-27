@@ -227,6 +227,14 @@ impl AioApp {
                 self.confirm_todo_editor(window, cx);
                 return true;
             }
+            if keystroke.key == "c"
+                && (keystroke.modifiers.control || keystroke.modifiers.platform)
+                && !keystroke.modifiers.shift
+                && self.todo_drawer.editor_mode == crate::views::markdown_editor::MarkdownEditorMode::Preview
+                && self.try_copy_window_selection(window, cx)
+            {
+                return true;
+            }
             return false;
         }
         if (self.domain == DomainTab::Terminal || (self.domain == DomainTab::Agent && self.dock_open))

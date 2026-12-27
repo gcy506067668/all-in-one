@@ -20,7 +20,7 @@ use gpui::{
 use gpui_component::{
     Sizable,
     button::{Button, ButtonVariants},
-    input::{InputState, TextareaState},
+    input::{InputEvent, InputState, TextareaState},
     popover::Popover,
 };
 
@@ -31,6 +31,7 @@ use crate::ui::{
     menu_panel, menu_section_header, subtle_chip, surface_shadow,
 };
 use crate::views::agent_stage::{PendingContextRef, TimelineSlot};
+use crate::views::markdown_editor::MarkdownEditorMode;
 
 #[derive(Clone, PartialEq, Eq, Default, Debug)]
 pub enum TodoDrawerScope {
@@ -79,22 +80,49 @@ pub struct TodoDrawerState {
     pub batch_mode: bool,
     pub selected_ids: HashSet<String>,
     pub editor_project_id: Option<String>,
+    pub editor_status: TodoStatus,
     pub editor_priority: TodoPriority,
+    pub editor_mode: MarkdownEditorMode,
     pub editor_source_session_id: Option<String>,
     pub editor_title_input: Entity<InputState>,
     pub editor_detail_input: Entity<TextareaState>,
+    pub editor_tags_input: Entity<InputState>,
     pub detail_md_cache: crate::views::markdown::MarkdownTextViewCache,
+    _editor_subs: Vec<gpui::Subscription>,
 }
 
 impl TodoDrawerState {
     pub fn new(window: &mut Window, cx: &mut Context<AioApp>) -> Self {
         let editor_title_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("例如：支持跨项目搜索与导出")
+            InputState::new(window, cx).placeholder("输入需求标题，例如：支持跨项目搜索与导出")
         });
         let editor_detail_input = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .auto_grow(5, 10)
-                .placeholder("需求背景、预期效果、关键约束或验收标准（可选）")
+                .submit_on_enter(false)
+                .soft_wrap(true)
+                .placeholder("输入需求背景、预期效果、关键约束或验收标准（支持 Markdown）...")
+        });
+        let editor_tags_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("添加标签，用逗号或空格分隔，如 ui, refactor（可选）")
+        });
+        let detail_sub = cx.subscribe(&editor_detail_input, |this, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change)
+                && matches!(this.active_modal, Some(ActiveModal::TodoEditor { .. }))
+                && this.todo_drawer.editor_mode != MarkdownEditorMode::Edit
+            {
+                cx.notify();
+            }
+        });
+        let title_sub = cx.subscribe(&editor_title_input, |this, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change)
+                && this
+                    .modal_error
+                    .as_ref()
+                    .is_some_and(|e| e.field == ModalErrorField::TodoTitle)
+            {
+                this.modal_error = None;
+                cx.notify();
+            }
         });
         Self {
             open: false,
@@ -104,11 +132,15 @@ impl TodoDrawerState {
             batch_mode: false,
             selected_ids: HashSet::new(),
             editor_project_id: None,
+            editor_status: TodoStatus::Backlog,
             editor_priority: TodoPriority::Medium,
+            editor_mode: MarkdownEditorMode::Edit,
             editor_source_session_id: None,
             editor_title_input,
             editor_detail_input,
+            editor_tags_input,
             detail_md_cache: crate::views::markdown::MarkdownTextViewCache::default(),
+            _editor_subs: vec![detail_sub, title_sub],
         }
     }
 
@@ -165,9 +197,11 @@ impl AioApp {
             None,
             default_project_id,
             self.selected_session_id.clone(),
+            TodoStatus::Backlog,
             TodoPriority::Medium,
             String::new(),
             String::new(),
+            Vec::new(),
             window,
             cx,
         );
@@ -383,9 +417,11 @@ impl AioApp {
             Some(item.id.clone()),
             project_id,
             item.source_session_id.clone(),
+            item.status,
             item.priority,
             item.title.clone(),
             item.detail.clone(),
+            item.tags.clone(),
             window,
             cx,
         );
@@ -397,14 +433,18 @@ impl AioApp {
         editing_id: Option<String>,
         project_id: Option<String>,
         source_session_id: Option<String>,
+        status: TodoStatus,
         priority: TodoPriority,
         title: String,
         detail: String,
+        tags: Vec<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.todo_drawer.editor_project_id = project_id;
+        self.todo_drawer.editor_status = status;
         self.todo_drawer.editor_priority = priority;
+        self.todo_drawer.editor_mode = MarkdownEditorMode::Edit;
         self.todo_drawer.editor_source_session_id = source_session_id;
         self.modal_error = None;
         self.todo_drawer.editor_title_input.update(cx, |st, cx| {
@@ -413,6 +453,10 @@ impl AioApp {
         });
         self.todo_drawer.editor_detail_input.update(cx, |st, cx| {
             st.set_value(detail, window, cx);
+        });
+        let tags_text = tags.join(", ");
+        self.todo_drawer.editor_tags_input.update(cx, |st, cx| {
+            st.set_value(tags_text, window, cx);
         });
         self.active_modal = Some(ActiveModal::TodoEditor { editing_id });
         cx.notify();
@@ -447,7 +491,9 @@ impl AioApp {
             .value()
             .trim()
             .to_owned();
+        let tags = parse_todo_tags_input(&self.todo_drawer.editor_tags_input.read(cx).value());
         let project_id = self.todo_drawer.editor_project_id.clone();
+        let status = self.todo_drawer.editor_status;
         let priority = self.todo_drawer.editor_priority;
 
         match editing_id {
@@ -462,13 +508,26 @@ impl AioApp {
                     title,
                     detail: detail.clone(),
                     priority,
-                    tags: Vec::new(),
+                    tags,
                     source_session_id,
                     related_files: Vec::new(),
                 }) {
-                    Ok(_) => {
-                        if !self.todo_drawer.filter.matches(TodoStatus::Backlog) {
-                            self.todo_drawer.filter = TodoStatusFilter::Open;
+                    Ok(created) => {
+                        if status != TodoStatus::Backlog {
+                            let _ = self.service.update_todo(
+                                &created.id,
+                                TodoPatch {
+                                    status: Some(status),
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                        if !self.todo_drawer.filter.matches(status) {
+                            self.todo_drawer.filter = if status.is_open() {
+                                TodoStatusFilter::Open
+                            } else {
+                                TodoStatusFilter::All
+                            };
                         }
                         if self.todo_drawer.priority_filter.is_some_and(|p| p != priority) {
                             self.todo_drawer.priority_filter = None;
@@ -501,7 +560,9 @@ impl AioApp {
                 TodoPatch {
                     title: Some(title),
                     detail: Some(detail),
+                    status: Some(status),
                     priority: Some(priority),
+                    tags: Some(tags),
                     project_id: Some(project_id),
                     ..Default::default()
                 },
@@ -2169,6 +2230,13 @@ fn first_sentence(s: &str) -> &str {
     s.trim()
 }
 
+fn parse_todo_tags_input(raw: &str) -> Vec<String> {
+    raw.split(|c: char| matches!(c, ',' | '，' | ';' | '；') || c.is_whitespace())
+        .map(|s| s.trim().trim_start_matches('#').to_owned())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 fn truncate_chars(s: &str, max_chars: usize) -> String {
     let mut chars = s.chars();
     let collected: String = chars.by_ref().take(max_chars).collect();
@@ -2183,10 +2251,19 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 mod tests {
     use super::{
         build_convert_messages_to_todo_prompt, build_convert_reply_to_todo_prompt,
-        seed_turn_indices,
+        parse_todo_tags_input, seed_turn_indices,
     };
     use aio_workbench::TimelineItem;
     use std::sync::Arc;
+
+    #[test]
+    fn parse_todo_tags_handles_mixed_delimiters_and_hash_prefix() {
+        assert_eq!(
+            parse_todo_tags_input(" #ui, refactor，#api; backend  #  "),
+            vec!["ui", "refactor", "api", "backend"]
+        );
+        assert!(parse_todo_tags_input("   ,,,  ").is_empty());
+    }
 
     #[test]
     fn latest_reply_prompt_targets_previous_message_and_aio_todo_add() {
