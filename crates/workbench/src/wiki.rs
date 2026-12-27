@@ -443,15 +443,209 @@ pub fn read_wiki_document(
     })
 }
 
+/// Internal URI scheme used when rewriting Obsidian-style `[[wikilinks]]` into clickable
+/// standard Markdown links for `TextView` rendering.
+pub const WIKI_LINK_SCHEME: &str = "aio-wiki://";
+
+/// Extracts the credential name from a `secret://...` or `secret:...` link href.
+pub fn parse_secret_href(href: &str) -> Option<String> {
+    let trimmed = href.trim();
+    let sec = trimmed
+        .strip_prefix("secret://")
+        .or_else(|| trimmed.strip_prefix("secret:"))?;
+    let name = percent_encoding::percent_decode_str(sec.trim())
+        .decode_utf8_lossy()
+        .trim()
+        .to_owned();
+    Some(name)
+}
+
+/// Formats a raw wiki link href into a human-readable decoded label for error toasts.
+pub fn decode_wiki_href_display(href: &str) -> String {
+    let stripped = href
+        .trim()
+        .strip_prefix(WIKI_LINK_SCHEME)
+        .unwrap_or_else(|| href.trim());
+    percent_encoding::percent_decode_str(stripped)
+        .decode_utf8_lossy()
+        .into_owned()
+}
+
 /// Resolves a `[[wikilink]]` target text to a relative path in `all_summaries`.
 pub fn resolve_wikilink_path(
     target: &str,
     all_summaries: &[WikiDocumentSummary],
 ) -> Option<String> {
+    resolve_wiki_href(target, None, all_summaries)
+}
+
+/// Resolves a Markdown link `href` or `[[wikilink]]` target (supporting `aio-wiki://`,
+/// percent-encoded paths, `#heading` anchors, `./` and `../` relative paths from
+/// `current_rel_path`, filename stems, and document titles) to a relative path inside the wiki.
+pub fn resolve_wiki_href(
+    href: &str,
+    current_rel_path: Option<&str>,
+    all_summaries: &[WikiDocumentSummary],
+) -> Option<String> {
+    let trimmed = href.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_scheme = trimmed
+        .strip_prefix(WIKI_LINK_SCHEME)
+        .unwrap_or(trimmed);
+    let without_anchor = without_scheme
+        .split('#')
+        .next()
+        .unwrap_or(without_scheme)
+        .split('?')
+        .next()
+        .unwrap_or(without_scheme)
+        .trim();
+    if without_anchor.is_empty() {
+        return None;
+    }
+    let decoded = percent_encoding::percent_decode_str(without_anchor)
+        .decode_utf8_lossy()
+        .replace('\\', "/");
     let lookup = build_link_lookup(all_summaries);
-    resolve_link_target(&lookup, target)
+
+    // 1. Try lexical resolution relative to the current document's folder (e.g. `./b.md`, `../raw/a.md`).
+    if let Some(cur) = current_rel_path
+        && let Some(rel_joined) = join_relative_wiki_path(cur, &decoded)
+        && let Some(&idx) = resolve_link_target(&lookup, &rel_joined)
+    {
+        return all_summaries.get(idx).map(|d| d.rel_path.clone());
+    }
+
+    // 2. Fall back to root-relative path / stem / title lookup.
+    resolve_link_target(&lookup, &decoded)
         .and_then(|&idx| all_summaries.get(idx))
         .map(|d| d.rel_path.clone())
+}
+
+/// Rewrites Obsidian-style `[[wikilinks]]` outside fenced/inline code spans into standard
+/// CommonMark links (`[label](aio-wiki://...)` or `[secret://name](secret://name)`) so
+/// `TextView::markdown` renders them as clickable links.
+pub fn render_wiki_markdown_links(markdown: &str) -> String {
+    if !markdown.contains("[[") {
+        return markdown.to_owned();
+    }
+    let mut out = String::with_capacity(markdown.len() + 32);
+    let mut active_fence: Option<(char, usize)> = None;
+    for chunk in markdown.split_inclusive('\n') {
+        let trimmed = chunk.trim_start();
+        if let Some((fence_ch, fence_len)) = active_fence {
+            out.push_str(chunk);
+            let run = trimmed.chars().take_while(|&c| c == fence_ch).count();
+            if run >= fence_len && trimmed[run..].trim().is_empty() {
+                active_fence = None;
+            }
+            continue;
+        }
+        let first = trimmed.chars().next();
+        if matches!(first, Some('`' | '~')) {
+            let fence_ch = first.unwrap();
+            let run = trimmed.chars().take_while(|&c| c == fence_ch).count();
+            if run >= 3 {
+                active_fence = Some((fence_ch, run));
+                out.push_str(chunk);
+                continue;
+            }
+        }
+        rewrite_wikilinks_in_line(chunk, &mut out);
+    }
+    out
+}
+
+fn rewrite_wikilinks_in_line(line: &str, out: &mut String) {
+    const WIKI_ENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
+        .add(b' ')
+        .add(b'"')
+        .add(b'#')
+        .add(b'%')
+        .add(b'(')
+        .add(b')')
+        .add(b'<')
+        .add(b'>')
+        .add(b'[')
+        .add(b']')
+        .add(b'`');
+
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut in_code_ticks: Option<usize> = None;
+
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            let tick_len = i - start;
+            match in_code_ticks {
+                Some(open_len) if open_len == tick_len => in_code_ticks = None,
+                None => in_code_ticks = Some(tick_len),
+                _ => {}
+            }
+            out.push_str(&line[start..i]);
+            continue;
+        }
+        if in_code_ticks.is_none()
+            && i + 1 < bytes.len()
+            && bytes[i] == b'['
+            && bytes[i + 1] == b'['
+            && let Some(rel_end) = line[i + 2..].find("]]")
+        {
+            let inner = line[i + 2..i + 2 + rel_end].trim();
+            if !inner.is_empty() && !inner.contains('\n') && !inner.contains('[') {
+                if let Some(sec) = inner
+                    .strip_prefix("secret:")
+                    .or_else(|| inner.strip_prefix("SECRET:"))
+                {
+                    let name = sec.trim();
+                    if !name.is_empty() {
+                        let enc = percent_encoding::utf8_percent_encode(name, WIKI_ENCODE_SET);
+                        out.push_str(&format!("[secret://{name}](secret://{enc})"));
+                        i += 2 + rel_end + 2;
+                        continue;
+                    }
+                }
+                let (raw_target, alias) = match inner.split_once('|') {
+                    Some((t, a)) => (t.trim(), a.trim()),
+                    None => (inner, inner.split('#').next().unwrap_or(inner).trim()),
+                };
+                if !raw_target.is_empty() {
+                    let label = if alias.is_empty() { raw_target } else { alias };
+                    let enc = percent_encoding::utf8_percent_encode(raw_target, WIKI_ENCODE_SET);
+                    out.push_str(&format!("[{label}]({WIKI_LINK_SCHEME}{enc})"));
+                    i += 2 + rel_end + 2;
+                    continue;
+                }
+            }
+        }
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+}
+
+fn join_relative_wiki_path(current_rel_path: &str, href: &str) -> Option<String> {
+    let mut parts: Vec<&str> = current_rel_path
+        .rsplit_once('/')
+        .map(|(dir, _)| dir.split('/').filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default();
+    let trimmed = href.trim_start_matches('/');
+    for seg in trimmed.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
 }
 
 /// Writes a Markdown document inside the wiki root after passing the Secret-Lint gate.
@@ -1424,10 +1618,23 @@ fn build_link_lookup(summaries: &[WikiDocumentSummary]) -> HashMap<String, usize
 }
 
 fn resolve_link_target<'a>(map: &'a HashMap<String, usize>, raw: &str) -> Option<&'a usize> {
-    let key = raw.trim().replace('\\', "/").to_lowercase();
-    map.get(&key)
-        .or_else(|| key.strip_suffix(".md").and_then(|k| map.get(k)))
-        .or_else(|| key.rsplit('/').next().and_then(|k| map.get(k)))
+    let cleaned = raw
+        .trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .to_lowercase();
+    if cleaned.is_empty() {
+        return None;
+    }
+    map.get(&cleaned)
+        .or_else(|| cleaned.strip_suffix(".md").and_then(|k| map.get(k)))
+        .or_else(|| {
+            cleaned.rsplit('/').next().and_then(|file| {
+                map.get(file)
+                    .or_else(|| file.strip_suffix(".md").and_then(|stem| map.get(stem)))
+            })
+        })
 }
 
 fn section_sort_rank(section: WikiSection) -> u8 {
@@ -1645,5 +1852,54 @@ mod tests {
         assert!(prompt.contains("归并更新"));
         assert!(prompt.contains("prod-mysql"));
         assert!(prompt.contains("WorkHub"));
+    }
+
+    #[test]
+    fn resolves_markdown_hrefs_and_rewrites_wikilinks_outside_code() {
+        let dir = tempfile::tempdir().unwrap();
+        ensure_wiki_layout(dir.path()).unwrap();
+        write_wiki_document(
+            dir.path(),
+            "wiki/workhub/需求池.md",
+            "---\ntitle: \"WorkHub 需求池\"\n---\n\n# WorkHub 需求池\n",
+            false,
+        )
+        .unwrap();
+        write_wiki_document(
+            dir.path(),
+            "raw/2026-12-27-note.md",
+            "# 原始素材\n",
+            false,
+        )
+        .unwrap();
+        let docs = list_wiki_documents(dir.path()).unwrap();
+
+        assert_eq!(
+            resolve_wiki_href("wiki/workhub/需求池.md", Some("index.md"), &docs).as_deref(),
+            Some("wiki/workhub/需求池.md")
+        );
+        assert_eq!(
+            resolve_wiki_href("./wiki/workhub/%E9%9C%80%E6%B1%82%E6%B1%A0.md#top", Some("index.md"), &docs)
+                .as_deref(),
+            Some("wiki/workhub/需求池.md")
+        );
+        assert_eq!(
+            resolve_wiki_href("aio-wiki://WorkHub%20%E9%9C%80%E6%B1%82%E6%B1%A0", Some("index.md"), &docs)
+                .as_deref(),
+            Some("wiki/workhub/需求池.md")
+        );
+        assert_eq!(
+            resolve_wiki_href("../../raw/2026-12-27-note.md", Some("wiki/workhub/需求池.md"), &docs)
+                .as_deref(),
+            Some("raw/2026-12-27-note.md")
+        );
+
+        let rewritten = render_wiki_markdown_links(
+            "参考 [[WorkHub 需求池]] 与 [[wiki/workhub/需求池|需求汇总]] 和 `[[不改代码]]`\n```\n[[也不改代码块]]\n```\n",
+        );
+        assert!(rewritten.contains("[WorkHub 需求池](aio-wiki://WorkHub%20%E9%9C%80%E6%B1%82%E6%B1%A0)"));
+        assert!(rewritten.contains("[需求汇总](aio-wiki://wiki/workhub/%E9%9C%80%E6%B1%82%E6%B1%A0)"));
+        assert!(rewritten.contains("`[[不改代码]]`"));
+        assert!(rewritten.contains("[[也不改代码块]]"));
     }
 }

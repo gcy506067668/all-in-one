@@ -56,5 +56,6 @@ pub use wiki::{
     create_raw_capture, delete_wiki_document,
     ensure_wiki_layout, extract_secret_refs, extract_wikilinks, list_wiki_documents,
     normalize_wiki_rel_path, parse_frontmatter, prepare_staging_mirror, read_wiki_document,
+    decode_wiki_href_display, parse_secret_href, render_wiki_markdown_links, resolve_wiki_href,
     resolve_wikilink_path, scan_plaintext_secrets, search_wiki, write_wiki_document,
 };

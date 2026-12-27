@@ -1124,11 +1124,13 @@ impl VaultView {
                     cx,
                 )
             } else {
+                let rendered_md = aio_workbench::render_wiki_markdown_links(&doc.content);
                 let tv_state = self.markdown_cache.get_or_update(
                     &format!("wiki-md-{rel_path}"),
-                    &doc.content,
+                    &rendered_md,
                     cx,
                 );
+                let weak_vault = cx.entity().downgrade();
                 div()
                     .id("wiki-doc-reader-scroll")
                     .flex_1()
@@ -1209,7 +1211,21 @@ impl VaultView {
                             .text_color(c(TEXT_PRIMARY))
                             .child(
                                 crate::theme::apply_prose_text_view(TextView::new(&tv_state))
-                                    .selectable(true),
+                                    .selectable(true)
+                                    .on_link_click(move |href, _ev, _window, cx| {
+                                        let target = href.to_string();
+                                        if target.starts_with("http://")
+                                            || target.starts_with("https://")
+                                        {
+                                            cx.open_url(&target);
+                                            return;
+                                        }
+                                        if let Some(vault) = weak_vault.upgrade() {
+                                            vault.update(cx, |this, cx| {
+                                                this.open_wiki_href(&target, cx);
+                                            });
+                                        }
+                                    }),
                             ),
                     )
                     .when(

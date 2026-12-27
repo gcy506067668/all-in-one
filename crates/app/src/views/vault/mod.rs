@@ -14,7 +14,8 @@ use aio_workbench::{
     VaultEntry, VaultEntryDraft, VaultEntryKind, VaultEnv, VaultSecretField, VaultSecretPayload,
     VaultTerminalBinding, WikiDocument, WikiDocumentSummary, WikiSearchHit, WikiSection,
     WorkbenchService, create_raw_capture, delete_wiki_document, ensure_wiki_layout,
-    list_wiki_documents, parse_tags, read_wiki_document, resolve_wikilink_path, score_vault_entry,
+    decode_wiki_href_display, list_wiki_documents, parse_secret_href, parse_tags,
+    read_wiki_document, resolve_wiki_href, score_vault_entry,
     search_wiki, write_wiki_document,
 };
 use crate::views::markdown_editor::{MarkdownEditorMode, new_markdown_editor_state};
@@ -453,11 +454,41 @@ impl VaultView {
     }
 
     pub(super) fn open_wikilink(&mut self, target: &str, cx: &mut Context<Self>) {
-        if let Some(rel) = resolve_wikilink_path(target, &self.wiki_docs) {
-            self.open_wiki_doc(rel, cx);
-        } else {
-            cx.emit(VaultEvent::Toast(format!("未找到双向链接目标「{target}」")));
+        self.open_wiki_href(target, cx);
+    }
+
+    pub(super) fn open_wiki_href(&mut self, href: &str, cx: &mut Context<Self>) {
+        let trimmed = href.trim();
+        if let Some(name) = parse_secret_href(trimmed) {
+            cx.emit(VaultEvent::OpenSecretsModal {
+                ref_name: (!name.is_empty()).then_some(name),
+            });
+            return;
         }
+        if self.doc_editing && self.doc_dirty {
+            cx.emit(VaultEvent::Toast(
+                "当前文档有未保存修改，请先保存或取消编辑后再跳转".to_owned(),
+            ));
+            return;
+        }
+        let current = self.selected_doc_path.as_deref();
+        if let Some(rel) = resolve_wiki_href(trimmed, current, &self.wiki_docs) {
+            self.doc_editing = false;
+            self.open_wiki_doc(rel, cx);
+            return;
+        }
+        // Retry once after refreshing the local index in case AI just created the target page.
+        if let Ok(fresh_docs) = list_wiki_documents(&self.wiki_root) {
+            let found = resolve_wiki_href(trimmed, current, &fresh_docs);
+            self.wiki_docs = fresh_docs;
+            if let Some(rel) = found {
+                self.doc_editing = false;
+                self.open_wiki_doc(rel, cx);
+                return;
+            }
+        }
+        let decoded = decode_wiki_href_display(trimmed);
+        cx.emit(VaultEvent::Toast(format!("未找到知识库文档「{decoded}」")));
     }
 
     pub(super) fn begin_edit_active_doc(&mut self, window: &mut Window, cx: &mut Context<Self>) {
