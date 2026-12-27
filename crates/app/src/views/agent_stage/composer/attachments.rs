@@ -218,7 +218,10 @@ fn render_pending_ref_chip(
                 .items_center()
                 .justify_center()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(on_remove))
+                .on_click(cx.listener(move |this, ev, window, cx| {
+                    cx.stop_propagation();
+                    on_remove(this, ev, window, cx);
+                }))
                 .child(icon(IconName::X, 10.5).text_color(c(TEXT_MUTED))),
         )
 }
@@ -637,6 +640,10 @@ impl AioApp {
                                     ACCENT_BLUE,
                                 ),
                             };
+                        let todo_preview_id = match ctx_ref {
+                            PendingContextRef::Todo(todo) => Some(todo.id.clone()),
+                            _ => None,
+                        };
                         render_pending_ref_chip(
                             PendingRefChipSpec {
                                 id_prefix: format!("{prefix}-pending-ctx-ref"),
@@ -653,6 +660,13 @@ impl AioApp {
                             move |this, _, _, cx| this.remove_pending_context_ref_for(slot, idx, cx),
                             cx,
                         )
+                        .when_some(todo_preview_id, |chip, todo_id| {
+                            chip.cursor_pointer().on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.open_todo_detail_modal(todo_id.clone(), cx);
+                                },
+                            ))
+                        })
                     }))
                     .when(show_clear_all, |row| {
                         row.child(render_clear_all_link(

@@ -406,7 +406,9 @@ impl AioApp {
                                     .flex_wrap()
                                     .items_center()
                                     .gap_1p5()
-                                    .children(vault_refs.iter().map(|badge| {
+                                    .children(vault_refs.iter().enumerate().map(|(bi, badge)| {
+                                        let todo_lookup =
+                                            badge.strip_prefix("需求: ").map(ToOwned::to_owned);
                                         let (badge_icon, fg, bg, border, label) =
                                             if let Some(rest) = badge.strip_prefix("需求: ") {
                                                 (
@@ -459,6 +461,10 @@ impl AioApp {
                                                 )
                                             };
                                         div()
+                                            .id(SharedString::from(format!(
+                                                "{}-user-badge-{idx}-{bi}",
+                                                rctx.slot.id_prefix()
+                                            )))
                                             .px_2()
                                             .py(px(2.0))
                                             .rounded_md()
@@ -470,6 +476,41 @@ impl AioApp {
                                             .gap_1()
                                             .text_size(crate::theme::text_caption())
                                             .text_color(c(fg))
+                                            .when_some(todo_lookup, |pill, needle| {
+                                                pill.cursor_pointer()
+                                                    .hover(|s| s.border_color(c(ACCENT_BLUE)))
+                                                    .tooltip(tip("点击预览需求详情"))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            let stripped_title = needle
+                                                                .split_once("] ")
+                                                                .map(|(_, t)| t)
+                                                                .unwrap_or(needle.as_str());
+                                                            let matched = this
+                                                                .service
+                                                                .list_todos(None)
+                                                                .into_iter()
+                                                                .find(|t| {
+                                                                    format!(
+                                                                        "[{}] {}",
+                                                                        t.priority.label(),
+                                                                        t.title
+                                                                    ) == needle
+                                                                        || t.title == stripped_title
+                                                                });
+                                                            if let Some(todo) = matched {
+                                                                this.open_todo_detail_modal(
+                                                                    todo.id, cx,
+                                                                );
+                                                            } else {
+                                                                this.show_toast(
+                                                                    "该需求已不存在于需求池",
+                                                                    cx,
+                                                                );
+                                                            }
+                                                        },
+                                                    ))
+                                            })
                                             .child(icon(badge_icon, 12.0).text_color(c(fg)))
                                             .child(label)
                                     })),

@@ -88,29 +88,7 @@ impl PendingContextRef {
 
     pub fn tooltip_text(&self) -> String {
         match self {
-            Self::Todo(t) => {
-                let mut lines = vec![format!(
-                    "需求 · {} · {}优先级",
-                    t.status.label(),
-                    t.priority.label()
-                )];
-                lines.push(t.title.clone());
-                if let Some(preview) = t.detail.lines().map(str::trim).find(|l| !l.is_empty()) {
-                    let mut chars = preview.chars();
-                    let short: String = chars.by_ref().take(80).collect();
-                    if chars.next().is_some() {
-                        lines.push(format!("{short}…"));
-                    } else {
-                        lines.push(short);
-                    }
-                }
-                if !t.related_files.is_empty() {
-                    lines.push(format!("关联 {} 个文件 · 发送时自动注入完整需求上下文", t.related_files.len()));
-                } else {
-                    lines.push("发送时自动注入完整需求标题与描述".to_owned());
-                }
-                lines.join("\n")
-            }
+            Self::Todo(_) => "点击预览需求详情 · 发送时自动注入完整需求上下文".to_owned(),
             Self::Session(_) => {
                 "发送时自动带入该历史会话上下文（超长会话将自动 AI 提炼并缓存）".to_owned()
             }
