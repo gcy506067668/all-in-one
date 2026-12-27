@@ -15,8 +15,9 @@ use std::time::Duration;
 use aio_agent::{AgentKind, Target};
 use aio_platform::ExecutionEnv;
 use aio_workbench::{
-    AgentInstallEvent, AgentInstallOutcome, AgentQuickProbe, format_login_command,
-    install_spec_for, push_install_log_line, quick_probe_agent, run_agent_install,
+    AgentInstallEvent, AgentInstallOutcome, AgentLoginEvent, AgentQuickProbe,
+    format_login_command, install_spec_for, push_install_log_line, quick_probe_agent,
+    run_agent_install, run_agent_login,
 };
 use gpui::{
     Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
@@ -49,8 +50,12 @@ pub struct AgentInstallCardState {
     pub version: Option<String>,
     pub signed_in: Option<bool>,
     pub checking_auth: bool,
+    pub logging_in: bool,
+    pub login_url: Option<String>,
+    pub login_error: Option<String>,
     pub logs: Vec<String>,
     task: Option<Task<()>>,
+    login_task: Option<Task<()>>,
 }
 
 impl Default for AgentInstallCardState {
@@ -62,8 +67,12 @@ impl Default for AgentInstallCardState {
             version: None,
             signed_in: None,
             checking_auth: false,
+            logging_in: false,
+            login_url: None,
+            login_error: None,
             logs: Vec::new(),
             task: None,
+            login_task: None,
         }
     }
 }
@@ -74,9 +83,6 @@ pub struct OnboardingState {
     pub probing: bool,
     probe_seq: u64,
     pub cards: HashMap<AgentKind, AgentInstallCardState>,
-    /// When `Some(kind)`, an embedded built-in terminal drawer is open at the bottom of the
-    /// onboarding screen running `<kind> login` interactively.
-    pub login_terminal_kind: Option<AgentKind>,
 }
 
 impl Default for OnboardingState {
@@ -91,7 +97,6 @@ impl Default for OnboardingState {
             probing: false,
             probe_seq: 0,
             cards,
-            login_terminal_kind: None,
         }
     }
 }
@@ -136,8 +141,14 @@ impl AioApp {
         if self.onboarding.env == env {
             return;
         }
+        for kind in AgentKind::ALL {
+            let card = self.onboarding.card_mut(kind);
+            card.login_task = None;
+            card.logging_in = false;
+            card.login_url = None;
+            card.login_error = None;
+        }
         self.onboarding.env = env.clone();
-        self.onboarding.login_terminal_kind = None;
         self.probe_onboarding_env(env, cx);
         cx.notify();
     }
@@ -326,9 +337,95 @@ impl AioApp {
         self.check_onboarding_agent_auth(kind, env.clone(), true, cx);
     }
 
-    /// Launches `<binary> login` inside All-in-One's built-in interactive terminal for `kind`.
-    /// In Onboarding, opens the embedded bottom terminal drawer; outside Onboarding, switches
-    /// to the Terminal workspace tab so the user completes login without leaving All-in-One.
+    /// Starts `<binary> login` in the background (browser OAuth flow) without showing any
+    /// embedded terminal drawer on the onboarding screen.
+    pub fn start_agent_login(
+        &mut self,
+        kind: AgentKind,
+        env: ExecutionEnv,
+        resolved_binary: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let card = self.onboarding.card_mut(kind);
+        if card.logging_in {
+            return;
+        }
+        card.logging_in = true;
+        card.login_url = None;
+        card.login_error = None;
+
+        let runtime = self.service.runtime().clone();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AgentLoginEvent>();
+        let login_env = env.clone();
+        let login_handle = runtime.spawn(async move {
+            run_agent_login(kind, login_env, resolved_binary, tx).await;
+        });
+
+        let auto_open_wsl_url = env.is_wsl();
+        let task = cx.spawn(async move |this, cx| {
+            struct AbortOnDrop(tokio::task::JoinHandle<()>);
+            impl Drop for AbortOnDrop {
+                fn drop(&mut self) {
+                    self.0.abort();
+                }
+            }
+            let _guard = AbortOnDrop(login_handle);
+            let mut opened_wsl_url = false;
+
+            while let Some(ev) = rx.recv().await {
+                let finished = matches!(ev, AgentLoginEvent::Finished(_));
+                let updated = this.update(cx, |app, cx| {
+                    match ev {
+                        AgentLoginEvent::AuthUrl(url) => {
+                            if auto_open_wsl_url && !opened_wsl_url {
+                                opened_wsl_url = true;
+                                cx.open_url(&url);
+                            }
+                            let card = app.onboarding.card_mut(kind);
+                            if card.env == env {
+                                card.login_url = Some(url);
+                            }
+                        }
+                        AgentLoginEvent::Finished(Ok(())) => {
+                            let card = app.onboarding.card_mut(kind);
+                            card.logging_in = false;
+                            card.login_url = None;
+                            card.login_error = None;
+                            card.login_task = None;
+                            app.check_onboarding_agent_auth(kind, env.clone(), false, cx);
+                        }
+                        AgentLoginEvent::Finished(Err(err)) => {
+                            let card = app.onboarding.card_mut(kind);
+                            card.logging_in = false;
+                            card.login_url = None;
+                            card.login_error = Some(err);
+                            card.login_task = None;
+                        }
+                    }
+                    cx.notify();
+                });
+                if updated.is_err() || finished {
+                    break;
+                }
+            }
+        });
+
+        self.onboarding.card_mut(kind).login_task = Some(task);
+        cx.notify();
+    }
+
+    /// Cancels an in-flight background browser login for `kind`, terminating its child process.
+    pub fn cancel_agent_login(&mut self, kind: AgentKind, cx: &mut Context<Self>) {
+        let card = self.onboarding.card_mut(kind);
+        card.login_task = None;
+        card.logging_in = false;
+        card.login_url = None;
+        card.login_error = None;
+        cx.notify();
+    }
+
+    /// Launches `<binary> login` inside All-in-One's built-in interactive terminal for `kind`
+    /// when triggered from Settings → 智能体.
     pub fn launch_agent_login_in_terminal(
         &mut self,
         kind: AgentKind,
@@ -339,11 +436,7 @@ impl AioApp {
     ) {
         let is_windows_local = matches!(env, ExecutionEnv::Local) && cfg!(windows);
         let cmd = format_login_command(kind, resolved_binary.as_deref(), is_windows_local);
-        if self.onboarding.visible {
-            self.onboarding.login_terminal_kind = Some(kind);
-        } else {
-            self.select_domain(crate::app_view::DomainTab::Terminal, window, cx);
-        }
+        self.select_domain(crate::app_view::DomainTab::Terminal, window, cx);
         self.terminal.update(cx, |view, cx| {
             view.open_env_and_run_command(&env, cmd, true, window, cx);
         });
@@ -402,9 +495,10 @@ impl AioApp {
                     app.service
                         .record_env_auth_status(kind, &expected_env, bin, version, signed_in);
                     if signed_in == Some(true) {
-                        if app.onboarding.login_terminal_kind == Some(kind) {
-                            app.onboarding.login_terminal_kind = None;
-                        }
+                        card.login_task = None;
+                        card.logging_in = false;
+                        card.login_url = None;
+                        card.login_error = None;
                         if !silent {
                             app.show_toast(format!("{} 已完成登录并就绪", kind.name()), cx);
                         }
@@ -422,7 +516,12 @@ impl AioApp {
     /// Marks onboarding finished/skipped, ensures any installed Agent is enabled, and enters the app.
     pub fn finish_onboarding(&mut self, cx: &mut Context<Self>) {
         self.onboarding.visible = false;
-        self.onboarding.login_terminal_kind = None;
+        for kind in AgentKind::ALL {
+            let card = self.onboarding.card_mut(kind);
+            card.login_task = None;
+            card.logging_in = false;
+            card.login_url = None;
+        }
         self.onboarding_completed = true;
         self.save_ui_prefs();
 
@@ -860,92 +959,6 @@ impl AioApp {
                     .child(stage_footer),
             );
 
-        let login_drawer = self.onboarding.login_terminal_kind.map(|login_kind| {
-            let login_env = self.onboarding.env.clone();
-            let checking_auth = self.onboarding.card(login_kind).checking_auth;
-            div()
-                .h(px(260.0))
-                .w_full()
-                .flex_shrink_0()
-                .border_t_1()
-                .border_color(c(BORDER_STRONG))
-                .bg(c(BG_CHROME))
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .h(px(36.0))
-                        .px_4()
-                        .border_b_1()
-                        .border_color(c(BORDER_SUBTLE))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .min_w_0()
-                                .child(icon(IconName::Terminal, 13.5).text_color(c(ACCENT_BLUE)))
-                                .child(
-                                    div()
-                                        .text_size(crate::theme::text_caption()).line_height(crate::theme::lh_caption())
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(c(TEXT_PRIMARY))
-                                        .truncate()
-                                        .child(format!(
-                                            "终端登录 {}（{}）· 完成后点击右侧「检测登录状态」",
-                                            login_kind.name(),
-                                            login_env.label()
-                                        )),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    compact_primary_button("onboarding-drawer-check-auth")
-                                        .label(if checking_auth {
-                                            "检测中…"
-                                        } else {
-                                            "检测登录状态"
-                                        })
-                                        .disabled(checking_auth)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            let env = this.onboarding.env.clone();
-                                            this.check_onboarding_agent_auth(
-                                                login_kind,
-                                                env,
-                                                false,
-                                                cx,
-                                            );
-                                        })),
-                                )
-                                .child(
-                                    compact_ghost_button("onboarding-drawer-close")
-                                        .label("收起终端")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.onboarding.login_terminal_kind = None;
-                                            cx.notify();
-                                        })),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
-                        .overflow_hidden()
-                        .child(self.terminal.clone()),
-                )
-        });
-
         div()
             .flex_1()
             .min_h_0()
@@ -969,7 +982,6 @@ impl AioApp {
                     .justify_center()
                     .child(stage_shell),
             )
-            .when_some(login_drawer, |d, drawer| d.child(drawer))
     }
 
     /// Data-driven tactile row for any registered `AgentKind` with consistent optical weight
@@ -1133,6 +1145,36 @@ impl AioApp {
                                 .child("已就绪"),
                         )
                         .into_any_element()
+                } else if card.logging_in {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            compact_ghost_button(SharedString::from(format!(
+                                "onboarding-cancel-login-{}",
+                                kind.id()
+                            )))
+                            .label("取消")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.cancel_agent_login(kind, cx);
+                            })),
+                        )
+                        .child(
+                            div()
+                                .h(px(26.0))
+                                .px_2p5()
+                                .rounded_md()
+                                .bg(c(ACCENT_BLUE_BG))
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .text_size(crate::theme::text_caption())
+                                .text_color(c(ACCENT_BLUE))
+                                .child(div().size(px(5.5)).rounded_full().bg(c(ACCENT_BLUE)))
+                                .child("等待浏览器授权…"),
+                        )
+                        .into_any_element()
                 } else if card.checking_auth {
                     div()
                         .h(px(26.0))
@@ -1164,14 +1206,13 @@ impl AioApp {
                                 "onboarding-login-{}",
                                 kind.id()
                             )))
-                            .icon(IconName::Terminal)
+                            .icon(IconName::KeyRound)
                             .label("登录")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.launch_agent_login_in_terminal(
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.start_agent_login(
                                     kind,
                                     login_env.clone(),
                                     resolved_bin.clone(),
-                                    window,
                                     cx,
                                 );
                             })),
@@ -1269,6 +1310,81 @@ impl AioApp {
                     )
                     .child(div().flex_shrink_0().child(right_actions)),
             )
+            // Inline browser-login helper (shown only while awaiting OAuth or if login failed).
+            .when_some(
+                card.logging_in
+                    .then(|| card.login_url.clone())
+                    .flatten(),
+                |d, auth_url| {
+                    let open_url = auth_url.clone();
+                    let copy_url = auth_url;
+                    let url_copy_key = format!("onboarding-login-url-{}", kind.id());
+                    let url_copied = self.copied_key.as_deref() == Some(url_copy_key.as_str());
+                    d.child(
+                        div()
+                            .px_3()
+                            .py_1p5()
+                            .rounded_md()
+                            .bg(c(BG_CANVAS))
+                            .border_1()
+                            .border_color(c(BORDER_SUBTLE))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(crate::theme::text_caption())
+                                    .text_color(c(TEXT_SECONDARY))
+                                    .child("请在浏览器中完成授权，完成后自动检测状态"),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        compact_ghost_button(SharedString::from(format!(
+                                            "onboarding-copy-auth-url-{}",
+                                            kind.id()
+                                        )))
+                                        .label(if url_copied { "已复制" } else { "复制链接" })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.copy_text_with_feedback(
+                                                url_copy_key.clone(),
+                                                copy_url.clone(),
+                                                Some("已复制登录授权链接"),
+                                                cx,
+                                            );
+                                        })),
+                                    )
+                                    .child(
+                                        compact_button(SharedString::from(format!(
+                                            "onboarding-open-auth-url-{}",
+                                            kind.id()
+                                        )))
+                                        .label("打开授权页")
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            cx.open_url(&open_url);
+                                        })),
+                                    ),
+                            ),
+                    )
+                },
+            )
+            .when_some(card.login_error.clone(), |d, err| {
+                d.child(
+                    div()
+                        .px_3()
+                        .py_1p5()
+                        .rounded_md()
+                        .bg(c(ACCENT_RED_BG))
+                        .text_size(crate::theme::text_caption())
+                        .text_color(c(ACCENT_RED))
+                        .child(err),
+                )
+            })
             // Progressive disclosure: only show error/live logs inline while installing or failed.
             .when(show_progress, |d| {
                 d.when_some(

@@ -14,10 +14,10 @@ pub mod wiki;
 
 pub use aio_agent::AgentKind;
 pub use installer::{
-    AgentInstallEvent, AgentInstallOutcome, AgentInstallSpec, AgentQuickProbe,
-    MAX_INSTALL_LOG_LINES, format_login_command, install_spec_for, install_spec_for_platform,
-    push_install_log_line, quick_probe_agent, run_agent_install, sanitize_install_log_line,
-    should_auto_show_onboarding,
+    AgentInstallEvent, AgentInstallOutcome, AgentInstallSpec, AgentLoginEvent, AgentQuickProbe,
+    MAX_INSTALL_LOG_LINES, extract_first_https_url, format_login_command, install_spec_for,
+    install_spec_for_platform, push_install_log_line, quick_probe_agent, run_agent_install,
+    run_agent_login, sanitize_install_log_line, should_auto_show_onboarding,
 };
 pub use handoff::{
     AUTO_SUMMARIZE_TURN_THRESHOLD_DEFAULT, AUTO_SUMMARIZE_TURN_THRESHOLD_MAX,

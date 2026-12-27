@@ -637,6 +637,14 @@ impl AioApp {
         let install_card = self.onboarding.card(kind);
         let is_installing_here = &install_card.env == env
             && install_card.phase == crate::views::onboarding::InstallPhase::Installing;
+        let install_failed_here = if &install_card.env == env {
+            match &install_card.phase {
+                crate::views::onboarding::InstallPhase::Failed(err) => Some(err.clone()),
+                _ => None,
+            }
+        } else {
+            None
+        };
         let live_logs: Vec<String> = if &install_card.env == env {
             install_card.logs.clone()
         } else {
@@ -655,6 +663,7 @@ impl AioApp {
             .then(|| report.health.error.clone())
             .flatten();
 
+        let is_install_failed = install_failed_here.is_some();
         let (card_bg, card_border, badge_bg, badge_border, icon_name, icon_color, text_color, message) =
             if is_installing_here {
                 (
@@ -666,6 +675,17 @@ impl AioApp {
                     ACCENT_BLUE,
                     ACCENT_BLUE_TEXT,
                     format!("正在 {} 中安装 {}…", env.label(), kind.name()),
+                )
+            } else if let Some(err) = install_failed_here {
+                (
+                    ACCENT_RED_BG,
+                    ACCENT_RED_BORDER,
+                    BG_CARD,
+                    BORDER_SUBTLE,
+                    IconName::TriangleAlert,
+                    ACCENT_RED,
+                    ACCENT_RED_TEXT,
+                    err,
                 )
             } else if is_missing {
                 (
@@ -787,11 +807,15 @@ impl AioApp {
                                             })),
                                     )
                                 })
-                                .when(is_missing && !is_installing_here, |row| {
+                                .when((is_missing || is_install_failed) && !is_installing_here, |row| {
                                     row.child(
                                         compact_primary_button("settings-one-click-install")
                                             .px_3()
-                                            .label("一键安装")
+                                            .label(if is_install_failed {
+                                                "重试安装"
+                                            } else {
+                                                "一键安装"
+                                            })
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.start_agent_install(
                                                     kind,
@@ -966,7 +990,7 @@ impl AioApp {
             })
     }
 
-    fn cli_path_row(&self, path_only: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn cli_path_row(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let manual = self.editor.path.is_some();
         let kind = self.editor.kind;
         let env = self.editor.env();
@@ -985,67 +1009,19 @@ impl AioApp {
             })
             .to_owned();
 
-        let install_env = env.clone();
-        let show_missing_actions = path_only
-            && !manual
-            && !is_installing_here
-            && matches!(self.editor.detected, Some(Err(_)));
-        let show_cancel_install = path_only && is_installing_here;
-        let subtitle: Option<AnyElement> = if manual || show_missing_actions || show_cancel_install
-        {
-            Some(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .when(show_missing_actions, |d| {
-                        d.child(
-                            compact_primary_button("cli-row-one-click-install")
-                                .icon(IconName::Download)
-                                .label("一键安装")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.start_agent_install(kind, install_env.clone(), cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("retry-cli-path")
-                                .xsmall()
-                                .ghost()
-                                .label("重试")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.detect_cli(cx);
-                                    cx.notify();
-                                })),
-                        )
-                    })
-                    .when(show_cancel_install, |d| {
-                        d.child(
-                            compact_ghost_button("cli-row-cancel-install")
-                                .label("取消安装")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.cancel_agent_install(kind, cx);
-                                })),
-                        )
-                    })
-                    .when(manual, |d| {
-                        d.child(
-                            Button::new("reset-path")
-                                .xsmall()
-                                .ghost()
-                                .label("恢复自动探测")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.editor.path = None;
-                                    this.editor.feedback = None;
-                                    this.detect_cli(cx);
-                                    cx.notify();
-                                })),
-                        )
-                    })
-                    .into_any_element(),
-            )
-        } else {
-            None
-        };
+        let subtitle: Option<AnyElement> = manual.then(|| {
+            Button::new("reset-path")
+                .xsmall()
+                .ghost()
+                .label("恢复自动探测")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.editor.path = None;
+                    this.editor.feedback = None;
+                    this.detect_cli(cx);
+                    cx.notify();
+                }))
+                .into_any_element()
+        });
 
         let control = div()
             .id("cli-location")
@@ -1138,7 +1114,7 @@ impl AioApp {
         div()
             .flex()
             .flex_col()
-            .child(self.cli_path_row(!config.enabled || path_changed, cx))
+            .child(self.cli_path_row(cx))
             .child(row_divider())
             .child(setting_row(
                 "权限与审批",
