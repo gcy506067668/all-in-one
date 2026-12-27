@@ -601,6 +601,13 @@ impl AioApp {
                     .children(pending_ctx.iter().enumerate().map(|(idx, ctx_ref)| {
                         let (icon_name, bg_color, border_color, hover_border, icon_color) =
                             match ctx_ref {
+                                PendingContextRef::Todo(_) => (
+                                    IconName::Inbox,
+                                    ACCENT_BLUE_BG,
+                                    crate::theme::ACCENT_BLUE_BORDER,
+                                    ACCENT_BLUE,
+                                    ACCENT_BLUE,
+                                ),
                                 PendingContextRef::Session(_) => (
                                     IconName::MessagesSquare,
                                     crate::theme::ACCENT_PURPLE_BG,

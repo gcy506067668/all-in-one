@@ -407,23 +407,71 @@ impl AioApp {
                                     .items_center()
                                     .gap_1p5()
                                     .children(vault_refs.iter().map(|badge| {
+                                        let (badge_icon, fg, bg, border, label) =
+                                            if let Some(rest) = badge.strip_prefix("需求: ") {
+                                                (
+                                                    IconName::Inbox,
+                                                    ACCENT_BLUE,
+                                                    crate::theme::ACCENT_BLUE_BG,
+                                                    crate::theme::ACCENT_BLUE_BORDER,
+                                                    format!("需求 · {rest}"),
+                                                )
+                                            } else if let Some(rest) = badge.strip_prefix("会话: ") {
+                                                (
+                                                    IconName::MessagesSquare,
+                                                    crate::theme::ACCENT_PURPLE,
+                                                    crate::theme::ACCENT_PURPLE_BG,
+                                                    crate::theme::ACCENT_PURPLE_BORDER,
+                                                    format!("会话 · {rest}"),
+                                                )
+                                            } else if let Some(rest) = badge.strip_prefix("主机: ") {
+                                                (
+                                                    IconName::Server,
+                                                    ACCENT_GREEN,
+                                                    crate::theme::ACCENT_GREEN_BG,
+                                                    crate::theme::ACCENT_GREEN_BORDER,
+                                                    format!("主机 · {rest}"),
+                                                )
+                                            } else if let Some(rest) = badge.strip_prefix("数据库: ")
+                                            {
+                                                (
+                                                    IconName::Database,
+                                                    ACCENT_BLUE,
+                                                    crate::theme::ACCENT_BLUE_BG,
+                                                    crate::theme::ACCENT_BLUE_BORDER,
+                                                    format!("数据库 · {rest}"),
+                                                )
+                                            } else if let Some(rest) = badge.strip_prefix("终端: ") {
+                                                (
+                                                    IconName::Terminal,
+                                                    ACCENT_BLUE,
+                                                    crate::theme::ACCENT_BLUE_BG,
+                                                    crate::theme::ACCENT_BLUE_BORDER,
+                                                    format!("终端 · {rest}"),
+                                                )
+                                            } else {
+                                                (
+                                                    IconName::Lock,
+                                                    ACCENT_AMBER,
+                                                    crate::theme::ACCENT_AMBER_BG,
+                                                    crate::theme::ACCENT_AMBER_BORDER,
+                                                    format!("已引用凭证 · {badge}"),
+                                                )
+                                            };
                                         div()
                                             .px_2()
                                             .py(px(2.0))
                                             .rounded_md()
-                                            .bg(c(crate::theme::ACCENT_AMBER_BG))
+                                            .bg(c(bg))
                                             .border_1()
-                                            .border_color(c(crate::theme::ACCENT_AMBER_BORDER))
+                                            .border_color(c(border))
                                             .flex()
                                             .items_center()
                                             .gap_1()
                                             .text_size(crate::theme::text_caption())
-                                            .text_color(c(ACCENT_AMBER))
-                                            .child(
-                                                icon(IconName::Lock, 12.0)
-                                                    .text_color(c(ACCENT_AMBER)),
-                                            )
-                                            .child(format!("已引用凭证 · {badge}"))
+                                            .text_color(c(fg))
+                                            .child(icon(badge_icon, 12.0).text_color(c(fg)))
+                                            .child(label)
                                     })),
                             )
                         })

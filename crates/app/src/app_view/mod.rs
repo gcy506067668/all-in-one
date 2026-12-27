@@ -757,6 +757,7 @@ impl AioApp {
             let apply_ev = |ev: WorkbenchEvent,
                                 vault_changed: &mut bool,
                                 sessions_changed: &mut bool,
+                                todos_changed: &mut bool,
                                 updated_sessions: &mut HashSet<String>,
                                 auto_switched: &mut Vec<(String, AgentKind, usize, bool)>| {
                 match ev {
@@ -779,7 +780,9 @@ impl AioApp {
                     WorkbenchEvent::VaultChanged => {
                         *vault_changed = true;
                     }
-                    WorkbenchEvent::TodosChanged => {}
+                    WorkbenchEvent::TodosChanged => {
+                        *todos_changed = true;
+                    }
                     _ => {}
                 }
             };
@@ -787,6 +790,7 @@ impl AioApp {
             loop {
                 let mut vault_changed = false;
                 let mut sessions_changed = false;
+                let mut todos_changed = false;
                 let mut updated_sessions: HashSet<String> = HashSet::new();
                 let mut auto_switched: Vec<(String, AgentKind, usize, bool)> = Vec::new();
                 let mut closed = false;
@@ -797,6 +801,7 @@ impl AioApp {
                         ev,
                         &mut vault_changed,
                         &mut sessions_changed,
+                        &mut todos_changed,
                         &mut updated_sessions,
                         &mut auto_switched,
                     ),
@@ -812,6 +817,7 @@ impl AioApp {
                             ev,
                             &mut vault_changed,
                             &mut sessions_changed,
+                            &mut todos_changed,
                             &mut updated_sessions,
                             &mut auto_switched,
                         ),
@@ -826,7 +832,7 @@ impl AioApp {
                     }
                 }
                 let _ = this.update_in(cx, |app, window, cx| {
-                    if vault_changed || sessions_changed {
+                    if vault_changed || sessions_changed || todos_changed {
                         app.at_mentions_revision = app.at_mentions_revision.wrapping_add(1);
                     }
                     if matches!(app.active_modal, Some(ActiveModal::CommandPalette))

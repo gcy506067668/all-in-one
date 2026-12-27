@@ -7,7 +7,7 @@
 
 use aio_platform::ExecutionEnv;
 use aio_platform::ssh::{Auth, Host};
-use aio_workbench::{SessionMentionInfo, VaultEntry};
+use aio_workbench::{SessionMentionInfo, TodoItem, VaultEntry, build_todos_session_prompt};
 use uuid::Uuid;
 
 /// Read-only snapshot of a configured SQL or Redis data source for `@数据库` completion & AI context.
@@ -37,6 +37,7 @@ pub struct DbMentionTarget {
 /// Unified autocomplete item shown in the composer `@` popup.
 #[derive(Debug, Clone)]
 pub enum AtMentionSuggestion {
+    Todo(TodoItem),
     Session(SessionMentionInfo),
     Host(Host),
     Database(DbMentionTarget),
@@ -44,10 +45,11 @@ pub enum AtMentionSuggestion {
     File(String),
 }
 
-/// Attached Session, SSH Host, Database, or Terminal output chip held in the composer
+/// Attached To-Do, Session, SSH Host, Database, or Terminal output chip held in the composer
 /// above the text input until prompt dispatch.
 #[derive(Debug, Clone)]
 pub enum PendingContextRef {
+    Todo(TodoItem),
     Session(SessionMentionInfo),
     Host(Host),
     Database(DbMentionTarget),
@@ -57,6 +59,7 @@ pub enum PendingContextRef {
 impl PendingContextRef {
     pub fn same_target(&self, other: &Self) -> bool {
         match (self, other) {
+            (Self::Todo(a), Self::Todo(b)) => a.id == b.id,
             (Self::Session(a), Self::Session(b)) => a.id == b.id,
             (Self::Host(a), Self::Host(b)) => a.id == b.id,
             (Self::Database(a), Self::Database(b)) => a.id == b.id,
@@ -69,6 +72,7 @@ impl PendingContextRef {
 
     pub fn chip_label(&self) -> String {
         match self {
+            Self::Todo(t) => format!("[{}] {}", t.priority.label(), t.title),
             Self::Session(s) => format!("{} · {}轮", s.title, s.turn_count),
             Self::Host(h) => format!("{} · {}", h.name, h.endpoint()),
             Self::Database(d) => {
@@ -84,6 +88,29 @@ impl PendingContextRef {
 
     pub fn tooltip_text(&self) -> String {
         match self {
+            Self::Todo(t) => {
+                let mut lines = vec![format!(
+                    "需求 · {} · {}优先级",
+                    t.status.label(),
+                    t.priority.label()
+                )];
+                lines.push(t.title.clone());
+                if let Some(preview) = t.detail.lines().map(str::trim).find(|l| !l.is_empty()) {
+                    let mut chars = preview.chars();
+                    let short: String = chars.by_ref().take(80).collect();
+                    if chars.next().is_some() {
+                        lines.push(format!("{short}…"));
+                    } else {
+                        lines.push(short);
+                    }
+                }
+                if !t.related_files.is_empty() {
+                    lines.push(format!("关联 {} 个文件 · 发送时自动注入完整需求上下文", t.related_files.len()));
+                } else {
+                    lines.push("发送时自动注入完整需求标题与描述".to_owned());
+                }
+                lines.join("\n")
+            }
             Self::Session(_) => {
                 "发送时自动带入该历史会话上下文（超长会话将自动 AI 提炼并缓存）".to_owned()
             }
@@ -100,6 +127,7 @@ impl PendingContextRef {
     /// Safe masked badge persisted into the visible timeline (never includes passwords/keys).
     pub fn masked_badge(&self) -> String {
         match self {
+            Self::Todo(t) => format!("需求: [{}] {}", t.priority.label(), t.title),
             Self::Session(s) => {
                 if s.project_name.is_empty() {
                     format!("会话: {} ({}轮)", s.title, s.turn_count)
@@ -122,6 +150,7 @@ impl PendingContextRef {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MentionFilterScope<'a> {
+    TodosOnly(&'a str),
     SessionsOnly(&'a str),
     HostsOnly(&'a str),
     DatabasesOnly(&'a str),
@@ -131,6 +160,12 @@ enum MentionFilterScope<'a> {
 
 fn parse_mention_scope(raw_query: &str) -> MentionFilterScope<'_> {
     let trimmed = raw_query.trim();
+    for prefix in ["需求", "待办", "todo", "backlog", "task"] {
+        if let Some(rest) = strip_prefix_case_insensitive(trimmed, prefix) {
+            let sub = rest.trim_start_matches([':', '：', '/', '-']).trim();
+            return MentionFilterScope::TodosOnly(sub);
+        }
+    }
     for prefix in ["会话", "对话", "session", "chat"] {
         if let Some(rest) = strip_prefix_case_insensitive(trimmed, prefix) {
             let sub = rest.trim_start_matches([':', '：', '/', '-']).trim();
@@ -274,9 +309,51 @@ fn score_session(
     Some((project_tier, match_tier))
 }
 
-/// Builds ranked unified `@` completion items across Sessions, SSH Hosts, Databases, Secrets, and workspace files.
+type TodoMentionRank = (u8, u8, u8, u8);
+
+fn score_todo(
+    todo: &TodoItem,
+    current_project_id: Option<&str>,
+    q_lower: &str,
+    include_closed: bool,
+) -> Option<TodoMentionRank> {
+    if !include_closed && !todo.status.is_open() {
+        return None;
+    }
+    let open_tier = if todo.status.is_open() { 0 } else { 1 };
+    let project_tier = match (current_project_id, todo.project_id.as_deref()) {
+        (Some(cur), Some(pid)) if cur == pid => 0,
+        (_, None) => 1,
+        _ => 2,
+    };
+    if q_lower.is_empty() {
+        return Some((open_tier, project_tier, todo.priority.rank(), 0));
+    }
+    let title = todo.title.to_lowercase();
+    let match_tier = if title.starts_with(q_lower) {
+        0
+    } else if title.contains(q_lower) {
+        1
+    } else if todo.tags.iter().any(|t| t.to_lowercase().contains(q_lower))
+        || todo.detail.to_lowercase().contains(q_lower)
+        || todo
+            .related_files
+            .iter()
+            .any(|f| f.to_lowercase().contains(q_lower))
+    {
+        2
+    } else {
+        return None;
+    };
+    Some((open_tier, project_tier, match_tier, todo.priority.rank()))
+}
+
+/// Builds ranked unified `@` completion items across To-Do items, Sessions, SSH Hosts,
+/// Databases, Secrets, and workspace files.
+#[allow(clippy::too_many_arguments)]
 pub fn build_at_mention_suggestions(
     query: &str,
+    todos: &[TodoItem],
     hosts: &[Host],
     dbs: &[DbMentionTarget],
     secrets: &[VaultEntry],
@@ -284,6 +361,12 @@ pub fn build_at_mention_suggestions(
     current_project_id: Option<&str>,
     files: &[String],
 ) -> Vec<AtMentionSuggestion> {
+    let sort_todos = |matched: &mut Vec<(TodoMentionRank, &TodoItem)>| {
+        matched.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| b.1.updated_at.cmp(&a.1.updated_at))
+        });
+    };
     let sort_sessions = |matched: &mut Vec<((u8, u8), &SessionMentionInfo)>| {
         matched.sort_by(|a, b| {
             a.0.cmp(&b.0)
@@ -293,6 +376,19 @@ pub fn build_at_mention_suggestions(
     };
 
     match parse_mention_scope(query) {
+        MentionFilterScope::TodosOnly(sub) => {
+            let q = sub.to_lowercase();
+            let mut matched: Vec<(TodoMentionRank, &TodoItem)> = todos
+                .iter()
+                .filter_map(|t| score_todo(t, current_project_id, &q, true).map(|rank| (rank, t)))
+                .collect();
+            sort_todos(&mut matched);
+            matched
+                .into_iter()
+                .take(30)
+                .map(|(_, t)| AtMentionSuggestion::Todo(t.clone()))
+                .collect()
+        }
         MentionFilterScope::SessionsOnly(sub) => {
             let q = sub.to_lowercase();
             let mut matched: Vec<((u8, u8), &SessionMentionInfo)> = sessions
@@ -348,6 +444,18 @@ pub fn build_at_mention_suggestions(
         MentionFilterScope::All(sub) => {
             let q = sub.to_lowercase();
             let mut out = Vec::new();
+
+            let mut matched_todos: Vec<(TodoMentionRank, &TodoItem)> = todos
+                .iter()
+                .filter_map(|t| {
+                    score_todo(t, current_project_id, &q, !q.is_empty()).map(|rank| (rank, t))
+                })
+                .collect();
+            sort_todos(&mut matched_todos);
+            let todo_limit = if q.is_empty() { 4 } else { 8 };
+            for (_, t) in matched_todos.into_iter().take(todo_limit) {
+                out.push(AtMentionSuggestion::Todo(t.clone()));
+            }
 
             let mut matched_sessions: Vec<((u8, u8), &SessionMentionInfo)> = sessions
                 .iter()
@@ -414,6 +522,47 @@ pub fn build_at_mention_suggestions(
             out
         }
     }
+}
+
+/// Formats one or multiple attached To-Do items into the Agent wire payload.
+///
+/// When the user sends attached requirements without extra text, reuses the direct
+/// implementation prompt (`build_todos_session_prompt`); when paired with custom user
+/// instructions, frames them as reference context blocks so the user's intent drives action.
+pub fn format_todos_for_agent(todos: &[TodoItem], has_user_text: bool) -> String {
+    if todos.is_empty() {
+        return String::new();
+    }
+    if !has_user_text {
+        return build_todos_session_prompt(todos);
+    }
+    let mut blocks = Vec::with_capacity(todos.len());
+    for item in todos {
+        let mut lines = vec![
+            "[引用需求池待办]".to_owned(),
+            format!("- 标题: {}", item.title),
+            format!(
+                "- 状态: {} · {}优先级",
+                item.status.label(),
+                item.priority.label()
+            ),
+        ];
+        if !item.tags.is_empty() {
+            lines.push(format!("- 标签: {}", item.tags.join(", ")));
+        }
+        if !item.detail.trim().is_empty() {
+            lines.push("- 需求描述:".to_owned());
+            lines.push(item.detail.trim().to_owned());
+        }
+        if !item.related_files.is_empty() {
+            lines.push("- 关联文件:".to_owned());
+            for f in &item.related_files {
+                lines.push(format!("  - {f}"));
+            }
+        }
+        blocks.push(lines.join("\n"));
+    }
+    blocks.join("\n\n")
 }
 
 /// Formats an SSH Host and its in-memory decrypted secret (if saved) into an Agent wire block.
@@ -642,9 +791,66 @@ mod tests {
             },
         ];
         let files = vec!["src/main.rs".into(), "README.md".into()];
+        let todos = vec![
+            TodoItem {
+                id: "t-open".into(),
+                project_id: Some("p1".into()),
+                title: "重构工作负载协议".into(),
+                detail: "移除控制面业务语义".into(),
+                status: aio_workbench::TodoStatus::Backlog,
+                priority: aio_workbench::TodoPriority::High,
+                tags: vec!["architecture".into()],
+                source_session_id: None,
+                linked_session_id: None,
+                related_files: vec!["workhub-agent/workload.go".into()],
+                created_at: "2026-12-27T01:00:00Z".into(),
+                updated_at: "2026-12-27T02:00:00Z".into(),
+            },
+            TodoItem {
+                id: "t-done".into(),
+                project_id: Some("p2".into()),
+                title: "历史已完成需求".into(),
+                detail: String::new(),
+                status: aio_workbench::TodoStatus::Done,
+                priority: aio_workbench::TodoPriority::Low,
+                tags: Vec::new(),
+                source_session_id: None,
+                linked_session_id: None,
+                related_files: Vec::new(),
+                created_at: "2026-12-20T01:00:00Z".into(),
+                updated_at: "2026-12-20T02:00:00Z".into(),
+            },
+        ];
+
+        let only_todos = build_at_mention_suggestions(
+            "需求",
+            &todos,
+            &hosts,
+            &dbs,
+            &secrets,
+            &sessions,
+            Some("p1"),
+            &files,
+        );
+        assert_eq!(only_todos.len(), 2);
+        assert!(matches!(&only_todos[0], AtMentionSuggestion::Todo(t) if t.id == "t-open"));
+
+        let filtered_todo = build_at_mention_suggestions(
+            "todo:工作负载",
+            &todos,
+            &hosts,
+            &dbs,
+            &secrets,
+            &sessions,
+            Some("p1"),
+            &files,
+        );
+        assert_eq!(filtered_todo.len(), 1);
+        assert!(matches!(&filtered_todo[0], AtMentionSuggestion::Todo(t) if t.id == "t-open"));
 
         let only_sessions = build_at_mention_suggestions(
             "会话",
+            &todos,
             &hosts,
             &dbs,
             &secrets,
@@ -663,6 +869,7 @@ mod tests {
 
         let only_hosts = build_at_mention_suggestions(
             "主机",
+            &todos,
             &hosts,
             &dbs,
             &secrets,
@@ -675,6 +882,7 @@ mod tests {
 
         let filtered_host = build_at_mention_suggestions(
             "host:10.0.1",
+            &todos,
             &hosts,
             &dbs,
             &secrets,
@@ -687,6 +895,7 @@ mod tests {
 
         let only_dbs = build_at_mention_suggestions(
             "数据库",
+            &todos,
             &hosts,
             &dbs,
             &secrets,
@@ -699,6 +908,7 @@ mod tests {
 
         let filtered_db = build_at_mention_suggestions(
             "db:orders",
+            &todos,
             &hosts,
             &dbs,
             &secrets,
@@ -711,6 +921,7 @@ mod tests {
 
         let only_secrets = build_at_mention_suggestions(
             "凭据",
+            &todos,
             &hosts,
             &dbs,
             &secrets,
@@ -723,6 +934,7 @@ mod tests {
 
         let filtered_secret = build_at_mention_suggestions(
             "secret:服务器",
+            &todos,
             &hosts,
             &dbs,
             &secrets,
@@ -735,6 +947,7 @@ mod tests {
 
         let filtered_cmd = build_at_mention_suggestions(
             "命令:systemctl",
+            &todos,
             &hosts,
             &dbs,
             &secrets,
@@ -745,8 +958,10 @@ mod tests {
         assert_eq!(filtered_cmd.len(), 1);
         assert!(matches!(filtered_cmd[0], AtMentionSuggestion::Secret(_)));
 
+        // Empty query includes only open todos (1) + 2 sessions + 1 host + 1 db + 2 secrets + 2 files = 9
         let empty_all = build_at_mention_suggestions(
             "",
+            &todos,
             &hosts,
             &dbs,
             &secrets,
@@ -754,7 +969,14 @@ mod tests {
             Some("p1"),
             &files,
         );
-        assert_eq!(empty_all.len(), 8);
+        assert_eq!(empty_all.len(), 9);
+        assert!(matches!(&empty_all[0], AtMentionSuggestion::Todo(t) if t.id == "t-open"));
+
+        let todo_ref = PendingContextRef::Todo(todos[0].clone());
+        assert_eq!(todo_ref.chip_label(), "[高] 重构工作负载协议");
+        assert_eq!(todo_ref.masked_badge(), "需求: [高] 重构工作负载协议");
+        assert!(format_todos_for_agent(&todos[..1], false).contains("请协助实现以下需求池待办"));
+        assert!(format_todos_for_agent(&todos[..1], true).contains("[引用需求池待办]"));
     }
 
     #[test]

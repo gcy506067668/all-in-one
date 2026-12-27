@@ -195,6 +195,30 @@ impl AioApp {
                                     let item_click = item.clone();
                                     let (row_icon, icon_col, primary_label, secondary_label, badge_text) =
                                         match &item {
+                                            AtMentionSuggestion::Todo(todo) => {
+                                                let mut meta = vec![
+                                                    format!("{}优先级", todo.priority.label()),
+                                                    todo.status.label().to_owned(),
+                                                ];
+                                                if let Some(pid) = &todo.project_id
+                                                    && slot_project_id.as_deref() != Some(pid.as_str())
+                                                    && let Some(p) = self.service.get_project(pid)
+                                                {
+                                                    meta.push(p.name);
+                                                }
+                                                let badge = if todo.status.is_open() {
+                                                    "需求".to_owned()
+                                                } else {
+                                                    format!("需求·{}", todo.status.label())
+                                                };
+                                                (
+                                                    IconName::Inbox,
+                                                    ACCENT_BLUE,
+                                                    todo.title.clone(),
+                                                    Some(meta.join(" · ")),
+                                                    Some(badge),
+                                                )
+                                            }
                                             AtMentionSuggestion::Session(sess) => {
                                                 let cross_project = slot_project_id
                                                     .as_deref()

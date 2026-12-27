@@ -2,8 +2,9 @@ use std::collections::HashSet;
 
 use aio_agent::{ConfigKey, RpcId, SlashCommandInfo};
 use aio_workbench::{
-    PromptDelivery, PromptDispatchOutcome, WikiAiTaskKind, build_wiki_ai_prompt,
-    format_vault_entry_for_agent, format_vault_ref_badge, list_workspace_files,
+    PromptDelivery, PromptDispatchOutcome, TodoItem, TodoPatch, TodoStatus, WikiAiTaskKind,
+    build_wiki_ai_prompt, format_vault_entry_for_agent, format_vault_ref_badge,
+    is_internal_project_id, list_workspace_files,
 };
 use gpui::{Context, Window};
 
@@ -13,7 +14,7 @@ use super::{
 };
 use crate::views::agent_stage::{
     AtMentionSuggestion, PendingContextRef, TimelineSlot, build_at_mention_suggestions,
-    format_database_for_agent, format_host_for_agent,
+    format_database_for_agent, format_host_for_agent, format_todos_for_agent,
 };
 use crate::views::code::compose_prompt_with_code_refs;
 use crate::views::commands::CommandDialog;
@@ -142,6 +143,7 @@ impl AioApp {
         let mut vault_badges = Vec::with_capacity(vault_refs.len() + context_refs.len());
         let mut wire_blocks = Vec::with_capacity(vault_refs.len() + context_refs.len() + 1);
         let mut referenced_session_ids = Vec::new();
+        let mut attached_todos: Vec<TodoItem> = Vec::new();
         for entry in &vault_refs {
             let secret = self.service.load_vault_secret(&entry.id).ok().flatten();
             wire_blocks.push(format_vault_entry_for_agent(entry, secret.as_ref()));
@@ -153,6 +155,13 @@ impl AioApp {
             for ctx_ref in &context_refs {
                 vault_badges.push(ctx_ref.masked_badge());
                 match ctx_ref {
+                    PendingContextRef::Todo(todo) => {
+                        let fresh = self
+                            .service
+                            .get_todo(&todo.id)
+                            .unwrap_or_else(|| todo.clone());
+                        attached_todos.push(fresh);
+                    }
                     PendingContextRef::Session(sess) => {
                         if !referenced_session_ids.iter().any(|id| id == &sess.id) {
                             referenced_session_ids.push(sess.id.clone());
@@ -184,6 +193,37 @@ impl AioApp {
                     PendingContextRef::Terminal(payload) => {
                         wire_blocks.push(
                             crate::views::terminal::format_terminal_selection_prompt(payload),
+                        );
+                    }
+                }
+            }
+        }
+        if !attached_todos.is_empty() {
+            let has_user_text = !display_text.trim().is_empty();
+            let todo_block = format_todos_for_agent(&attached_todos, has_user_text);
+            if !todo_block.is_empty() {
+                wire_blocks.push(todo_block);
+            }
+            let is_coding_session = self
+                .service
+                .session_record(&sid)
+                .is_some_and(|r| !is_internal_project_id(&r.project_id));
+            if is_coding_session {
+                for todo in &attached_todos {
+                    let next_status =
+                        (todo.status == TodoStatus::Backlog).then_some(TodoStatus::InProgress);
+                    let next_link = todo
+                        .linked_session_id
+                        .is_none()
+                        .then(|| Some(sid.clone()));
+                    if next_status.is_some() || next_link.is_some() {
+                        let _ = self.service.update_todo(
+                            &todo.id,
+                            TodoPatch {
+                                status: next_status,
+                                linked_session_id: next_link,
+                                ..Default::default()
+                            },
                         );
                     }
                 }
@@ -852,12 +892,14 @@ impl AioApp {
         {
             return memo.items.clone();
         }
+        let todos = self.service.list_todos(None);
         let hosts = self.hosts.read(cx).list_hosts();
         let dbs = self.sql.read(cx).list_mention_targets();
         let secrets = self.service.list_vault_entries();
         let sessions = self.service.list_mentionable_sessions(sid.as_deref());
         let items = build_at_mention_suggestions(
             &query,
+            &todos,
             hosts,
             &dbs,
             &secrets,
@@ -885,6 +927,27 @@ impl AioApp {
     ) {
         let draft = self.composer_input_for(slot).read(cx).value().to_string();
         match item {
+            AtMentionSuggestion::Todo(todo) => {
+                let replaced = if let Some((at_pos, _)) = self.active_at_query_for(slot, cx) {
+                    draft[..at_pos].to_string()
+                } else {
+                    draft
+                };
+                let target = PendingContextRef::Todo(todo.clone());
+                let refs = self.pending_context_refs_for_mut(slot);
+                if !refs.iter().any(|existing| existing.same_target(&target)) {
+                    refs.push(target);
+                }
+                self.slash_selection_for_mut(slot).reset();
+                self.composer_input_for(slot).clone().update(cx, |st, cx| {
+                    st.set_value(replaced, window, cx);
+                    st.focus(window, cx);
+                });
+                self.show_toast(
+                    format!("已挂载需求「{}」（发送时自动注入完整需求上下文）", todo.title),
+                    cx,
+                );
+            }
             AtMentionSuggestion::Session(sess) => {
                 let replaced = if let Some((at_pos, _)) = self.active_at_query_for(slot, cx) {
                     draft[..at_pos].to_string()

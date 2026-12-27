@@ -10,8 +10,7 @@ use std::sync::Arc;
 
 use aio_workbench::{
     BOT_PROJECT_ID, NewTodoInput, PromptDelivery, PromptDispatchOutcome, SessionWorkdirSpec,
-    TimelineItem, TodoItem, TodoPatch, TodoPriority, TodoStatus, build_todos_session_prompt,
-    is_internal_project_id,
+    TimelineItem, TodoItem, TodoPatch, TodoPriority, TodoStatus, is_internal_project_id,
 };
 use gpui::{
     Anchor, AnyElement, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
@@ -31,7 +30,7 @@ use crate::ui::{
     BadgeTone, badge, control_inset_shadow, icon_action_trigger, menu_divider, menu_item_row,
     menu_panel, menu_section_header, subtle_chip, surface_shadow,
 };
-use crate::views::agent_stage::TimelineSlot;
+use crate::views::agent_stage::{PendingContextRef, TimelineSlot};
 
 #[derive(Clone, PartialEq, Eq, Default, Debug)]
 pub enum TodoDrawerScope {
@@ -441,7 +440,6 @@ impl AioApp {
             self.show_toast("未找到可派发的需求", cx);
             return;
         }
-        let prompt = build_todos_session_prompt(&items);
         let count = items.len();
         for item in &items {
             let next_status = (item.status == TodoStatus::Backlog).then_some(TodoStatus::InProgress);
@@ -467,24 +465,28 @@ impl AioApp {
         }
         self.close_terminal_dock(cx);
         self.set_selected_session_id(Some(rec.id.clone()), cx);
+        let fresh_items: Vec<TodoItem> = items
+            .into_iter()
+            .map(|item| self.service.get_todo(&item.id).unwrap_or(item))
+            .collect();
+        let refs = self.pending_context_refs_for_mut(TimelineSlot::Main);
+        for item in fresh_items {
+            let target = PendingContextRef::Todo(item);
+            if !refs.iter().any(|existing| existing.same_target(&target)) {
+                refs.push(target);
+            }
+        }
         self.main_slot.input.update(cx, |st, cx| {
-            let existing = st.value().trim().to_owned();
-            let merged = if existing.is_empty() {
-                prompt
-            } else {
-                format!("{existing}\n\n{prompt}")
-            };
-            st.set_value(merged, window, cx);
             st.focus(window, cx);
         });
         self.refresh_current_agent(false);
         self.save_ui_prefs();
         self.refresh_changed_files(cx);
         let msg = if count == 1 {
-            format!("已将需求填入会话「{}」输入框，按 Enter 即可发送", rec.title)
+            format!("已将需求挂载至会话「{}」输入框，可补充说明或按 Enter 发送", rec.title)
         } else {
             format!(
-                "已将 {count} 项需求填入会话「{}」输入框，按 Enter 即可发送",
+                "已将 {count} 项需求挂载至会话「{}」输入框，可补充说明或按 Enter 发送",
                 rec.title
             )
         };
@@ -492,9 +494,9 @@ impl AioApp {
         cx.notify();
     }
 
-    /// Creates a new Agent session pre-filled with one or multiple To-Do items' structured
-    /// context, links `linked_session_id` on every dispatched item, and advances `Backlog`
-    /// items to `InProgress`.
+    /// Creates a new Agent session with one or multiple To-Do items attached as `@需求`
+    /// context chips, links `linked_session_id` on every dispatched item, and advances
+    /// `Backlog` items to `InProgress`.
     pub(crate) fn start_todos_in_new_session(
         &mut self,
         todo_ids: Vec<String>,
@@ -548,9 +550,7 @@ impl AioApp {
                 truncate_chars(&items[0].title, 18)
             ))
         };
-        let prefill_prompt = build_todos_session_prompt(&items);
-        let dispatch_ids: Vec<(String, TodoStatus)> =
-            items.iter().map(|i| (i.id.clone(), i.status)).collect();
+        let dispatch_items = items;
 
         cx.spawn_in(window, async move |this, cx| {
             let rt = svc.runtime().clone();
@@ -576,11 +576,11 @@ impl AioApp {
                 app.creating_session = false;
                 match outcome {
                     Ok(Ok(rec)) => {
-                        for (tid, st) in &dispatch_ids {
-                            let next_status =
-                                (*st == TodoStatus::Backlog).then_some(TodoStatus::InProgress);
+                        for item in &dispatch_items {
+                            let next_status = (item.status == TodoStatus::Backlog)
+                                .then_some(TodoStatus::InProgress);
                             let _ = app.service.update_todo(
-                                tid,
+                                &item.id,
                                 TodoPatch {
                                     status: next_status,
                                     linked_session_id: Some(Some(rec.id.clone())),
@@ -596,17 +596,27 @@ impl AioApp {
                         app.expanded_projects.insert(project_id);
                         app.close_terminal_dock(cx);
                         app.set_selected_session_id(Some(rec.id), cx);
+                        let fresh_items: Vec<TodoItem> = dispatch_items
+                            .into_iter()
+                            .map(|item| app.service.get_todo(&item.id).unwrap_or(item))
+                            .collect();
+                        let refs = app.pending_context_refs_for_mut(TimelineSlot::Main);
+                        for item in fresh_items {
+                            let target = PendingContextRef::Todo(item);
+                            if !refs.iter().any(|existing| existing.same_target(&target)) {
+                                refs.push(target);
+                            }
+                        }
                         app.main_slot.input.update(cx, |st, cx| {
-                            st.set_value(prefill_prompt, window, cx);
                             st.focus(window, cx);
                         });
                         app.refresh_current_agent(false);
                         app.save_ui_prefs();
                         app.refresh_changed_files(cx);
                         let msg = if count == 1 {
-                            "已新开实现会话并预填需求上下文，按 Enter 即可发送".to_owned()
+                            "已新开实现会话并挂载需求，可补充说明或按 Enter 发送".to_owned()
                         } else {
-                            format!("已新开实现会话并预填 {count} 项需求上下文，按 Enter 即可发送")
+                            format!("已新开实现会话并挂载 {count} 项需求，可补充说明或按 Enter 发送")
                         };
                         app.show_toast(msg, cx);
                     }
