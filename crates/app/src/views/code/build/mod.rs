@@ -108,6 +108,7 @@ pub struct BuildPathPicker {
     pub current_dir: String,
     pub selected_path: Option<String>,
     pub entries: Vec<BuildPathEntry>,
+    pub local_drives: Vec<String>,
     pub show_hidden: bool,
     pub loading: bool,
     pub error: Option<String>,

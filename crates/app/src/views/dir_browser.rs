@@ -37,6 +37,9 @@ pub fn initial_env_browse_dir(env: &ExecutionEnv) -> String {
 /// Resolves a user-entered path (which may be `~/...`, Windows UNC, or WSL POSIX)
 /// into a host-readable `PathBuf` for `env`.
 pub fn resolve_input_host_path(env: &ExecutionEnv, trimmed: &str) -> PathBuf {
+    if let Some(root) = aio_platform::env::normalize_windows_drive_root(trimmed) {
+        return PathBuf::from(root);
+    }
     if aio_platform::env::is_windows_host_path(trimmed) {
         return PathBuf::from(trimmed);
     }
@@ -215,7 +218,9 @@ pub fn list_dirs_and_images(dir_path: &str) -> Vec<(String, String, bool)> {
     if trimmed.is_empty() {
         return Vec::new();
     }
-    let Ok(entries) = std::fs::read_dir(trimmed) else {
+    let normalized = aio_platform::env::normalize_windows_drive_root(trimmed);
+    let target = normalized.as_deref().unwrap_or(trimmed);
+    let Ok(entries) = std::fs::read_dir(target) else {
         return Vec::new();
     };
     let mut out = Vec::new();

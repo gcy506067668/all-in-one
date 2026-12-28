@@ -278,6 +278,7 @@ pub struct AioApp {
     pub agent_last_session_id: Option<String>,
     pub image_browse_dir: String,
     pub image_browse_entries: Vec<(String, String, bool)>,
+    pub image_browse_drives: Vec<String>,
     image_browse_seq: u64,
     pub cached_mono_fonts: Vec<(String, String)>,
     pub at_file_cache: Option<(String, Vec<String>)>,
@@ -1204,6 +1205,7 @@ impl AioApp {
                 .map(|d| d.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "/".to_string()),
             image_browse_entries: Vec::new(),
+            image_browse_drives: Vec::new(),
             image_browse_seq: 0,
             cached_mono_fonts: crate::views::terminal::collect_mono_fonts(cx),
             at_file_cache: None,
@@ -1576,6 +1578,22 @@ impl AioApp {
         self.image_browse_dir = start;
         self.modal_error = None;
         self.active_modal = Some(ActiveModal::AttachImage);
+        if cfg!(windows) {
+            let runtime = self.service.runtime().clone();
+            cx.spawn(async move |this, cx| {
+                let drives = runtime
+                    .spawn_blocking(aio_platform::env::list_windows_drives)
+                    .await
+                    .unwrap_or_default();
+                let _ = this.update(cx, |app, cx| {
+                    if app.image_browse_drives != drives {
+                        app.image_browse_drives = drives;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
         self.refresh_image_browse_entries(cx);
         cx.notify();
     }

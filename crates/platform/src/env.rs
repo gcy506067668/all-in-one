@@ -701,6 +701,55 @@ pub fn is_windows_host_path(path: &str) -> bool {
         && (bytes.len() == 2 || matches!(bytes[2], b'\\' | b'/'))
 }
 
+/// Extracts the uppercase ASCII drive letter (e.g. `'C'`) from a Windows drive path such as
+/// `C:\Users`, `d:/work`, or `E:`.
+pub fn windows_drive_letter(path: &str) -> Option<char> {
+    let bytes = path.trim().as_bytes();
+    if bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || matches!(bytes[2], b'\\' | b'/'))
+    {
+        Some((bytes[0] as char).to_ascii_uppercase())
+    } else {
+        None
+    }
+}
+
+/// Normalizes a bare Windows drive specifier like `D:` or `d:` into its root directory `D:\`
+/// so `PathBuf::from` resolves to the volume root rather than a per-drive current directory.
+pub fn normalize_windows_drive_root(path: &str) -> Option<String> {
+    let trimmed = path.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        Some(format!("{}:\\", (bytes[0] as char).to_ascii_uppercase()))
+    } else {
+        None
+    }
+}
+
+/// Lists mounted local Windows drive roots (e.g. `["C:\\", "D:\\", "E:\\"]`).
+/// Returns an empty list on non-Windows hosts. Run off the UI thread because probing
+/// drives touches the filesystem.
+pub fn list_windows_drives() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        let mut drives = Vec::new();
+        for letter in b'A'..=b'Z' {
+            let root = format!("{}:\\", letter as char);
+            // `read_dir` confirms the volume is mounted and readable (skipping empty optical/card slots).
+            if std::fs::read_dir(&root).is_ok() {
+                drives.push(root);
+            }
+        }
+        drives
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
 /// Infers whether a host-side path points into a WSL UNC share (`\\wsl.localhost\<distro>\...`,
 /// `\\wsl$\<distro>\...`, or canonicalized `\\?\UNC\wsl.localhost\<distro>\...`).
 pub fn detect_wsl_env_from_host_path(path: &Path) -> ExecutionEnv {
@@ -1181,5 +1230,21 @@ mod tests {
             parse_windows_reg_proxy(per_proto).as_deref(),
             Some("http://127.0.0.1:7897")
         );
+    }
+
+    #[test]
+    fn windows_drive_helpers_parse_and_normalize_drive_paths() {
+        assert_eq!(windows_drive_letter(r"C:\Users\demo"), Some('C'));
+        assert_eq!(windows_drive_letter("d:/work"), Some('D'));
+        assert_eq!(windows_drive_letter("e:"), Some('E'));
+        assert_eq!(windows_drive_letter("/home/user"), None);
+        assert_eq!(windows_drive_letter(r"\\wsl.localhost\Ubuntu"), None);
+
+        assert_eq!(
+            normalize_windows_drive_root("d:").as_deref(),
+            Some(r"D:\")
+        );
+        assert_eq!(normalize_windows_drive_root(r"D:\"), None);
+        assert_eq!(normalize_windows_drive_root("/home"), None);
     }
 }

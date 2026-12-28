@@ -447,6 +447,63 @@ pub fn path_picker_nav_capsule(
     group
 }
 
+/// Compact Windows drive switcher bar (`C:`, `D:`, `E:`...) rendered across Local directory and
+/// file pickers whenever multiple or Windows drive roots are available.
+pub fn windows_drive_strip(
+    id_prefix: &'static str,
+    drives: &[String],
+    current_path: &str,
+    on_select: impl Fn(String, &mut Window, &mut gpui::App) + Clone + 'static,
+) -> Option<Div> {
+    if drives.is_empty() {
+        return None;
+    }
+    let active_letter = aio_platform::env::windows_drive_letter(current_path);
+    let mut track = segmented_track().flex_wrap();
+    for drive in drives {
+        let drive_letter = aio_platform::env::windows_drive_letter(drive);
+        let label = drive_letter
+            .map(|ch| format!("{ch}:"))
+            .unwrap_or_else(|| drive.clone());
+        let active = active_letter.is_some() && active_letter == drive_letter;
+        let target = drive.clone();
+        let tip_text = format!("切换到磁盘 {drive}");
+        let cb = on_select.clone();
+        track = track.child(
+            segmented_item(
+                SharedString::from(format!("{id_prefix}-drive-{label}")),
+                active,
+            )
+            .h(px(22.0))
+            .px_2()
+            .tooltip(move |window, cx| {
+                gpui_component::tooltip::Tooltip::new(tip_text.clone()).build(window, cx)
+            })
+            .on_click(move |_, window, cx| cb(target.clone(), window, cx))
+            .child(label),
+        );
+    }
+
+    Some(
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .text_size(text_micro())
+                    .text_color(c(TEXT_MUTED))
+                    .child(icon(IconName::Server, 12.0).text_color(c(TEXT_MUTED)))
+                    .child("磁盘"),
+            )
+            .child(track),
+    )
+}
+
 /// Selectable sidebar row for the twin-island navigation pane:
 /// elevated pill with crisp border and left vertical accent indicator (`2.5px`) when selected,
 /// transparent border at rest so toggling selection never shifts layout by 1px.

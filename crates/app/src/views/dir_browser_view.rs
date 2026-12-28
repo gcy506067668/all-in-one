@@ -26,7 +26,7 @@ use crate::theme::{
 };
 use crate::ui::{
     PathPickerHiddenToggle, path_picker_nav_capsule, segmented_item, segmented_track, surface_card,
-    toolbar_group, toolbar_group_divider, toolbar_group_item,
+    toolbar_group, toolbar_group_divider, toolbar_group_item, windows_drive_strip,
 };
 use crate::views::dir_browser::{
     BrowserEntry, create_entry, delete_entry, initial_env_browse_dir, list_directory_entries,
@@ -75,6 +75,7 @@ pub struct DirBrowserView {
     runtime: tokio::runtime::Handle,
     env: ExecutionEnv,
     wsl_distros: Vec<String>,
+    local_drives: Vec<String>,
     entries: Vec<BrowserEntry>,
     loading: bool,
     show_hidden: bool,
@@ -137,6 +138,7 @@ impl DirBrowserView {
             runtime,
             env: ExecutionEnv::Local,
             wsl_distros: Vec::new(),
+            local_drives: Vec::new(),
             entries: Vec::new(),
             loading: false,
             show_hidden: false,
@@ -169,8 +171,31 @@ impl DirBrowserView {
                 st.focus(window, cx);
             }
         });
+        if !self.env.is_wsl() {
+            self.refresh_local_drives(cx);
+        }
         self.refresh_entries(cx);
         cx.notify();
+    }
+
+    fn refresh_local_drives(&mut self, cx: &mut Context<Self>) {
+        if !cfg!(windows) {
+            return;
+        }
+        let runtime = self.runtime.clone();
+        cx.spawn(async move |this, cx| {
+            let drives = runtime
+                .spawn_blocking(aio_platform::env::list_windows_drives)
+                .await
+                .unwrap_or_default();
+            let _ = this.update(cx, |view, cx| {
+                if view.local_drives != drives {
+                    view.local_drives = drives;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn set_wsl_distros(&mut self, distros: Vec<String>, cx: &mut Context<Self>) {
@@ -219,6 +244,8 @@ impl DirBrowserView {
         self.set_dir(fallback, window, cx);
         if env.is_wsl() {
             self.browse_home(window, cx);
+        } else {
+            self.refresh_local_drives(cx);
         }
         cx.emit(DirBrowserEvent::Changed);
     }
@@ -570,7 +597,26 @@ impl Render for DirBrowserView {
                                     )),
                             ),
                     )
-                    .child(form_input(&self.path_input, path_err.is_some())),
+                    .child(form_input(&self.path_input, path_err.is_some()))
+                    .when(!self.env.is_wsl(), |col| {
+                        let current_path = self.path_input.read(cx).value().to_string();
+                        let weak_self = cx.entity().downgrade();
+                        col.when_some(
+                            windows_drive_strip(
+                                prefix,
+                                &self.local_drives,
+                                &current_path,
+                                move |drive, window, cx| {
+                                    if let Some(view) = weak_self.upgrade() {
+                                        view.update(cx, |this, cx| {
+                                            this.set_dir(drive, window, cx);
+                                        });
+                                    }
+                                },
+                            ),
+                            |c_inner, strip| c_inner.child(strip),
+                        )
+                    }),
             )
             .child(
                 surface_card()
