@@ -313,8 +313,7 @@ impl ExecutionEnv {
         cwd: Option<&str>,
         overlay: &EnvOverlay,
     ) -> Result<ProcessHandle> {
-        let mut cmd = self.build_command(program, args, cwd);
-        self.apply_env_overlay(&mut cmd, overlay);
+        let mut cmd = self.build_command_with_overlay(program, args, cwd, overlay);
         cmd.stdin(Stdio::null());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
@@ -349,8 +348,7 @@ impl ExecutionEnv {
         cwd: Option<&str>,
         overlay: &EnvOverlay,
     ) -> Result<CommandOutput> {
-        let mut cmd = self.build_command(program, args, cwd);
-        self.apply_env_overlay(&mut cmd, overlay);
+        let mut cmd = self.build_command_with_overlay(program, args, cwd, overlay);
         cmd.kill_on_drop(true);
         cmd.stdin(Stdio::null());
         cmd.stdout(Stdio::piped());
@@ -382,8 +380,7 @@ impl ExecutionEnv {
         max_stderr_bytes: usize,
         exec_timeout: std::time::Duration,
     ) -> Result<BoundedCommandOutput> {
-        let mut cmd = self.build_command(program, args, cwd);
-        self.apply_env_overlay(&mut cmd, overlay);
+        let mut cmd = self.build_command_with_overlay(program, args, cwd, overlay);
         #[cfg(unix)]
         cmd.process_group(0);
         cmd.kill_on_drop(true);
@@ -472,8 +469,7 @@ impl ExecutionEnv {
         cwd: &str,
         overlay: &EnvOverlay,
     ) -> Result<ProcessHandle> {
-        let mut cmd = self.build_command(program, args, Some(cwd));
-        self.apply_env_overlay(&mut cmd, overlay);
+        let mut cmd = self.build_command_with_overlay(program, args, Some(cwd), overlay);
         cmd.stdin(Stdio::piped());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
@@ -489,30 +485,57 @@ impl ExecutionEnv {
         })
     }
 
-    fn apply_env_overlay(&self, cmd: &mut Command, overlay: &EnvOverlay) {
+    fn build_command_with_overlay(
+        &self,
+        program: &str,
+        args: &[&str],
+        cwd: Option<&str>,
+        overlay: &EnvOverlay,
+    ) -> Command {
         if overlay.is_empty() {
-            return;
+            return self.build_command(program, args, cwd);
         }
-        if self.is_wsl() {
-            let mut keys: Vec<&str> = Vec::with_capacity(overlay.remove.len() + overlay.set.len());
-            for key in &overlay.remove {
-                cmd.env(key, "");
-                keys.push(key.as_str());
-            }
-            for (key, value) in &overlay.set {
-                cmd.env(key, value);
-                keys.push(key.as_str());
-            }
-            let existing = std::env::var("WSLENV").unwrap_or_default();
-            cmd.env("WSLENV", merge_wslenv(&existing, &keys, cfg!(windows)));
-        } else {
+        if !self.is_wsl() {
+            let mut cmd = self.build_command(program, args, cwd);
             for key in &overlay.remove {
                 cmd.env_remove(key);
             }
             for (key, value) in &overlay.set {
                 cmd.env(key, value);
             }
+            return cmd;
         }
+        if needs_wsl_posix_env_trampoline(overlay)
+            && let Some((script, carriers)) = build_wsl_posix_env_trampoline(overlay)
+        {
+            let mut sh_args: Vec<&str> = Vec::with_capacity(args.len() + 4);
+            sh_args.push("-c");
+            sh_args.push(&script);
+            sh_args.push("_");
+            sh_args.push(program);
+            sh_args.extend_from_slice(args);
+            let mut cmd = self.build_command("/bin/sh", &sh_args, cwd);
+            let mut wslenv_keys: Vec<&str> = Vec::with_capacity(carriers.len());
+            for (carrier, value) in &carriers {
+                cmd.env(carrier, value);
+                wslenv_keys.push(carrier.as_str());
+            }
+            if !wslenv_keys.is_empty() {
+                let existing = std::env::var("WSLENV").unwrap_or_default();
+                cmd.env("WSLENV", merge_wslenv(&existing, &wslenv_keys, cfg!(windows)));
+            }
+            return cmd;
+        }
+
+        let mut cmd = self.build_command(program, args, cwd);
+        let mut keys: Vec<&str> = Vec::with_capacity(overlay.set.len());
+        for (key, value) in &overlay.set {
+            cmd.env(key, value);
+            keys.push(key.as_str());
+        }
+        let existing = std::env::var("WSLENV").unwrap_or_default();
+        cmd.env("WSLENV", merge_wslenv(&existing, &keys, cfg!(windows)));
+        cmd
     }
 
     /// Best-effort detection of an active system proxy URL (from standard environment variables,
@@ -751,6 +774,76 @@ impl ExecutionEnv {
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         cmd
     }
+}
+
+fn is_posix_env_var_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Returns `true` when forwarding `overlay` from Windows into WSL2 requires an in-guest POSIX
+/// `sh -c` trampoline so Win32's case-insensitive environment block and WSL2's mirrored
+/// auto-proxy cannot drop or clobber lowercase/uppercase pairs (e.g. `NO_PROXY` + `no_proxy`,
+/// `HTTP_PROXY` + `http_proxy`, or `unset` in `ProxyMode::Direct`).
+fn needs_wsl_posix_env_trampoline(overlay: &EnvOverlay) -> bool {
+    if !overlay.remove.is_empty() {
+        return true;
+    }
+    let mut seen_upper = std::collections::HashSet::with_capacity(overlay.set.len());
+    for (key, _) in &overlay.set {
+        let upper = key.to_ascii_uppercase();
+        if matches!(
+            upper.as_str(),
+            "NO_PROXY" | "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY"
+        ) || key.bytes().any(|b| b.is_ascii_lowercase())
+            || !seen_upper.insert(upper)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Builds a secret-safe POSIX `sh -c` trampoline script + unique uppercase `AIO_WSL_ENV_<n>`
+/// carrier variables. Secret values travel exclusively through Win32 -> WSL `WSLENV` (never
+/// in command-line arguments) and carrier variables are immediately `unset` before `exec "$@"`.
+fn build_wsl_posix_env_trampoline(overlay: &EnvOverlay) -> Option<(String, Vec<(String, String)>)> {
+    let mut script = String::new();
+    let mut carriers = Vec::with_capacity(overlay.set.len());
+
+    for key in &overlay.remove {
+        if !is_posix_env_var_name(key) {
+            continue;
+        }
+        script.push_str("unset ");
+        script.push_str(key);
+        script.push_str("; ");
+    }
+
+    for (idx, (key, value)) in overlay.set.iter().enumerate() {
+        if !is_posix_env_var_name(key) {
+            continue;
+        }
+        let carrier = format!("AIO_WSL_ENV_{idx}");
+        script.push_str("export ");
+        script.push_str(key);
+        script.push_str("=\"$");
+        script.push_str(&carrier);
+        script.push_str("\"; unset ");
+        script.push_str(&carrier);
+        script.push_str("; ");
+        carriers.push((carrier, value.clone()));
+    }
+
+    if script.is_empty() {
+        return None;
+    }
+    script.push_str("exec \"$@\"");
+    Some((script, carriers))
 }
 
 fn merge_wslenv(existing: &str, keys: &[&str], win_host: bool) -> String {
@@ -1631,5 +1724,36 @@ mod tests {
         assert!(no_proxy_matches_host(&raw, "192.168.1.248"));
         assert!(no_proxy_matches_host(&raw, "intranet"));
         assert!(!no_proxy_matches_host(&raw, "api.openai.com"));
+    }
+
+    #[test]
+    fn wsl_posix_env_trampoline_preserves_case_pairs_and_keeps_secrets_out_of_script() {
+        let mut overlay = EnvOverlay::default();
+        overlay.remove.push("HTTP_PROXY".into());
+        overlay.remove.push("http_proxy".into());
+        overlay
+            .set
+            .push(("NO_PROXY".into(), "localhost,.ruijianai-inc.com".into()));
+        overlay
+            .set
+            .push(("no_proxy".into(), "localhost,.ruijianai-inc.com".into()));
+        overlay
+            .set
+            .push(("AIO_MCP_TOKEN_1_0".into(), "super-secret-oauth-jwt".into()));
+
+        assert!(needs_wsl_posix_env_trampoline(&overlay));
+        let (script, carriers) = build_wsl_posix_env_trampoline(&overlay).expect("trampoline");
+        assert!(script.contains("unset HTTP_PROXY; unset http_proxy;"));
+        assert!(script.contains("export NO_PROXY=\"$AIO_WSL_ENV_0\"; unset AIO_WSL_ENV_0;"));
+        assert!(script.contains("export no_proxy=\"$AIO_WSL_ENV_1\"; unset AIO_WSL_ENV_1;"));
+        assert!(script.contains("export AIO_MCP_TOKEN_1_0=\"$AIO_WSL_ENV_2\"; unset AIO_WSL_ENV_2;"));
+        assert!(script.ends_with("exec \"$@\""));
+        assert!(!script.contains("super-secret-oauth-jwt"));
+        assert_eq!(carriers.len(), 3);
+        assert_eq!(carriers[2], ("AIO_WSL_ENV_2".into(), "super-secret-oauth-jwt".into()));
+
+        let mut simple = EnvOverlay::default();
+        simple.set.push(("AIO_MCP_TOKEN_0_0".into(), "tok".into()));
+        assert!(!needs_wsl_posix_env_trampoline(&simple));
     }
 }
