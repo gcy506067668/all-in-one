@@ -769,6 +769,7 @@ impl AioApp {
                             sessions_changed: &mut bool,
                             todos_changed: &mut bool,
                             cli_health_updated: &mut bool,
+                            daily_usage_updated: &mut bool,
                             remote_status_changed: &mut bool,
                             updated_sessions: &mut HashSet<String>,
                             auto_switched: &mut Vec<(String, AgentKind, usize, bool)>,
@@ -799,6 +800,9 @@ impl AioApp {
                     }
                     WorkbenchEvent::CliHealthUpdated => {
                         *cli_health_updated = true;
+                    }
+                    WorkbenchEvent::DailyUsageUpdated => {
+                        *daily_usage_updated = true;
                     }
                     WorkbenchEvent::VaultChanged => {
                         *vault_changed = true;
@@ -836,6 +840,7 @@ impl AioApp {
                 let mut sessions_changed = false;
                 let mut todos_changed = false;
                 let mut cli_health_updated = false;
+                let mut daily_usage_updated = false;
                 let mut remote_status_changed = false;
                 let mut updated_sessions: HashSet<String> = HashSet::new();
                 let mut auto_switched: Vec<(String, AgentKind, usize, bool)> = Vec::new();
@@ -852,6 +857,7 @@ impl AioApp {
                         &mut sessions_changed,
                         &mut todos_changed,
                         &mut cli_health_updated,
+                        &mut daily_usage_updated,
                         &mut remote_status_changed,
                         &mut updated_sessions,
                         &mut auto_switched,
@@ -859,6 +865,7 @@ impl AioApp {
                     ),
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         sessions_changed = true;
+                        daily_usage_updated = true;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
@@ -872,6 +879,7 @@ impl AioApp {
                             &mut sessions_changed,
                             &mut todos_changed,
                             &mut cli_health_updated,
+                            &mut daily_usage_updated,
                             &mut remote_status_changed,
                             &mut updated_sessions,
                             &mut auto_switched,
@@ -879,6 +887,7 @@ impl AioApp {
                         ),
                         Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
                             sessions_changed = true;
+                            daily_usage_updated = true;
                         }
                         Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
                         Err(tokio::sync::broadcast::error::TryRecvError::Closed) => {
@@ -898,7 +907,7 @@ impl AioApp {
                     {
                         app.palette.invalidate();
                     }
-                    if usage_open && (sessions_changed || !updated_sessions.is_empty()) {
+                    if usage_open && (sessions_changed || daily_usage_updated) {
                         app.usage_activity_cache.invalidate();
                     }
                     if vault_changed {
@@ -1038,6 +1047,7 @@ impl AioApp {
                         || vault_changed
                         || todos_changed
                         || cli_health_updated
+                        || (usage_open && daily_usage_updated)
                         || remote_status_changed
                         || had_auto_switch
                         || active_updated
@@ -1048,7 +1058,7 @@ impl AioApp {
                         || bot_discovered
                         || bg_status_changed
                         || preview_session_updated
-                        || ((palette_open || usage_open) && !updated_sessions.is_empty());
+                        || (palette_open && !updated_sessions.is_empty());
                     if needs_notify {
                         cx.notify();
                     }

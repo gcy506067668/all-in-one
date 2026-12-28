@@ -96,6 +96,29 @@ pub struct SessionRecord {
     pub updated_at: String,
 }
 
+/// Per-day incremental token ledger entry persisted in SQLite `token_usage_daily`.
+/// Decoupled from `sessions` so cross-day long sessions, session deletions, and mid-session
+/// Agent switches never retroactively move or erase historical daily token activity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DailyTokenUsageRecord {
+    /// Local calendar date in `YYYY-MM-DD` format.
+    pub local_date: String,
+    pub agent_kind: AgentKind,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub thought_tokens: u64,
+    pub cached_tokens: u64,
+    pub turns: u64,
+}
+
+impl DailyTokenUsageRecord {
+    pub fn total_tokens(&self) -> u64 {
+        self.input_tokens
+            .saturating_add(self.output_tokens)
+            .saturating_add(self.thought_tokens)
+    }
+}
+
 /// Application color theme preference persisted in `UiPrefs`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -426,6 +449,7 @@ pub enum WorkbenchEvent {
         fallback: bool,
     },
     CliHealthUpdated,
+    DailyUsageUpdated,
     VaultChanged,
     /// Emitted when an Agent submits curated Markdown to `raw/` via `aio_wiki_save_raw`
     /// with `auto_cluster = true`, instructing the desktop app to trigger background

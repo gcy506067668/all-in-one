@@ -25,8 +25,9 @@ use base64::Engine;
 use tokio::sync::broadcast;
 
 use crate::models::{
-    GenerationSpeed, NoticeLevel, ProjectRecord, QueuedPrompt, SessionRecord, SessionStatus,
-    SessionViewSnapshot, TimelineItem, UiPrefs, WorkbenchEvent, apply_agent_event,
+    DailyTokenUsageRecord, GenerationSpeed, NoticeLevel, ProjectRecord, QueuedPrompt,
+    SessionRecord, SessionStatus, SessionViewSnapshot, TimelineItem, UiPrefs, WorkbenchEvent,
+    apply_agent_event,
 };
 use crate::repo::WorkbenchRepo;
 use crate::vault::VaultEntry;
@@ -193,6 +194,8 @@ pub struct WorkbenchService {
     vault_secrets: OsSecretStore,
     wiki_root_cache: RwLock<Option<PathBuf>>,
     todos: RwLock<Vec<crate::todo::TodoItem>>,
+    daily_token_usage:
+        RwLock<std::collections::BTreeMap<(String, &'static str), DailyTokenUsageRecord>>,
     pub(crate) remote: crate::remote::RemoteBridge,
     hosts_cache: RwLock<Option<Vec<aio_platform::ssh::Host>>>,
     pub(crate) persistence: persistence::SessionPersistence,
@@ -239,6 +242,15 @@ impl WorkbenchService {
         let projects = repo.list_projects()?;
         let vault_entries = repo.load_vault_entries().unwrap_or_default();
         let todos = repo.list_todos().unwrap_or_default();
+        let daily_token_usage: std::collections::BTreeMap<
+            (String, &'static str),
+            DailyTokenUsageRecord,
+        > = repo
+            .list_daily_token_usage(None)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| ((r.local_date.clone(), r.agent_kind.id()), r))
+            .collect();
         let mut agent_threads = repo.load_session_agent_threads().unwrap_or_default();
         let session_ref_summaries = repo.load_session_ref_summaries().unwrap_or_default();
         let mut sessions_map = HashMap::new();
@@ -295,6 +307,7 @@ impl WorkbenchService {
             vault_secrets,
             wiki_root_cache: RwLock::new(Some(initial_wiki_root)),
             todos: RwLock::new(todos),
+            daily_token_usage: RwLock::new(daily_token_usage),
             remote,
             hosts_cache: RwLock::new(None),
             persistence: persistence::SessionPersistence::new(initial_revisions),
@@ -1575,6 +1588,12 @@ impl WorkbenchService {
                 };
                 // 释放 live 锁后再读写 sessions，避免逐 token 持有写锁并杜绝锁嵌套。
                 let mut auto_approve: Option<(Arc<dyn AgentClient>, RpcId, String)> = None;
+                let turn_usage_record = match &event {
+                    AgentEvent::TurnFinished {
+                        usage: Some(u), ..
+                    } => Some((kind, *u)),
+                    _ => None,
+                };
                 if let AgentEvent::PermissionRequested { request } = &event
                     && this.is_session_full_access(&sid)
                     && let Some(allow_id) = select_allow_option(request)
@@ -1647,6 +1666,11 @@ impl WorkbenchService {
                     _ => {
                         this.persist_session_async(&sid).await;
                     }
+                }
+                if let Some((turn_kind, turn_usage)) = turn_usage_record {
+                    this.record_daily_token_usage_async(turn_kind, turn_usage)
+                        .await;
+                    let _ = this.events_tx.send(WorkbenchEvent::DailyUsageUpdated);
                 }
                 if let Some(s) = settlement
                     && let Some(queued) =
@@ -2611,6 +2635,70 @@ impl WorkbenchService {
             });
         });
         self.persist_session(session_id);
+    }
+
+    /// Returns per-day token usage history from the in-memory ledger cache (hydrated from
+    /// SQLite `token_usage_daily` on startup and updated incrementally on `TurnFinished`,
+    /// never locking SQLite on the UI thread).
+    pub fn list_daily_token_usage(
+        &self,
+        agent_kind: Option<AgentKind>,
+    ) -> Vec<DailyTokenUsageRecord> {
+        let guard = self.daily_token_usage.read().unwrap();
+        guard
+            .values()
+            .filter(|rec| agent_kind.is_none_or(|k| rec.agent_kind == k))
+            .cloned()
+            .collect()
+    }
+
+    async fn record_daily_token_usage_async(
+        self: &Arc<Self>,
+        agent_kind: AgentKind,
+        usage: aio_agent::TurnUsage,
+    ) {
+        if usage.input_tokens == 0
+            && usage.output_tokens == 0
+            && usage.thought_tokens == 0
+            && usage.cached_read_tokens == 0
+        {
+            return;
+        }
+        let local_date = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let date_for_db = local_date.clone();
+        let this = Arc::clone(self);
+        let res = tokio::task::spawn_blocking(move || {
+            this.repo
+                .record_daily_token_usage(&date_for_db, agent_kind, &usage)
+        })
+        .await;
+        match res {
+            Ok(Ok(())) => {
+                let mut guard = self.daily_token_usage.write().unwrap();
+                let entry = guard
+                    .entry((local_date.clone(), agent_kind.id()))
+                    .or_insert_with(|| DailyTokenUsageRecord {
+                        local_date,
+                        agent_kind,
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        thought_tokens: 0,
+                        cached_tokens: 0,
+                        turns: 0,
+                    });
+                entry.input_tokens = entry.input_tokens.saturating_add(usage.input_tokens);
+                entry.output_tokens = entry.output_tokens.saturating_add(usage.output_tokens);
+                entry.thought_tokens = entry.thought_tokens.saturating_add(usage.thought_tokens);
+                entry.cached_tokens = entry.cached_tokens.saturating_add(usage.cached_read_tokens);
+                entry.turns = entry.turns.saturating_add(1);
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(%err, ?agent_kind, "failed to persist daily token usage");
+            }
+            Err(join_err) => {
+                tracing::warn!(%join_err, ?agent_kind, "daily token usage persistence task failed");
+            }
+        }
     }
 
     /// Offloads `persist_session_record` onto Tokio's blocking pool so async worker threads

@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use aio_agent::AgentKind;
-use aio_workbench::{QuotaState, SessionRecord};
+use aio_workbench::{DailyTokenUsageRecord, QuotaState};
 use chrono::{DateTime, Datelike as _, Duration, Local, NaiveDate, Weekday};
 use gpui::{
     Bounds, Context, InteractiveElement, IntoElement, MouseButton, MouseMoveEvent, ParentElement,
@@ -83,10 +83,16 @@ impl AioApp {
         let now_local = Local::now();
         let today = now_local.date_naive();
 
-        // Collect real session activity strictly for the currently active Agent (memoized per open modal).
+        // Read per-day token usage ledger strictly for the currently active Agent (memoized per open modal).
         let activity = self.usage_activity_cache.get_or_compute(active_kind, today, || {
-            let all_sessions = self.service.list_sessions(None);
-            aggregate_token_activity(&all_sessions, active_kind, today)
+            let daily_records = self.service.list_daily_token_usage(Some(active_kind));
+            let total_sessions = self
+                .service
+                .list_sessions(None)
+                .into_iter()
+                .filter(|r| r.agent_kind == active_kind)
+                .count();
+            aggregate_token_activity(&daily_records, total_sessions, active_kind, today)
         });
 
         let active_report = self
@@ -365,18 +371,18 @@ struct DailyUsageBucket {
     tokens: u64,
     input_tokens: u64,
     output_tokens: u64,
-    sessions: usize,
+    turns: u64,
 }
 
 impl DailyUsageBucket {
-    fn add_session(&mut self, rec: &SessionRecord) {
-        let total = session_total_tokens(rec);
+    fn add_record(&mut self, rec: &DailyTokenUsageRecord) {
+        let total = rec.total_tokens();
         self.tokens = self.tokens.saturating_add(total);
-        self.input_tokens = self.input_tokens.saturating_add(rec.total_input_tokens);
+        self.input_tokens = self.input_tokens.saturating_add(rec.input_tokens);
         self.output_tokens = self
             .output_tokens
-            .saturating_add(rec.total_output_tokens.saturating_add(rec.total_thought_tokens));
-        self.sessions += 1;
+            .saturating_add(rec.output_tokens.saturating_add(rec.thought_tokens));
+        self.turns = self.turns.saturating_add(rec.turns);
     }
 }
 
@@ -395,14 +401,9 @@ struct TokenActivitySummary {
     heatmap_days: Vec<DailyUsageBucket>,
 }
 
-fn session_total_tokens(rec: &SessionRecord) -> u64 {
-    rec.total_input_tokens
-        .saturating_add(rec.total_output_tokens)
-        .saturating_add(rec.total_thought_tokens)
-}
-
 fn aggregate_token_activity(
-    sessions: &[SessionRecord],
+    daily_records: &[DailyTokenUsageRecord],
+    total_sessions: usize,
     agent_kind: AgentKind,
     today: NaiveDate,
 ) -> TokenActivitySummary {
@@ -412,40 +413,36 @@ fn aggregate_token_activity(
     let total_cells = HEATMAP_WEEKS * 7;
 
     let mut summary = TokenActivitySummary {
+        total_sessions,
         heatmap_start,
         heatmap_days: vec![DailyUsageBucket::default(); total_cells],
         ..TokenActivitySummary::default()
     };
     let mut day_totals: HashMap<NaiveDate, u64> = HashMap::new();
 
-    for rec in sessions.iter().filter(|r| r.agent_kind == agent_kind) {
-        summary.total_sessions += 1;
-        let tokens = session_total_tokens(rec);
+    for rec in daily_records.iter().filter(|r| r.agent_kind == agent_kind) {
+        let tokens = rec.total_tokens();
         summary.total_all = summary.total_all.saturating_add(tokens);
 
-        let local_date = DateTime::parse_from_rfc3339(&rec.updated_at)
-            .or_else(|_| DateTime::parse_from_rfc3339(&rec.created_at))
-            .ok()
-            .map(|dt| dt.with_timezone(&Local).date_naive());
-
-        if let Some(day) = local_date {
-            if tokens > 0 {
-                *day_totals.entry(day).or_insert(0) += tokens;
-            }
-            let age_days = (today - day).num_days();
-            if age_days == 0 {
-                summary.total_today = summary.total_today.saturating_add(tokens);
-            }
-            if (0..7).contains(&age_days) {
-                let idx = (6 - age_days) as usize;
-                summary.daily_7d[idx].add_session(rec);
-                summary.total_7d = summary.total_7d.saturating_add(tokens);
-            }
-            let offset = (day - heatmap_start).num_days();
-            if offset >= 0 && (offset as usize) < total_cells {
-                summary.heatmap_days[offset as usize].add_session(rec);
-                summary.heatmap_total = summary.heatmap_total.saturating_add(tokens);
-            }
+        let Ok(day) = NaiveDate::parse_from_str(&rec.local_date, "%Y-%m-%d") else {
+            continue;
+        };
+        if tokens > 0 {
+            *day_totals.entry(day).or_insert(0) += tokens;
+        }
+        let age_days = (today - day).num_days();
+        if age_days == 0 {
+            summary.total_today = summary.total_today.saturating_add(tokens);
+        }
+        if (0..7).contains(&age_days) {
+            let idx = (6 - age_days) as usize;
+            summary.daily_7d[idx].add_record(rec);
+            summary.total_7d = summary.total_7d.saturating_add(tokens);
+        }
+        let offset = (day - heatmap_start).num_days();
+        if offset >= 0 && (offset as usize) < total_cells {
+            summary.heatmap_days[offset as usize].add_record(rec);
+            summary.heatmap_total = summary.heatmap_total.saturating_add(tokens);
         }
     }
 
@@ -484,19 +481,28 @@ fn format_day_header(day: NaiveDate, today: NaiveDate) -> String {
 
 fn format_day_usage_tooltip(day: NaiveDate, today: NaiveDate, bucket: &DailyUsageBucket) -> String {
     let header = format_day_header(day, today);
-    if bucket.tokens == 0 && bucket.sessions == 0 {
+    if bucket.tokens == 0 && bucket.turns == 0 {
         return format!("{header}\n无使用记录");
     }
     if bucket.tokens == 0 {
-        return format!("{header}\n0 token · {} 个会话", bucket.sessions);
+        return format!("{header}\n0 token · {} 轮对话", bucket.turns);
     }
-    format!(
-        "{header}\n{} token · {} 个会话\n输入 {} · 输出 {}",
-        format_tokens_cn(bucket.tokens),
-        bucket.sessions,
-        format_tokens_cn(bucket.input_tokens),
-        format_tokens_cn(bucket.output_tokens),
-    )
+    if bucket.turns > 0 {
+        format!(
+            "{header}\n{} token · {} 轮对话\n输入 {} · 输出 {}",
+            format_tokens_cn(bucket.tokens),
+            bucket.turns,
+            format_tokens_cn(bucket.input_tokens),
+            format_tokens_cn(bucket.output_tokens),
+        )
+    } else {
+        format!(
+            "{header}\n{} token\n输入 {} · 输出 {}",
+            format_tokens_cn(bucket.tokens),
+            format_tokens_cn(bucket.input_tokens),
+            format_tokens_cn(bucket.output_tokens),
+        )
+    }
 }
 
 fn heatmap_hit_test(local_x: f32, local_y: f32, today_offset: i64) -> Option<usize> {
@@ -1327,18 +1333,18 @@ fn render_activity_heatmap_card(
                                 }))
                                 .child(if has_tokens {
                                     format!("{} token", format_tokens_cn(bucket.tokens))
-                                } else if bucket.sessions > 0 {
+                                } else if bucket.turns > 0 {
                                     "0 token".to_owned()
                                 } else {
                                     "无使用记录".to_owned()
                                 }),
                         )
-                        .when(bucket.sessions > 0, |r| {
+                        .when(bucket.turns > 0, |r| {
                             r.child(
                                 div()
                                     .text_size(text_micro())
                                     .text_color(c(TEXT_MUTED))
-                                    .child(format!("· {} 个会话", bucket.sessions)),
+                                    .child(format!("· {} 轮对话", bucket.turns)),
                             )
                         }),
                 )
@@ -1617,50 +1623,38 @@ mod tests {
     fn token_activity_aggregates_per_agent_7d_and_heatmap_buckets() {
         let now = Local.with_ymd_and_hms(2026, 12, 24, 12, 0, 0).unwrap();
         let today = now.date_naive();
-        let mk = |id: &str, kind: AgentKind, days_ago: i64, in_t: u64, out_t: u64| SessionRecord {
-            id: id.into(),
-            project_id: "p1".into(),
-            agent_kind: kind,
-            native_session_id: None,
-            title: id.into(),
-            cwd: "/tmp".into(),
-            worktree_branch: None,
-            status: aio_workbench::SessionStatus::Idle,
-            model_id: None,
-            thought_level: None,
-            mode_id: None,
-            context_used: 0,
-            context_size: 0,
-            total_input_tokens: in_t,
-            total_output_tokens: out_t,
-            total_thought_tokens: 0,
-            total_cached_tokens: 0,
-            last_error: None,
-            pinned: false,
-            archived: false,
-            title_locked: false,
-            created_at: (now - Duration::days(days_ago)).to_rfc3339(),
-            updated_at: (now - Duration::days(days_ago)).to_rfc3339(),
+        let mk = |kind: AgentKind, days_ago: i64, in_t: u64, out_t: u64, turns: u64| {
+            DailyTokenUsageRecord {
+                local_date: (today - Duration::days(days_ago))
+                    .format("%Y-%m-%d")
+                    .to_string(),
+                agent_kind: kind,
+                input_tokens: in_t,
+                output_tokens: out_t,
+                thought_tokens: 0,
+                cached_tokens: 0,
+                turns,
+            }
         };
-        let sessions = vec![
-            mk("s1", AgentKind::Codex, 0, 120_000, 100_000),
-            mk("s2", AgentKind::Codex, 3, 50_000, 10_000),
-            mk("s3", AgentKind::Agy, 0, 100_000, 60_000),
-            mk("s4", AgentKind::Agy, 14, 40_000, 10_000),
+        let records = vec![
+            mk(AgentKind::Codex, 0, 120_000, 100_000, 3),
+            mk(AgentKind::Codex, 3, 50_000, 10_000, 2),
+            mk(AgentKind::Agy, 0, 100_000, 60_000, 4),
+            mk(AgentKind::Agy, 14, 40_000, 10_000, 1),
         ];
-        let codex = aggregate_token_activity(&sessions, AgentKind::Codex, today);
+        let codex = aggregate_token_activity(&records, 2, AgentKind::Codex, today);
         assert_eq!(codex.total_sessions, 2);
         assert_eq!(codex.total_today, 220_000);
         assert_eq!(codex.total_7d, 280_000);
         assert_eq!(codex.daily_7d[6].tokens, 220_000);
         assert_eq!(codex.daily_7d[6].input_tokens, 120_000);
         assert_eq!(codex.daily_7d[6].output_tokens, 100_000);
-        assert_eq!(codex.daily_7d[6].sessions, 1);
+        assert_eq!(codex.daily_7d[6].turns, 3);
         assert_eq!(codex.daily_7d[3].tokens, 60_000);
         assert_eq!(codex.total_all, 280_000);
         assert_eq!(codex.active_days, 2);
 
-        let agy = aggregate_token_activity(&sessions, AgentKind::Agy, today);
+        let agy = aggregate_token_activity(&records, 2, AgentKind::Agy, today);
         assert_eq!(agy.total_sessions, 2);
         assert_eq!(agy.total_today, 160_000);
         assert_eq!(agy.total_7d, 160_000);
@@ -1670,7 +1664,7 @@ mod tests {
         let tip_today = format_day_usage_tooltip(today, today, &codex.daily_7d[6]);
         assert!(tip_today.contains("今天"));
         assert!(tip_today.contains("22 万 token"));
-        assert!(tip_today.contains("1 个会话"));
+        assert!(tip_today.contains("3 轮对话"));
 
         let tip_empty = format_day_usage_tooltip(
             today - Duration::days(2),

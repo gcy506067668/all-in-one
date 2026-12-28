@@ -41,6 +41,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - 收紧交互选项识别规则，避免普通编号报告、Markdown 引用链接 `[1]: ...` 及参考文献被误判为选项并阻塞队列；修复 Agy 在默认插话模式下回车导致排队逆序的问题。
   - 修复 Windows 窗口最大化后无法点击/双击还原、标题栏三键需双击才生效、知识库文档顶栏重复 hover 触发 GPUI 闪退等问题。
   - 修复会话删除未等待子进程退出导致的文件锁竞争与失效目录清理失败；代理 Toast 与安装命令全面脱敏避免凭据暴露，并修复代理变更后的旧探测结果竞态覆写。
+  - 新增按日增量 Token 账本（`token_usage_daily`，SQLite v8 迁移并无损回填存量数据），修复复用跨天长会话时所有历史 Token 随 `updated_at` 整体归入当天、以及删除会话或中途切换 Agent 导致历史统计失真的问题。
 
 ## [1.0.1] - 2026-12-26
 
