@@ -689,6 +689,12 @@ pub fn apply_agent_event(snapshot: &mut SessionViewSnapshot, event: &AgentEvent)
                 message: message.clone(),
             });
         }
+        AgentEvent::Notice { message } => {
+            snapshot.push_timeline(TimelineItem::SystemNotice {
+                level: NoticeLevel::Warning,
+                message: message.clone(),
+            });
+        }
     }
 }
 

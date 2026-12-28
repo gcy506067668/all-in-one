@@ -1306,6 +1306,58 @@ pub async fn load_project_mcp_injections_for_roots(
     .unwrap_or_default()
 }
 
+/// Loads enabled global-scoped HTTP/SSE MCP server definitions for `kind` so AIO can inject
+/// managed OAuth Bearer tokens for global remote MCP servers without writing secrets to disk.
+pub async fn load_global_http_mcp_injections(
+    env: &ExecutionEnv,
+    kind: AgentKind,
+) -> Vec<McpServerInjection> {
+    if ensure_supported_fs_access(env).is_err() {
+        return Vec::new();
+    }
+    let Ok(home) = env.home_directory().await else {
+        return Vec::new();
+    };
+    let env_cloned = env.clone();
+    tokio::task::spawn_blocking(move || {
+        let _guard = EXTENSIONS_IO_LOCK.read().unwrap_or_else(|e| e.into_inner());
+        let mut seen: HashMap<String, (McpServerInjectionTransport, bool)> = HashMap::new();
+        for env_path in mcp_read_paths_for(kind, &home, &ExtensionScope::Global) {
+            let host_path = env_cloned.to_host_path(&env_path);
+            let read_res = match kind {
+                AgentKind::Agy => read_agy_mcp_injections_file(&host_path),
+                AgentKind::Codex => read_codex_mcp_injections_file(&host_path),
+            };
+            if let Ok(list) = read_res {
+                for (name, transport, enabled) in list {
+                    seen.entry(name).or_insert((transport, enabled));
+                }
+            }
+        }
+        let mut servers: Vec<McpServerInjection> = seen
+            .into_iter()
+            .filter_map(|(name, (transport, enabled))| {
+                if !enabled || is_reserved_builtin_mcp_name(&name) {
+                    return None;
+                }
+                match transport {
+                    McpServerInjectionTransport::Http { .. }
+                    | McpServerInjectionTransport::Sse { .. } => Some(McpServerInjection {
+                        name,
+                        transport,
+                        is_builtin: false,
+                    }),
+                    McpServerInjectionTransport::Stdio { .. } => None,
+                }
+            })
+            .collect();
+        servers.sort_by_key(|a| a.name.to_lowercase());
+        servers
+    })
+    .await
+    .unwrap_or_default()
+}
+
 fn read_agy_mcp_injections_file(
     host_path: &Path,
 ) -> Result<Vec<(String, McpServerInjectionTransport, bool)>> {

@@ -219,6 +219,8 @@ pub struct WorkbenchService {
         RwLock<std::collections::BTreeMap<(String, &'static str), DailyTokenUsageRecord>>,
     pub(crate) remote: crate::remote::RemoteBridge,
     db_kernel: Arc<aio_db::DbKernel>,
+    mcp_oauth: Arc<crate::mcp_oauth::McpOAuthManager>,
+    pub(crate) env_no_proxy_cache: RwLock<HashMap<ExecutionEnv, Option<String>>>,
     trusted_mcp_projects: RwLock<HashSet<String>>,
     extension_config_epoch: std::sync::atomic::AtomicU64,
     hosts_cache: RwLock<Option<Vec<aio_platform::ssh::Host>>>,
@@ -238,8 +240,12 @@ impl WorkbenchService {
         registry: AgentRegistry,
     ) -> Result<Arc<Self>> {
         let is_in_memory = db.path() == Path::new(":memory:");
-        let (vault_secrets, remote_secrets) = if is_in_memory {
-            (OsSecretStore::in_memory(), OsSecretStore::in_memory())
+        let (vault_secrets, remote_secrets, mcp_oauth_secrets) = if is_in_memory {
+            (
+                OsSecretStore::in_memory(),
+                OsSecretStore::in_memory(),
+                Arc::new(OsSecretStore::in_memory()),
+            )
         } else {
             let dir = db
                 .path()
@@ -250,8 +256,13 @@ impl WorkbenchService {
             (
                 OsSecretStore::new("vault", &dir),
                 OsSecretStore::new("remote-weixin", &dir),
+                Arc::new(OsSecretStore::new("mcp_oauth", &dir)),
             )
         };
+        let mcp_oauth = Arc::new(crate::mcp_oauth::McpOAuthManager::new(
+            db.clone(),
+            mcp_oauth_secrets,
+        ));
         let repo = WorkbenchRepo::new(db);
         let remote_cfg = repo.load_weixin_remote_config();
         let remote = crate::remote::RemoteBridge::new(remote_secrets, remote_cfg);
@@ -349,6 +360,8 @@ impl WorkbenchService {
             daily_token_usage: RwLock::new(daily_token_usage),
             remote,
             db_kernel,
+            mcp_oauth,
+            env_no_proxy_cache: RwLock::new(HashMap::new()),
             trusted_mcp_projects: RwLock::new(trusted_mcp_projects),
             extension_config_epoch: std::sync::atomic::AtomicU64::new(0),
             hosts_cache: RwLock::new(None),
@@ -412,6 +425,78 @@ impl WorkbenchService {
             root_path: String::new(),
         };
         Ok(self.disconnect_idle_sessions_for_extension_scope(&ExecutionEnv::Local, &scope))
+    }
+
+    pub fn mcp_oauth_meta(&self, server_url: &str) -> Option<crate::McpOAuthMeta> {
+        self.mcp_oauth.meta_for_url(server_url)
+    }
+
+    pub async fn probe_http_mcp(
+        &self,
+        env: &ExecutionEnv,
+        server_url: &str,
+        static_headers: &[(String, String)],
+    ) -> crate::McpHttpProbeResult {
+        let preferred = self.preferred_enabled_agent();
+        let proxy = self.agent_resolved_proxy(preferred, env);
+        self.mcp_oauth
+            .probe_http_mcp(env, &proxy, server_url, static_headers)
+            .await
+    }
+
+    pub async fn start_mcp_oauth_login(
+        &self,
+        env: &ExecutionEnv,
+        server_url: &str,
+        auth_url_tx: tokio::sync::oneshot::Sender<String>,
+    ) -> Result<crate::McpOAuthMeta> {
+        let preferred = self.preferred_enabled_agent();
+        let proxy = self.agent_resolved_proxy(preferred, env);
+        self.mcp_oauth
+            .start_oauth_login(env, &proxy, server_url, auth_url_tx)
+            .await
+    }
+
+    pub fn logout_mcp_oauth(
+        &self,
+        env: &ExecutionEnv,
+        scope: &crate::ExtensionScope,
+        server_url: &str,
+    ) -> Result<(usize, usize)> {
+        self.mcp_oauth.logout(server_url)?;
+        Ok(self.disconnect_idle_sessions_for_extension_scope(env, scope))
+    }
+
+    /// Resolves a normalized `NO_PROXY` overlay when `ResolvedAgentProxy::System` is active and
+    /// the target environment carries Windows/Clash-style `*.domain` wildcards that POSIX/Rust
+    /// clients (such as Codex) do not recognize without a leading-dot `.domain` twin.
+    async fn system_no_proxy_overlay(&self, env: &ExecutionEnv) -> Option<aio_platform::EnvOverlay> {
+        let cached = self
+            .env_no_proxy_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(env)
+            .cloned();
+        let normalized_opt = match cached {
+            Some(v) => v,
+            None => {
+                let detected = env.detect_system_no_proxy().await;
+                let computed = detected.and_then(|raw| {
+                    let norm = aio_platform::normalize_no_proxy_list(&raw);
+                    (norm != raw.trim()).then_some(norm)
+                });
+                self.env_no_proxy_cache
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(env.clone(), computed.clone());
+                computed
+            }
+        };
+        let norm = normalized_opt?;
+        let mut overlay = aio_platform::EnvOverlay::default();
+        overlay.set.push(("NO_PROXY".to_owned(), norm.clone()));
+        overlay.set.push(("no_proxy".to_owned(), norm));
+        Some(overlay)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<WorkbenchEvent> {
@@ -1697,9 +1782,83 @@ impl WorkbenchService {
                         });
                     }
                 }
+                if self.mcp_oauth.has_any_tokens() {
+                    let global_http =
+                        crate::extensions::load_global_http_mcp_injections(&project.env, kind)
+                            .await;
+                    for srv in global_http {
+                        let url = match &srv.transport {
+                            aio_agent::McpServerInjectionTransport::Http { url, .. }
+                            | aio_agent::McpServerInjectionTransport::Sse { url, .. } => {
+                                Some(url.as_str())
+                            }
+                            _ => None,
+                        };
+                        if let Some(url) = url
+                            && self.mcp_oauth.meta_for_url(url).is_some()
+                            && !injected_mcp.iter().any(|existing| existing.name == srv.name)
+                        {
+                            injected_mcp.push(srv);
+                        }
+                    }
+                }
             }
-            let target = self
-                .agent_target(kind, &project.env, &binary, &record.cwd)
+            // Enrich non-builtin HTTP/SSE MCPs with AIO-managed OAuth Bearer tokens (auto-refreshing
+            // when needed) so a single OAuth login works identically for both Agy and Codex.
+            let resolved_proxy = self.agent_resolved_proxy(kind, &project.env);
+            for srv in &mut injected_mcp {
+                if srv.is_builtin {
+                    continue;
+                }
+                let (url, headers, has_native_bearer) = match &mut srv.transport {
+                    aio_agent::McpServerInjectionTransport::Http {
+                        url,
+                        headers,
+                        bearer_token_env_var,
+                        ..
+                    } => (url.as_str(), headers, bearer_token_env_var.is_some()),
+                    aio_agent::McpServerInjectionTransport::Sse { url, headers } => {
+                        (url.as_str(), headers, false)
+                    }
+                    aio_agent::McpServerInjectionTransport::Stdio { .. } => continue,
+                };
+                let has_explicit_auth = has_native_bearer
+                    || headers
+                        .iter()
+                        .any(|(k, _)| k.eq_ignore_ascii_case("authorization"));
+                if has_explicit_auth {
+                    continue;
+                }
+                match self
+                    .mcp_oauth
+                    .resolve_bearer_token(&project.env, &resolved_proxy, url, false)
+                    .await
+                {
+                    Ok(Some(token)) => {
+                        headers.push(("Authorization".to_owned(), format!("Bearer {token}")));
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        let name = srv.name.clone();
+                        self.mutate_session(&record.id, |s| {
+                            s.push_timeline(TimelineItem::SystemNotice {
+                                level: NoticeLevel::Warning,
+                                message: format!(
+                                    "MCP「{name}」OAuth 凭据刷新失败，请前往「设置 → MCP 与 Skills」重新登录：{err}"
+                                ),
+                            });
+                        });
+                    }
+                }
+            }
+            let mut env_overlay = resolved_proxy.to_env_overlay();
+            if matches!(resolved_proxy, crate::ResolvedAgentProxy::System)
+                && let Some(no_proxy_overlay) = self.system_no_proxy_overlay(&project.env).await
+            {
+                env_overlay.set.extend(no_proxy_overlay.set);
+            }
+            let target = aio_agent::Target::new(&project.env, &binary, &record.cwd)
+                .with_env_overlay(env_overlay)
                 .with_mcp_servers(&injected_mcp);
             let Connection { client, mut events } = self.provider(kind).connect(target).await?;
             let config = client

@@ -20,8 +20,6 @@ const PROXY_ENV_KEYS: [&str; 6] = [
     "all_proxy",
 ];
 
-const MANDATORY_NO_PROXY: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
-
 /// Global network proxy mode applied across all Agent operations (chat, probe, install, login).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -240,17 +238,7 @@ pub fn redact_proxy_url(raw: &str) -> String {
 }
 
 fn build_merged_no_proxy(extra: &str) -> String {
-    let mut items: Vec<String> = MANDATORY_NO_PROXY.iter().map(|s| (*s).to_owned()).collect();
-    for raw in extra.split([',', ';', '\n', ' ']) {
-        let token = raw.trim();
-        if token.is_empty() {
-            continue;
-        }
-        if !items.iter().any(|existing| existing.eq_ignore_ascii_case(token)) {
-            items.push(token.to_owned());
-        }
-    }
-    items.join(",")
+    aio_platform::normalize_no_proxy_list(extra)
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -781,6 +769,10 @@ impl WorkbenchService {
 
     pub fn save_agent_settings(&self, settings: AgentSettings) -> Result<()> {
         settings.validate(&self.agents.registry)?;
+        self.env_no_proxy_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         // Include internal projects (Bot/Wiki) so WSL CLI path changes affect them too.
         let projects: HashMap<_, _> = self
             .projects

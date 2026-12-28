@@ -577,6 +577,66 @@ impl ExecutionEnv {
         }
     }
 
+    /// Best-effort detection of active `NO_PROXY` / `no_proxy` bypass rules for the target
+    /// environment (including Windows Internet Settings `ProxyOverride` on Windows Local and
+    /// guest shell `$NO_PROXY` inside WSL).
+    pub async fn detect_system_no_proxy(&self) -> Option<String> {
+        let host_windows_override = async {
+            if cfg!(windows)
+                && let Ok(out) = Self::Local
+                    .exec(
+                        "reg.exe",
+                        &[
+                            "query",
+                            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+                        ],
+                        None,
+                    )
+                    .await
+                && out.success()
+            {
+                return parse_windows_reg_proxy_override(&out.stdout);
+            }
+            None
+        };
+
+        match self {
+            Self::Local => {
+                for key in ["NO_PROXY", "no_proxy"] {
+                    if let Ok(val) = std::env::var(key)
+                        && !val.trim().is_empty()
+                    {
+                        return Some(val);
+                    }
+                }
+                host_windows_override.await
+            }
+            Self::Wsl { .. } => {
+                let script = "for v in NO_PROXY no_proxy; do val=$(eval printf '%s' \"\\$$v\"); if [ -n \"$val\" ]; then printf '\\n__AIO_NO_PROXY__=%s\\n' \"$val\"; exit 0; fi; done";
+                if let Ok(out) = self.exec("sh", &["-lc", script], None).await
+                    && out.success()
+                    && let Some(val) = out
+                        .stdout
+                        .lines()
+                        .rev()
+                        .find_map(|line| line.trim().strip_prefix("__AIO_NO_PROXY__="))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    return Some(val.to_owned());
+                }
+                for key in ["NO_PROXY", "no_proxy"] {
+                    if let Ok(val) = std::env::var(key)
+                        && !val.trim().is_empty()
+                    {
+                        return Some(val);
+                    }
+                }
+                host_windows_override.await
+            }
+        }
+    }
+
     /// Reads up to `max_bytes` from a file inside the target environment for preview/image display.
     pub async fn read_file_bytes(&self, env_path: &str, max_bytes: usize) -> Result<Vec<u8>> {
         // A Linux host can drive another WSL distribution. Its /home is not ours.
@@ -734,6 +794,133 @@ fn normalize_detected_proxy_url(raw: &str) -> Option<String> {
     } else {
         Some(format!("http://{trimmed}"))
     }
+}
+
+fn parse_windows_reg_proxy_override(output: &str) -> Option<String> {
+    for line in output.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("ProxyOverride") else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        // Format: `ProxyOverride    REG_SZ    *.example.com;localhost;<local>`
+        let mut parts = rest.splitn(2, char::is_whitespace);
+        let _reg_type = parts.next()?;
+        let value = parts.next()?.trim();
+        if !value.is_empty() {
+            return Some(value.to_owned());
+        }
+    }
+    None
+}
+
+/// Normalizes a `NO_PROXY` / Windows `ProxyOverride` list so both Windows/Go/Node tools
+/// (`*.example.com`) and POSIX/curl/Rust `reqwest` clients (`.example.com`) recognize every
+/// wildcard suffix rule, while always keeping loopback addresses (`localhost,127.0.0.1,::1`).
+pub fn normalize_no_proxy_list(raw: &str) -> String {
+    const MANDATORY: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
+    let mut items: Vec<String> = MANDATORY.iter().map(|s| (*s).to_owned()).collect();
+    let mut push_unique = |entry: &str| {
+        let token = entry.trim();
+        if token.is_empty() || token.contains(char::is_control) {
+            return;
+        }
+        if !items.iter().any(|existing| existing.eq_ignore_ascii_case(token)) {
+            items.push(token.to_owned());
+        }
+    };
+
+    for raw_token in raw.split([',', ';', '\n', ' ']) {
+        let token = raw_token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        push_unique(token);
+        // Windows / Clash often emits `*.corp.example.com`, which curl and Rust reqwest do NOT
+        // treat as a domain suffix match; emit `.corp.example.com` alongside it.
+        if let Some(dot_suffix) = token.strip_prefix('*')
+            && dot_suffix.starts_with('.')
+            && dot_suffix.len() > 1
+        {
+            push_unique(dot_suffix);
+        }
+    }
+    items.join(",")
+}
+
+/// Returns `true` when `host` should bypass any HTTP/HTTPS proxy according to `no_proxy`.
+/// Accepts both POSIX (`.example.com`, `example.com`) and Windows/Clash (`*.example.com`,
+/// `192.168.*`, `<local>`) syntax.
+pub fn no_proxy_matches_host(no_proxy: &str, host: &str) -> bool {
+    let clean_host = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if clean_host.is_empty() {
+        return true;
+    }
+    if matches!(clean_host.as_str(), "localhost" | "127.0.0.1" | "::1")
+        || clean_host.starts_with("127.")
+    {
+        return true;
+    }
+
+    for raw_rule in no_proxy.split([',', ';', '\n', ' ']) {
+        let rule = raw_rule.trim();
+        if rule.is_empty() {
+            continue;
+        }
+        if rule == "*" {
+            return true;
+        }
+        if rule.eq_ignore_ascii_case("<local>") {
+            if !clean_host.contains('.') {
+                return true;
+            }
+            continue;
+        }
+        // Strip optional `:port` on non-IPv6 rules.
+        let rule_host = if !rule.starts_with('[') && rule.matches(':').count() == 1 {
+            rule.split_once(':').map(|(h, _)| h).unwrap_or(rule)
+        } else {
+            rule
+        }
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+        if rule_host.is_empty() {
+            continue;
+        }
+        if let Some(prefix) = rule_host.strip_suffix('*') {
+            if !prefix.is_empty() && clean_host.starts_with(prefix) {
+                return true;
+            }
+            continue;
+        }
+        let suffix = rule_host
+            .strip_prefix("*.")
+            .or_else(|| rule_host.strip_prefix('.'));
+        if let Some(domain) = suffix {
+            if !domain.is_empty()
+                && (clean_host == domain
+                    || (clean_host.len() > domain.len()
+                        && clean_host.ends_with(domain)
+                        && clean_host.as_bytes()[clean_host.len() - domain.len() - 1] == b'.'))
+            {
+                return true;
+            }
+        } else if clean_host == rule_host
+            || (clean_host.len() > rule_host.len()
+                && clean_host.ends_with(&rule_host)
+                && clean_host.as_bytes()[clean_host.len() - rule_host.len() - 1] == b'.')
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn parse_windows_reg_proxy(output: &str) -> Option<String> {
@@ -1424,5 +1611,25 @@ mod tests {
         );
         assert_eq!(normalize_windows_drive_root(r"D:\"), None);
         assert_eq!(normalize_windows_drive_root("/home"), None);
+    }
+
+    #[test]
+    fn no_proxy_normalization_and_matching_handles_star_wildcards_and_windows_override() {
+        let reg = "    ProxyOverride    REG_SZ    *.ruijianai-inc.com;192.168.*;<local>\r\n";
+        let raw = parse_windows_reg_proxy_override(reg).expect("override");
+        let norm = normalize_no_proxy_list(&raw);
+        assert!(norm.contains("localhost,127.0.0.1,::1"));
+        assert!(norm.contains("*.ruijianai-inc.com"));
+        assert!(norm.contains(",.ruijianai-inc.com"));
+
+        assert!(no_proxy_matches_host(
+            &raw,
+            "workhub-mcp-http.cloud-domain-prod.workhub.ruijianai-inc.com"
+        ));
+        assert!(no_proxy_matches_host(&raw, "ruijianai-inc.com"));
+        assert!(!no_proxy_matches_host(&raw, "evil-ruijianai-inc.com"));
+        assert!(no_proxy_matches_host(&raw, "192.168.1.248"));
+        assert!(no_proxy_matches_host(&raw, "intranet"));
+        assert!(!no_proxy_matches_host(&raw, "api.openai.com"));
     }
 }

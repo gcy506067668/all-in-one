@@ -227,6 +227,56 @@ impl AgentClient for Client {
                 title: title.chars().take(120).collect(),
             });
         }
+        // Non-blocking background check of MCP startup health so auth/network failures (e.g.
+        // 401 OAuth required or 502 proxy mismatch) are surfaced cleanly instead of silently
+        // leaving tools absent from the session.
+        let rpc_weak = Arc::downgrade(&self.rpc);
+        tokio::spawn(async move {
+            let Some(rpc) = rpc_weak.upgrade() else {
+                return;
+            };
+            let Ok(Ok(res)) = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                rpc.call("mcpServerStatus/list", json!({})),
+            )
+            .await
+            else {
+                return;
+            };
+            let Some(servers) = res.get("data").and_then(Value::as_array) else {
+                return;
+            };
+            for srv in servers {
+                let Some(name) = srv.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                if is_reserved_builtin_mcp_name(name) {
+                    continue;
+                }
+                let Some(err) = srv
+                    .get("toolsError")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let lower = err.to_ascii_lowercase();
+                let hint = if lower.contains("auth required") || lower.contains("401") {
+                    format!(
+                        "MCP「{name}」需要 OAuth 认证，当前未加载其工具。请前往「设置 → MCP 与 Skills」点击「OAuth 登录」完成授权。"
+                    )
+                } else if lower.contains("http 502") || lower.contains("http 503") {
+                    format!(
+                        "MCP「{name}」连接失败（代理返回 502/503，可能是内网域名未命中免代理规则）。请检查「设置 → 智能体代理」或「MCP 与 Skills」连通性检测。"
+                    )
+                } else {
+                    let short: String = err.chars().take(180).collect();
+                    format!("MCP「{name}」启动失败，工具未加载：{short}")
+                };
+                let _ = rpc.events.send(AgentEvent::Notice { message: hint });
+            }
+        });
         Ok(config)
     }
 
