@@ -125,19 +125,26 @@ impl Rpc {
     }
 
     pub async fn call(&self, method: &str, params: Value) -> Result<Value> {
+        struct PendingGuard<'a> {
+            pending: &'a Mutex<HashMap<i64, oneshot::Sender<Result<Value>>>>,
+            id: i64,
+        }
+        impl Drop for PendingGuard<'_> {
+            fn drop(&mut self) {
+                self.pending.lock().unwrap().remove(&self.id);
+            }
+        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (reply, receiver) = oneshot::channel();
         self.pending.lock().unwrap().insert(id, reply);
-        if let Err(err) = self.send(json!({"method":method, "params":params, "id":id})) {
-            self.pending.lock().unwrap().remove(&id);
-            return Err(err);
-        }
+        let _guard = PendingGuard {
+            pending: &self.pending,
+            id,
+        };
+        self.send(json!({"method":method, "params":params, "id":id}))?;
         match tokio::time::timeout(Duration::from_secs(45), receiver).await {
             Ok(response) => response.context("Codex 进程已关闭")?,
-            Err(_) => {
-                self.pending.lock().unwrap().remove(&id);
-                bail!("Codex {method} 超时")
-            }
+            Err(_) => bail!("Codex {method} 超时"),
         }
     }
 
@@ -159,6 +166,10 @@ impl Rpc {
             params["cursor"] = json!(next);
         }
         Ok(entries)
+    }
+
+    pub fn was_shutdown_requested(&self) -> bool {
+        self.process.was_shutdown_requested()
     }
 
     pub async fn shutdown(&self) {

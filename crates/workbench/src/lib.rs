@@ -20,7 +20,10 @@ pub use extensions::{
 pub mod handoff;
 pub mod installer;
 pub mod mcp_oauth;
-pub use mcp_oauth::{McpHttpProbeResult, McpHttpProbeStatus, McpOAuthMeta, canonical_mcp_url};
+pub use mcp_oauth::{
+    EnvProxyCache, McpHttpProbeResult, McpHttpProbeStatus, McpOAuthMeta, ResolveTokenError,
+    canonical_mcp_url,
+};
 pub mod models;
 pub mod remote;
 pub mod repo;

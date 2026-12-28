@@ -520,9 +520,17 @@ impl ExecutionEnv {
                 cmd.env(carrier, value);
                 wslenv_keys.push(carrier.as_str());
             }
-            if !wslenv_keys.is_empty() {
-                let existing = std::env::var("WSLENV").unwrap_or_default();
-                cmd.env("WSLENV", merge_wslenv(&existing, &wslenv_keys, cfg!(windows)));
+            let existing = std::env::var("WSLENV").unwrap_or_default();
+            let strip_keys: Vec<&str> = overlay
+                .remove
+                .iter()
+                .map(String::as_str)
+                .chain(overlay.set.iter().map(|(k, _)| k.as_str()))
+                .collect();
+            let cleaned = strip_wslenv_keys(&existing, &strip_keys, cfg!(windows));
+            let merged = merge_wslenv(&cleaned, &wslenv_keys, cfg!(windows));
+            if !merged.is_empty() || !existing.is_empty() {
+                cmd.env("WSLENV", merged);
             }
             return cmd;
         }
@@ -538,10 +546,12 @@ impl ExecutionEnv {
         cmd
     }
 
-    /// Best-effort detection of an active system proxy URL (from standard environment variables,
-    /// plus Windows Internet Settings Registry on Windows Local, or guest login shell in WSL).
-    pub async fn detect_system_proxy(&self) -> Option<String> {
-        const VARS: [&str; 6] = [
+    /// Best-effort single-pass detection of `(proxy_url, no_proxy_rules)` for the target
+    /// environment: checks environment variables, Windows Internet Settings Registry (`ProxyEnable`
+    /// gated), macOS `scutil --proxy`, or a single WSL login shell probe (with POSIX-safe variable
+    /// indirection that never globs or word-splits `*` entries).
+    pub async fn detect_system_proxy_config(&self) -> (Option<String>, Option<String>) {
+        const PROXY_VARS: [&str; 6] = [
             "HTTPS_PROXY",
             "https_proxy",
             "HTTP_PROXY",
@@ -549,64 +559,27 @@ impl ExecutionEnv {
             "ALL_PROXY",
             "all_proxy",
         ];
-        match self {
-            Self::Local => {
-                for key in VARS {
-                    if let Ok(val) = std::env::var(key)
-                        && let Some(normalized) = normalize_detected_proxy_url(&val)
-                    {
-                        return Some(normalized);
-                    }
-                }
-                if cfg!(windows)
-                    && let Ok(out) = self
-                        .exec(
-                            "reg.exe",
-                            &[
-                                "query",
-                                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
-                            ],
-                            None,
-                        )
-                        .await
-                    && out.success()
-                {
-                    return parse_windows_reg_proxy(&out.stdout);
-                }
-                None
-            }
-            Self::Wsl { .. } => {
-                let script = "for v in HTTPS_PROXY https_proxy HTTP_PROXY http_proxy ALL_PROXY all_proxy; do val=$(eval printf '%s' \"\\$$v\"); if [ -n \"$val\" ]; then printf '\\n__AIO_PROXY__=%s\\n' \"$val\"; exit 0; fi; done";
-                if let Ok(out) = self.exec("sh", &["-lc", script], None).await
-                    && out.success()
-                    && let Some(val) = out
-                        .stdout
-                        .lines()
-                        .rev()
-                        .find_map(|line| line.trim().strip_prefix("__AIO_PROXY__="))
-                    && let Some(normalized) = normalize_detected_proxy_url(val)
-                {
-                    return Some(normalized);
-                }
-                for key in VARS {
-                    if let Ok(val) = std::env::var(key)
-                        && let Some(normalized) = normalize_detected_proxy_url(&val)
-                    {
-                        return Some(normalized);
-                    }
-                }
-                None
-            }
-        }
-    }
+        const NO_PROXY_VARS: [&str; 2] = ["NO_PROXY", "no_proxy"];
 
-    /// Best-effort detection of active `NO_PROXY` / `no_proxy` bypass rules for the target
-    /// environment (including Windows Internet Settings `ProxyOverride` on Windows Local and
-    /// guest shell `$NO_PROXY` inside WSL).
-    pub async fn detect_system_no_proxy(&self) -> Option<String> {
-        let host_windows_override = async {
-            if cfg!(windows)
-                && let Ok(out) = Self::Local
+        let env_proxy = || {
+            PROXY_VARS.iter().find_map(|key| {
+                std::env::var(key)
+                    .ok()
+                    .and_then(|val| normalize_detected_proxy_url(&val))
+            })
+        };
+        let env_no_proxy = || {
+            NO_PROXY_VARS.iter().find_map(|key| {
+                std::env::var(key)
+                    .ok()
+                    .map(|val| val.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            })
+        };
+
+        let host_os_fallback = async {
+            if cfg!(windows) {
+                if let Ok(out) = Self::Local
                     .exec(
                         "reg.exe",
                         &[
@@ -616,48 +589,94 @@ impl ExecutionEnv {
                         None,
                     )
                     .await
-                && out.success()
-            {
-                return parse_windows_reg_proxy_override(&out.stdout);
+                    && out.success()
+                {
+                    return parse_windows_reg_proxy_settings(&out.stdout);
+                }
+                return (None, None);
             }
-            None
+            #[cfg(target_os = "macos")]
+            {
+                if let Ok(out) = Self::Local.exec("scutil", &["--proxy"], None).await
+                    && out.success()
+                {
+                    return parse_macos_scutil_proxy(&out.stdout);
+                }
+            }
+            (None, None)
         };
 
         match self {
             Self::Local => {
-                for key in ["NO_PROXY", "no_proxy"] {
-                    if let Ok(val) = std::env::var(key)
-                        && !val.trim().is_empty()
-                    {
-                        return Some(val);
+                let mut proxy = env_proxy();
+                let mut no_proxy = env_no_proxy();
+                if proxy.is_none() || no_proxy.is_none() {
+                    let (os_proxy, os_no_proxy) = host_os_fallback.await;
+                    if proxy.is_none() {
+                        proxy = os_proxy;
+                    }
+                    if no_proxy.is_none() {
+                        no_proxy = os_no_proxy;
                     }
                 }
-                host_windows_override.await
+                (proxy, no_proxy)
             }
             Self::Wsl { .. } => {
-                let script = "for v in NO_PROXY no_proxy; do val=$(eval printf '%s' \"\\$$v\"); if [ -n \"$val\" ]; then printf '\\n__AIO_NO_PROXY__=%s\\n' \"$val\"; exit 0; fi; done";
-                if let Ok(out) = self.exec("sh", &["-lc", script], None).await
-                    && out.success()
-                    && let Some(val) = out
+                // Use POSIX-safe indirect assignment (`eval "val=\${$v-}"`) instead of unquoted
+                // `eval printf '%s' "\$$v"` so `*` wildcards in NO_PROXY never trigger globbing.
+                let script = "for v in HTTPS_PROXY https_proxy HTTP_PROXY http_proxy ALL_PROXY all_proxy; do eval \"val=\\${$v-}\"; if [ -n \"$val\" ]; then printf '\\n__AIO_PROXY__=%s\\n' \"$val\"; break; fi; done; for v in NO_PROXY no_proxy; do eval \"val=\\${$v-}\"; if [ -n \"$val\" ]; then printf '\\n__AIO_NO_PROXY__=%s\\n' \"$val\"; break; fi; done";
+                let mut proxy = None;
+                let mut no_proxy = None;
+                let shell_out = match self.exec("bash", &["-lc", script], None).await {
+                    Ok(out) if out.success() => Some(out),
+                    _ => self.exec("sh", &["-lc", script], None).await.ok().filter(|o| o.success()),
+                };
+                if let Some(out) = shell_out {
+                    proxy = out
+                        .stdout
+                        .lines()
+                        .rev()
+                        .find_map(|line| line.trim().strip_prefix("__AIO_PROXY__="))
+                        .and_then(normalize_detected_proxy_url);
+                    no_proxy = out
                         .stdout
                         .lines()
                         .rev()
                         .find_map(|line| line.trim().strip_prefix("__AIO_NO_PROXY__="))
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                {
-                    return Some(val.to_owned());
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty());
                 }
-                for key in ["NO_PROXY", "no_proxy"] {
-                    if let Ok(val) = std::env::var(key)
-                        && !val.trim().is_empty()
-                    {
-                        return Some(val);
+                if proxy.is_none() {
+                    proxy = env_proxy();
+                }
+                if no_proxy.is_none() {
+                    no_proxy = env_no_proxy();
+                }
+                if proxy.is_none() || no_proxy.is_none() {
+                    let (os_proxy, os_no_proxy) = host_os_fallback.await;
+                    if proxy.is_none() {
+                        proxy = os_proxy;
+                    }
+                    if no_proxy.is_none() {
+                        no_proxy = os_no_proxy;
                     }
                 }
-                host_windows_override.await
+                (proxy, no_proxy)
             }
         }
+    }
+
+    /// Best-effort detection of an active system proxy URL (from standard environment variables,
+    /// plus Windows Internet Settings Registry on Windows, `scutil --proxy` on macOS, or guest
+    /// login shell in WSL).
+    pub async fn detect_system_proxy(&self) -> Option<String> {
+        self.detect_system_proxy_config().await.0
+    }
+
+    /// Best-effort detection of active `NO_PROXY` / `no_proxy` bypass rules for the target
+    /// environment.
+    pub async fn detect_system_no_proxy(&self) -> Option<String> {
+        self.detect_system_proxy_config().await.1
     }
 
     /// Reads up to `max_bytes` from a file inside the target environment for preview/image display.
@@ -846,6 +865,28 @@ fn build_wsl_posix_env_trampoline(overlay: &EnvOverlay) -> Option<(String, Vec<(
     Some((script, carriers))
 }
 
+fn strip_wslenv_keys(existing: &str, keys: &[&str], win_host: bool) -> String {
+    let mut parts: Vec<String> = existing
+        .split(':')
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .collect();
+    for &key in keys {
+        if key.is_empty() {
+            continue;
+        }
+        parts.retain(|p| {
+            let name = p.split('/').next().unwrap_or("");
+            if win_host {
+                !name.eq_ignore_ascii_case(key)
+            } else {
+                name != key
+            }
+        });
+    }
+    parts.join(":")
+}
+
 fn merge_wslenv(existing: &str, keys: &[&str], win_host: bool) -> String {
     let mut parts: Vec<String> = existing
         .split(':')
@@ -889,22 +930,110 @@ fn normalize_detected_proxy_url(raw: &str) -> Option<String> {
     }
 }
 
-fn parse_windows_reg_proxy_override(output: &str) -> Option<String> {
+fn parse_reg_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let rest = line.trim().strip_prefix(key)?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let rest = rest.trim_start();
+    let mut parts = rest.splitn(2, char::is_whitespace);
+    let _reg_type = parts.next()?;
+    let value = parts.next()?.trim();
+    (!value.is_empty()).then_some(value)
+}
+
+fn parse_windows_reg_proxy_settings(output: &str) -> (Option<String>, Option<String>) {
+    let mut enabled = false;
+    let mut server: Option<&str> = None;
+    let mut override_val: Option<&str> = None;
     for line in output.lines() {
-        let trimmed = line.trim();
-        let Some(rest) = trimmed.strip_prefix("ProxyOverride") else {
-            continue;
-        };
-        let rest = rest.trim_start();
-        // Format: `ProxyOverride    REG_SZ    *.example.com;localhost;<local>`
-        let mut parts = rest.splitn(2, char::is_whitespace);
-        let _reg_type = parts.next()?;
-        let value = parts.next()?.trim();
-        if !value.is_empty() {
-            return Some(value.to_owned());
+        if let Some(val) = parse_reg_value(line, "ProxyEnable") {
+            enabled = val.eq_ignore_ascii_case("0x1") || val == "1";
+        } else if let Some(val) = parse_reg_value(line, "ProxyServer") {
+            server = Some(val);
+        } else if let Some(val) = parse_reg_value(line, "ProxyOverride") {
+            override_val = Some(val);
         }
     }
-    None
+    if !enabled {
+        return (None, None);
+    }
+    let proxy = server.and_then(parse_windows_proxy_server_value);
+    let no_proxy = override_val.map(str::to_owned);
+    (proxy, no_proxy)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_scutil_proxy(output: &str) -> (Option<String>, Option<String>) {
+    let mut https_en = false;
+    let mut https_host = None::<String>;
+    let mut https_port = None::<String>;
+    let mut http_en = false;
+    let mut http_host = None::<String>;
+    let mut http_port = None::<String>;
+    let mut socks_en = false;
+    let mut socks_host = None::<String>;
+    let mut socks_port = None::<String>;
+    let mut in_exceptions = false;
+    let mut exceptions = Vec::<String>::new();
+
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if in_exceptions {
+            if trimmed == "}" {
+                in_exceptions = false;
+                continue;
+            }
+            if let Some((_, val)) = trimmed.split_once(':') {
+                let entry = val.trim();
+                if !entry.is_empty() {
+                    exceptions.push(entry.to_owned());
+                }
+            }
+            continue;
+        }
+        if trimmed.starts_with("ExceptionsList") && trimmed.contains('{') {
+            in_exceptions = true;
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        match key {
+            "HTTPSEnable" => https_en = val == "1",
+            "HTTPSProxy" => https_host = (!val.is_empty()).then(|| val.to_owned()),
+            "HTTPSPort" => https_port = (!val.is_empty()).then(|| val.to_owned()),
+            "HTTPEnable" => http_en = val == "1",
+            "HTTPProxy" => http_host = (!val.is_empty()).then(|| val.to_owned()),
+            "HTTPPort" => http_port = (!val.is_empty()).then(|| val.to_owned()),
+            "SOCKSEnable" => socks_en = val == "1",
+            "SOCKSProxy" => socks_host = (!val.is_empty()).then(|| val.to_owned()),
+            "SOCKSPort" => socks_port = (!val.is_empty()).then(|| val.to_owned()),
+            _ => {}
+        }
+    }
+
+    let fmt_url = |scheme: &str, host: Option<String>, port: Option<String>| -> Option<String> {
+        let h = host?;
+        let raw = match port {
+            Some(p) => format!("{scheme}://{h}:{p}"),
+            None => format!("{scheme}://{h}"),
+        };
+        normalize_detected_proxy_url(&raw)
+    };
+    let proxy = if https_en {
+        fmt_url("http", https_host, https_port)
+    } else if http_en {
+        fmt_url("http", http_host, http_port)
+    } else if socks_en {
+        fmt_url("socks5", socks_host, socks_port)
+    } else {
+        None
+    };
+    let no_proxy = (proxy.is_some() && !exceptions.is_empty()).then(|| exceptions.join(","));
+    (proxy, no_proxy)
 }
 
 /// Normalizes a `NO_PROXY` / Windows `ProxyOverride` list so both Windows/Go/Node tools
@@ -941,9 +1070,62 @@ pub fn normalize_no_proxy_list(raw: &str) -> String {
     items.join(",")
 }
 
+fn ip_is_loopback_or_mapped(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
+fn ip_matches_cidr(ip: std::net::IpAddr, cidr: &str) -> bool {
+    let Some((net_str, bits_str)) = cidr.split_once('/') else {
+        return false;
+    };
+    let Ok(net_ip) = net_str.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    let Ok(prefix_len) = bits_str.parse::<u32>() else {
+        return false;
+    };
+    match (ip, net_ip) {
+        (std::net::IpAddr::V4(a), std::net::IpAddr::V4(b)) if prefix_len <= 32 => {
+            let mask = if prefix_len == 0 {
+                0u32
+            } else {
+                u32::MAX << (32 - prefix_len)
+            };
+            (u32::from(a) & mask) == (u32::from(b) & mask)
+        }
+        (std::net::IpAddr::V6(a), std::net::IpAddr::V6(b)) if prefix_len <= 128 => {
+            let mask = if prefix_len == 0 {
+                0u128
+            } else {
+                u128::MAX << (128 - prefix_len)
+            };
+            (u128::from(a) & mask) == (u128::from(b) & mask)
+        }
+        _ => false,
+    }
+}
+
+fn strip_rule_host_port(rule: &str) -> &str {
+    if let Some(after_open) = rule.strip_prefix('[')
+        && let Some((ipv6, _)) = after_open.split_once(']')
+    {
+        return ipv6;
+    }
+    if rule.matches(':').count() == 1 {
+        rule.split_once(':').map(|(h, _)| h).unwrap_or(rule)
+    } else {
+        rule
+    }
+}
+
 /// Returns `true` when `host` should bypass any HTTP/HTTPS proxy according to `no_proxy`.
-/// Accepts both POSIX (`.example.com`, `example.com`) and Windows/Clash (`*.example.com`,
-/// `192.168.*`, `<local>`) syntax.
+/// Accepts POSIX (`.example.com`, `example.com`), CIDR (`10.0.0.0/8`, `192.168.0.0/16`,
+/// `fc00::/7`), and Windows/Clash (`*.example.com`, `192.168.*`, `<local>`) syntax.
 pub fn no_proxy_matches_host(no_proxy: &str, host: &str) -> bool {
     let clean_host = host
         .trim()
@@ -954,8 +1136,10 @@ pub fn no_proxy_matches_host(no_proxy: &str, host: &str) -> bool {
     if clean_host.is_empty() {
         return true;
     }
-    if matches!(clean_host.as_str(), "localhost" | "127.0.0.1" | "::1")
-        || clean_host.starts_with("127.")
+    let parsed_ip = clean_host.parse::<std::net::IpAddr>().ok();
+    if clean_host == "localhost"
+        || clean_host.ends_with(".localhost")
+        || parsed_ip.is_some_and(ip_is_loopback_or_mapped)
     {
         return true;
     }
@@ -969,26 +1153,38 @@ pub fn no_proxy_matches_host(no_proxy: &str, host: &str) -> bool {
             return true;
         }
         if rule.eq_ignore_ascii_case("<local>") {
-            if !clean_host.contains('.') {
+            // Single-label intranet hostnames only; never match IPv6 literals lacking dots.
+            if parsed_ip.is_none() && !clean_host.contains('.') {
                 return true;
             }
             continue;
         }
-        // Strip optional `:port` on non-IPv6 rules.
-        let rule_host = if !rule.starts_with('[') && rule.matches(':').count() == 1 {
-            rule.split_once(':').map(|(h, _)| h).unwrap_or(rule)
-        } else {
-            rule
+        if let Some(ip) = parsed_ip
+            && rule.contains('/')
+            && ip_matches_cidr(ip, rule)
+        {
+            return true;
         }
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
+        let rule_host = strip_rule_host_port(rule)
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
         if rule_host.is_empty() {
             continue;
         }
+        if let (Some(host_ip), Ok(rule_ip)) = (parsed_ip, rule_host.parse::<std::net::IpAddr>()) {
+            if host_ip == rule_ip {
+                return true;
+            }
+            continue;
+        }
+        // Restrict trailing `*` wildcards (e.g. `192.168.*`, `10.*`) to parsed IPv4 addresses on
+        // dot boundaries so `10.*` never matches `10.attacker.com` and `192.168.1*` never matches
+        // `192.168.10.1`.
         if let Some(prefix) = rule_host.strip_suffix('*') {
-            if !prefix.is_empty() && clean_host.starts_with(prefix) {
+            if let Some(std::net::IpAddr::V4(v4)) = parsed_ip
+                && prefix.ends_with('.')
+                && v4.to_string().starts_with(prefix)
+            {
                 return true;
             }
             continue;
@@ -997,7 +1193,8 @@ pub fn no_proxy_matches_host(no_proxy: &str, host: &str) -> bool {
             .strip_prefix("*.")
             .or_else(|| rule_host.strip_prefix('.'));
         if let Some(domain) = suffix {
-            if !domain.is_empty()
+            if parsed_ip.is_none()
+                && !domain.is_empty()
                 && (clean_host == domain
                     || (clean_host.len() > domain.len()
                         && clean_host.ends_with(domain)
@@ -1005,10 +1202,11 @@ pub fn no_proxy_matches_host(no_proxy: &str, host: &str) -> bool {
             {
                 return true;
             }
-        } else if clean_host == rule_host
-            || (clean_host.len() > rule_host.len()
-                && clean_host.ends_with(&rule_host)
-                && clean_host.as_bytes()[clean_host.len() - rule_host.len() - 1] == b'.')
+        } else if parsed_ip.is_none()
+            && (clean_host == rule_host
+                || (clean_host.len() > rule_host.len()
+                    && clean_host.ends_with(&rule_host)
+                    && clean_host.as_bytes()[clean_host.len() - rule_host.len() - 1] == b'.'))
         {
             return true;
         }
@@ -1016,29 +1214,7 @@ pub fn no_proxy_matches_host(no_proxy: &str, host: &str) -> bool {
     false
 }
 
-fn parse_windows_reg_proxy(output: &str) -> Option<String> {
-    let mut enabled = false;
-    let mut server: Option<&str> = None;
-    for line in output.lines() {
-        let trimmed = line.trim();
-        let parts: Vec<&str> = trimmed.split_whitespace().collect();
-        if parts.len() < 3 {
-            continue;
-        }
-        match parts[0] {
-            "ProxyEnable" => {
-                enabled = parts[2].eq_ignore_ascii_case("0x1") || parts[2] == "1";
-            }
-            "ProxyServer" => {
-                server = Some(parts[2]);
-            }
-            _ => {}
-        }
-    }
-    if !enabled {
-        return None;
-    }
-    let raw = server?;
+fn parse_windows_proxy_server_value(raw: &str) -> Option<String> {
     // Windows ProxyServer may be `127.0.0.1:7897` or `http=127.0.0.1:7897;https=127.0.0.1:7897`.
     if raw.contains('=') {
         let mut fallback = None;
@@ -1048,12 +1224,12 @@ fn parse_windows_reg_proxy(output: &str) -> Option<String> {
                 if addr.is_empty() {
                     continue;
                 }
-                if proto.eq_ignore_ascii_case("https") {
+                if proto.trim().eq_ignore_ascii_case("https") {
                     return normalize_detected_proxy_url(addr);
                 }
-                if proto.eq_ignore_ascii_case("http") {
+                if proto.trim().eq_ignore_ascii_case("http") {
                     fallback = normalize_detected_proxy_url(addr);
-                } else if fallback.is_none() && proto.eq_ignore_ascii_case("socks") {
+                } else if fallback.is_none() && proto.trim().eq_ignore_ascii_case("socks") {
                     fallback = Some(if addr.contains("://") {
                         addr.to_owned()
                     } else {
@@ -1066,6 +1242,11 @@ fn parse_windows_reg_proxy(output: &str) -> Option<String> {
     } else {
         normalize_detected_proxy_url(raw)
     }
+}
+
+#[cfg(test)]
+fn parse_windows_reg_proxy(output: &str) -> Option<String> {
+    parse_windows_reg_proxy_settings(output).0
 }
 
 /// Shared host-OS temporary directory where pasted clipboard images are written.
@@ -1707,23 +1888,65 @@ mod tests {
     }
 
     #[test]
-    fn no_proxy_normalization_and_matching_handles_star_wildcards_and_windows_override() {
-        let reg = "    ProxyOverride    REG_SZ    *.ruijianai-inc.com;192.168.*;<local>\r\n";
-        let raw = parse_windows_reg_proxy_override(reg).expect("override");
+    fn no_proxy_normalization_and_matching_handles_wildcards_cidr_ipv6_and_os_parsers() {
+        let disabled = "\
+    ProxyEnable    REG_DWORD    0x0
+    ProxyServer    REG_SZ       127.0.0.1:7897
+    ProxyOverride  REG_SZ       *.corp.example.com;192.168.*;<local>
+";
+        assert_eq!(parse_windows_reg_proxy_settings(disabled), (None, None));
+
+        let enabled = "\
+    ProxyEnable    REG_DWORD    0x1
+    ProxyServer    REG_SZ       http=127.0.0.1:8080; https=127.0.0.1:7897
+    ProxyOverride  REG_SZ       *.corp.example.com;192.168.*;10.0.0.0/8;[fd00::1]:8080;<local>
+";
+        let (proxy, raw_opt) = parse_windows_reg_proxy_settings(enabled);
+        assert_eq!(proxy.as_deref(), Some("http://127.0.0.1:7897"));
+        let raw = raw_opt.expect("override");
         let norm = normalize_no_proxy_list(&raw);
         assert!(norm.contains("localhost,127.0.0.1,::1"));
-        assert!(norm.contains("*.ruijianai-inc.com"));
-        assert!(norm.contains(",.ruijianai-inc.com"));
+        assert!(norm.contains("*.corp.example.com"));
+        assert!(norm.contains(",.corp.example.com"));
 
         assert!(no_proxy_matches_host(
             &raw,
-            "workhub-mcp-http.cloud-domain-prod.workhub.ruijianai-inc.com"
+            "mcp-http.prod.corp.example.com"
         ));
-        assert!(no_proxy_matches_host(&raw, "ruijianai-inc.com"));
-        assert!(!no_proxy_matches_host(&raw, "evil-ruijianai-inc.com"));
+        assert!(no_proxy_matches_host(&raw, "corp.example.com"));
+        assert!(!no_proxy_matches_host(&raw, "evil-corp.example.com"));
         assert!(no_proxy_matches_host(&raw, "192.168.1.248"));
+        assert!(!no_proxy_matches_host(&raw, "192.168.evil.com"));
+        assert!(no_proxy_matches_host(&raw, "10.42.1.130"));
+        assert!(no_proxy_matches_host(&raw, "fd00::1"));
         assert!(no_proxy_matches_host(&raw, "intranet"));
+        // Public IPv6 and lookalike 127.* domains must NOT bypass proxy!
+        assert!(!no_proxy_matches_host(&raw, "2606:4700:4700::1111"));
+        assert!(!no_proxy_matches_host(&raw, "127.attacker.example"));
+        assert!(no_proxy_matches_host(&raw, "::ffff:127.0.0.1"));
         assert!(!no_proxy_matches_host(&raw, "api.openai.com"));
+
+        let scutil = "\
+<dictionary> {
+  ExceptionsList : <array> {
+    0 : *.local
+    1 : 169.254/16
+    2 : *.corp.example.com
+  }
+  HTTPEnable : 1
+  HTTPPort : 7897
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 7897
+  HTTPSProxy : 127.0.0.1
+}
+";
+        let (mac_proxy, mac_no_proxy) = parse_macos_scutil_proxy(scutil);
+        assert_eq!(mac_proxy.as_deref(), Some("http://127.0.0.1:7897"));
+        assert_eq!(
+            mac_no_proxy.as_deref(),
+            Some("*.local,169.254/16,*.corp.example.com")
+        );
     }
 
     #[test]
@@ -1733,10 +1956,10 @@ mod tests {
         overlay.remove.push("http_proxy".into());
         overlay
             .set
-            .push(("NO_PROXY".into(), "localhost,.ruijianai-inc.com".into()));
+            .push(("NO_PROXY".into(), "localhost,.corp.example.com".into()));
         overlay
             .set
-            .push(("no_proxy".into(), "localhost,.ruijianai-inc.com".into()));
+            .push(("no_proxy".into(), "localhost,.corp.example.com".into()));
         overlay
             .set
             .push(("AIO_MCP_TOKEN_1_0".into(), "super-secret-oauth-jwt".into()));
@@ -1751,6 +1974,11 @@ mod tests {
         assert!(!script.contains("super-secret-oauth-jwt"));
         assert_eq!(carriers.len(), 3);
         assert_eq!(carriers[2], ("AIO_WSL_ENV_2".into(), "super-secret-oauth-jwt".into()));
+
+        assert_eq!(
+            strip_wslenv_keys("WT_SESSION:NO_PROXY/w:AIO_MCP_TOKEN_1_0", &["no_proxy", "AIO_MCP_TOKEN_1_0"], true),
+            "WT_SESSION"
+        );
 
         let mut simple = EnvOverlay::default();
         simple.set.push(("AIO_MCP_TOKEN_0_0".into(), "tok".into()));

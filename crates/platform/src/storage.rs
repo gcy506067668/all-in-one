@@ -29,9 +29,9 @@ impl Database {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create db parent '{}'", parent.display()))?;
         }
-        let conn = Connection::open(path)
+        let mut conn = Connection::open(path)
             .with_context(|| format!("failed to open sqlite db '{}'", path.display()))?;
-        configure_and_migrate(&conn)?;
+        configure_and_migrate(&mut conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             path: path.to_path_buf(),
@@ -39,8 +39,9 @@ impl Database {
     }
 
     pub fn open_in_memory() -> Result<Self> {
-        let conn = Connection::open_in_memory().context("failed to open in-memory sqlite db")?;
-        configure_and_migrate(&conn)?;
+        let mut conn =
+            Connection::open_in_memory().context("failed to open in-memory sqlite db")?;
+        configure_and_migrate(&mut conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             path: PathBuf::from(":memory:"),
@@ -100,7 +101,7 @@ impl Database {
     }
 }
 
-fn configure_and_migrate(conn: &Connection) -> Result<()> {
+fn configure_and_migrate(conn: &mut Connection) -> Result<()> {
     conn.execute_batch(
         "
         PRAGMA journal_mode = WAL;
@@ -249,8 +250,12 @@ fn configure_and_migrate(conn: &Connection) -> Result<()> {
 /// Retires the redundant `pinned` column on `projects` now that workspaces support free manual
 /// ordering (`sort_order`). Preserves any previously pinned projects at the top by normalizing
 /// `sort_order` in `pinned DESC, sort_order ASC, updated_at DESC` order before dropping `pinned`.
-fn migrate_v9_to_v10(conn: &Connection) -> Result<()> {
-    let tx = conn.unchecked_transaction()?;
+fn migrate_v9_to_v10(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let ver: i32 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if ver >= 10 {
+        return Ok(());
+    }
     let has_pinned = {
         let mut stmt = tx.prepare("PRAGMA table_info(projects)")?;
         let found = stmt
@@ -289,8 +294,12 @@ fn migrate_v9_to_v10(conn: &Connection) -> Result<()> {
 /// Adds `sort_order` to `projects` so users can manually reorder workspaces while preserving
 /// pinned-first grouping. Backfills existing rows in their previous visual order (`pinned DESC,
 /// updated_at DESC`) so upgrading never shuffles existing sidebar layouts.
-fn migrate_v8_to_v9(conn: &Connection) -> Result<()> {
-    let tx = conn.unchecked_transaction()?;
+fn migrate_v8_to_v9(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let ver: i32 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if ver >= 9 {
+        return Ok(());
+    }
     let has_sort_order = {
         let mut stmt = tx.prepare("PRAGMA table_info(projects)")?;
         let found = stmt
@@ -760,7 +769,7 @@ mod tests {
     #[test]
     fn upgrades_v4_to_v5_preserving_events_backfilling_kv_and_allowing_future_agents() -> Result<()>
     {
-        let conn = Connection::open_in_memory()?;
+        let mut conn = Connection::open_in_memory()?;
         conn.execute_batch(
             "
             PRAGMA foreign_keys = ON;
@@ -808,9 +817,9 @@ mod tests {
             ",
         )?;
 
-        configure_and_migrate(&conn)?;
+        configure_and_migrate(&mut conn)?;
         // Idempotent second run
-        configure_and_migrate(&conn)?;
+        configure_and_migrate(&mut conn)?;
 
         let version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         assert_eq!(version, SCHEMA_VERSION);
@@ -918,7 +927,7 @@ mod tests {
 
     #[test]
     fn v10_projects_retires_pinned_column_and_preserves_order_in_sort_order() -> Result<()> {
-        let conn = Connection::open_in_memory()?;
+        let mut conn = Connection::open_in_memory()?;
         conn.execute_batch(
             "CREATE TABLE projects (
                 id TEXT PRIMARY KEY,
@@ -936,8 +945,8 @@ mod tests {
                 ('p_pin', 'pin', '/tmp/p', '{\"kind\":\"local\"}', 1, 5, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
         )?;
 
-        configure_and_migrate(&conn)?;
-        configure_and_migrate(&conn)?;
+        configure_and_migrate(&mut conn)?;
+        configure_and_migrate(&mut conn)?;
 
         let ver: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         assert_eq!(ver, SCHEMA_VERSION);
@@ -975,8 +984,8 @@ mod tests {
 
     #[test]
     fn v8_token_usage_daily_backfills_and_survives_session_deletion() -> Result<()> {
-        let conn = Connection::open_in_memory()?;
-        configure_and_migrate(&conn)?;
+        let mut conn = Connection::open_in_memory()?;
+        configure_and_migrate(&mut conn)?;
         // Reset to v7 without the v8 table to verify upgrade + one-time backfill.
         conn.execute_batch(
             "DROP TABLE token_usage_daily;
@@ -993,9 +1002,9 @@ mod tests {
                  ('s3', 'p1', 'c3', '/tmp/demo', 'idle', 800, 400, 0, 100, '2026-12-26T09:00:00+08:00', '2026-12-26T09:30:00+08:00', 'codex');",
         )?;
 
-        configure_and_migrate(&conn)?;
+        configure_and_migrate(&mut conn)?;
         // Idempotent second run must not double-count.
-        configure_and_migrate(&conn)?;
+        configure_and_migrate(&mut conn)?;
 
         let ver: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         assert_eq!(ver, SCHEMA_VERSION);
@@ -1031,7 +1040,7 @@ mod tests {
 
     #[test]
     fn v9_projects_adds_sort_order_and_backfills_preserving_order() -> Result<()> {
-        let conn = Connection::open_in_memory()?;
+        let mut conn = Connection::open_in_memory()?;
         // Build a v8 schema snapshot (without `sort_order` on `projects`) to verify upgrade backfill.
         conn.execute_batch(
             "CREATE TABLE projects (
@@ -1050,10 +1059,10 @@ mod tests {
                 ('p_pin', 'pin', '/tmp/pin', '{\"kind\":\"local\"}', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
         )?;
 
-        configure_and_migrate(&conn)?;
+        configure_and_migrate(&mut conn)?;
         // Second run must be an idempotent no-op and preserve existing sort_order values.
         conn.execute("UPDATE projects SET sort_order = 99 WHERE id = 'p_old'", [])?;
-        configure_and_migrate(&conn)?;
+        configure_and_migrate(&mut conn)?;
 
         let ver: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         assert_eq!(ver, SCHEMA_VERSION);

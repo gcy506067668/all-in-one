@@ -182,7 +182,7 @@ impl ResolvedAgentProxy {
                 for key in PROXY_ENV_KEYS {
                     overlay.set.push((key.to_owned(), url.clone()));
                 }
-                let merged_no_proxy = build_merged_no_proxy(no_proxy);
+                let merged_no_proxy = aio_platform::normalize_no_proxy_list(no_proxy);
                 overlay
                     .set
                     .push(("NO_PROXY".to_owned(), merged_no_proxy.clone()));
@@ -235,10 +235,6 @@ pub fn redact_proxy_url(raw: &str) -> String {
         return format!("{scheme}://***@{host_part}");
     }
     trimmed.to_owned()
-}
-
-fn build_merged_no_proxy(extra: &str) -> String {
-    aio_platform::normalize_no_proxy_list(extra)
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -769,10 +765,6 @@ impl WorkbenchService {
 
     pub fn save_agent_settings(&self, settings: AgentSettings) -> Result<()> {
         settings.validate(&self.agents.registry)?;
-        self.env_no_proxy_cache
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
         // Include internal projects (Bot/Wiki) so WSL CLI path changes affect them too.
         let projects: HashMap<_, _> = self
             .projects
@@ -825,6 +817,7 @@ impl WorkbenchService {
             }
         }
         self.repo.save_agent_settings(&settings)?;
+        self.proxy_cache.invalidate();
         self.agents
             .reports
             .write()

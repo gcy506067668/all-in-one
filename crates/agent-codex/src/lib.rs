@@ -154,6 +154,41 @@ struct Client {
     config: Mutex<commands::SessionOptions>,
 }
 
+/// Redacts bearer tokens and URL credentials/query parameters before emitting MCP startup errors
+/// into the persisted session timeline.
+fn sanitize_mcp_notice_error(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(200));
+    let mut tokens = raw.split_whitespace().peekable();
+    while let Some(tok) = tokens.next() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        if tok.eq_ignore_ascii_case("bearer") && tokens.peek().is_some() {
+            let _ = tokens.next();
+            out.push_str("Bearer ***");
+            continue;
+        }
+        if (tok.starts_with("http://") || tok.starts_with("https://"))
+            && let Some((scheme, rest)) = tok.split_once("://")
+        {
+            let without_query = rest.split_once(['?', '#']).map(|(h, _)| h).unwrap_or(rest);
+            let without_userinfo = without_query
+                .split_once('@')
+                .map(|(_, host_and_path)| host_and_path)
+                .unwrap_or(without_query);
+            out.push_str(scheme);
+            out.push_str("://");
+            out.push_str(without_userinfo);
+            continue;
+        }
+        out.push_str(tok);
+        if out.len() >= 180 {
+            break;
+        }
+    }
+    out.chars().take(180).collect()
+}
+
 impl Client {
     async fn replay(&self, id: &str, response: &Value) -> Result<()> {
         // Recent versions can truncate mid-turn. Request all items in chronological order.
@@ -243,6 +278,9 @@ impl AgentClient for Client {
             else {
                 return;
             };
+            if rpc.was_shutdown_requested() {
+                return;
+            }
             let Some(servers) = res.get("data").and_then(Value::as_array) else {
                 return;
             };
@@ -271,8 +309,8 @@ impl AgentClient for Client {
                         "MCP「{name}」连接失败（代理返回 502/503，可能是内网域名未命中免代理规则）。请检查「设置 → 智能体代理」或「MCP 与 Skills」连通性检测。"
                     )
                 } else {
-                    let short: String = err.chars().take(180).collect();
-                    format!("MCP「{name}」启动失败，工具未加载：{short}")
+                    let sanitized = sanitize_mcp_notice_error(err);
+                    format!("MCP「{name}」启动失败，工具未加载：{sanitized}")
                 };
                 let _ = rpc.events.send(AgentEvent::Notice { message: hint });
             }

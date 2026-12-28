@@ -80,6 +80,43 @@ struct LiveSession {
     native_session_id: String,
 }
 
+#[derive(Clone, Copy)]
+enum SessionInvalidationScope<'a> {
+    All,
+    GlobalEnv(&'a ExecutionEnv),
+    Project(&'a str),
+}
+
+/// RAII cleanup guard for `WorkbenchService::open_session`: revokes the issued per-session MCP
+/// bearer token and shuts down any already-spawned `AgentClient` if `open_session` fails or is
+/// cancelled by `ensure_connected`'s timeout before registering the live session.
+struct OpenSessionCleanup<'a> {
+    service: &'a WorkbenchService,
+    session_id: String,
+    issued_session_token: bool,
+    client: Option<Arc<dyn AgentClient>>,
+    armed: bool,
+}
+
+impl Drop for OpenSessionCleanup<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if self.issued_session_token {
+            self.service
+                .remote
+                .mcp_hub
+                .revoke_session_token(&self.session_id);
+        }
+        if let Some(client) = self.client.take() {
+            self.service.runtime.spawn(async move {
+                client.shutdown().await;
+            });
+        }
+    }
+}
+
 const TRUSTED_MCP_PROJECTS_KV_KEY: &str = "workbench.trusted_mcp_projects.v1";
 
 /// Structured prompt dispatch payload replacing telescoping multi-argument helpers.
@@ -219,7 +256,7 @@ pub struct WorkbenchService {
     pub(crate) remote: crate::remote::RemoteBridge,
     db_kernel: Arc<aio_db::DbKernel>,
     mcp_oauth: Arc<crate::mcp_oauth::McpOAuthManager>,
-    pub(crate) env_no_proxy_cache: RwLock<HashMap<ExecutionEnv, Option<String>>>,
+    pub(crate) proxy_cache: Arc<crate::mcp_oauth::EnvProxyCache>,
     trusted_mcp_projects: RwLock<HashSet<String>>,
     extension_config_epoch: std::sync::atomic::AtomicU64,
     hosts_cache: RwLock<Option<Vec<aio_platform::ssh::Host>>>,
@@ -258,9 +295,11 @@ impl WorkbenchService {
                 Arc::new(OsSecretStore::new("mcp_oauth", &dir)),
             )
         };
+        let proxy_cache = Arc::new(crate::mcp_oauth::EnvProxyCache::new());
         let mcp_oauth = Arc::new(crate::mcp_oauth::McpOAuthManager::new(
             db.clone(),
             mcp_oauth_secrets,
+            Arc::clone(&proxy_cache),
         ));
         let repo = WorkbenchRepo::new(db);
         let remote_cfg = repo.load_weixin_remote_config();
@@ -360,7 +399,7 @@ impl WorkbenchService {
             remote,
             db_kernel,
             mcp_oauth,
-            env_no_proxy_cache: RwLock::new(HashMap::new()),
+            proxy_cache,
             trusted_mcp_projects: RwLock::new(trusted_mcp_projects),
             extension_config_epoch: std::sync::atomic::AtomicU64::new(0),
             hosts_cache: RwLock::new(None),
@@ -406,28 +445,31 @@ impl WorkbenchService {
     /// Marks `project_id` as trusted for project-scoped MCP injection, persists the decision in
     /// SQLite, and disconnects idle sessions in that project so they immediately pick up the MCPs.
     pub fn trust_project_mcp(&self, project_id: &str) -> Result<(usize, usize)> {
-        let mut set = self
-            .trusted_mcp_projects
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        let inserted = set.insert(project_id.to_owned());
-        if inserted {
-            let serialized = serde_json::to_string(&*set)?;
-            self.repo
-                .database()
-                .set_kv(TRUSTED_MCP_PROJECTS_KV_KEY, &serialized)?;
+        {
+            let mut set = self
+                .trusted_mcp_projects
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if !set.contains(project_id) {
+                let mut next = set.clone();
+                next.insert(project_id.to_owned());
+                let serialized = serde_json::to_string(&next)?;
+                // Persist before updating in-memory state so a SQLite failure never leaves drift.
+                self.repo
+                    .database()
+                    .set_kv(TRUSTED_MCP_PROJECTS_KV_KEY, &serialized)?;
+                *set = next;
+            }
         }
-        drop(set);
-        let scope = crate::extensions::ExtensionScope::Project {
-            project_id: project_id.to_owned(),
-            project_name: String::new(),
-            root_path: String::new(),
-        };
-        Ok(self.disconnect_idle_sessions_for_extension_scope(&ExecutionEnv::Local, &scope))
+        Ok(self.disconnect_idle_sessions_matching(SessionInvalidationScope::Project(project_id)))
     }
 
     pub fn mcp_oauth_meta(&self, server_url: &str) -> Option<crate::McpOAuthMeta> {
         self.mcp_oauth.meta_for_url(server_url)
+    }
+
+    pub fn has_mcp_oauth_token(&self, server_url: &str) -> bool {
+        self.mcp_oauth.has_token_for_url(server_url)
     }
 
     pub async fn probe_http_mcp(
@@ -447,51 +489,34 @@ impl WorkbenchService {
         &self,
         env: &ExecutionEnv,
         server_url: &str,
+        static_headers: &[(String, String)],
         auth_url_tx: tokio::sync::oneshot::Sender<String>,
     ) -> Result<crate::McpOAuthMeta> {
         let preferred = self.preferred_enabled_agent();
         let proxy = self.agent_resolved_proxy(preferred, env);
         self.mcp_oauth
-            .start_oauth_login(env, &proxy, server_url, auth_url_tx)
+            .start_oauth_login(env, &proxy, server_url, static_headers, auth_url_tx)
             .await
     }
 
-    pub fn logout_mcp_oauth(
-        &self,
-        env: &ExecutionEnv,
-        scope: &crate::ExtensionScope,
-        server_url: &str,
-    ) -> Result<(usize, usize)> {
-        self.mcp_oauth.logout(server_url)?;
-        Ok(self.disconnect_idle_sessions_for_extension_scope(env, scope))
+    /// Clears stored OAuth credentials for `server_url` off the UI thread and disconnects all
+    /// idle sessions because OAuth tokens are keyed globally by canonical MCP URL.
+    pub async fn logout_mcp_oauth(&self, server_url: &str) -> Result<(usize, usize)> {
+        self.mcp_oauth.logout_async(server_url).await?;
+        Ok(self.disconnect_all_idle_sessions())
     }
 
-    /// Resolves a normalized `NO_PROXY` overlay when `ResolvedAgentProxy::System` is active and
-    /// the target environment carries Windows/Clash-style `*.domain` wildcards that POSIX/Rust
-    /// clients (such as Codex) do not recognize without a leading-dot `.domain` twin.
+    /// Resolves a normalized `NO_PROXY` overlay when `ResolvedAgentProxy::System` is active so
+    /// Windows/Clash-style `*.domain` wildcards and Windows host `ProxyOverride` rules work
+    /// consistently across POSIX/Rust Agent clients (including Codex in WSL).
     async fn system_no_proxy_overlay(&self, env: &ExecutionEnv) -> Option<aio_platform::EnvOverlay> {
-        let cached = self
-            .env_no_proxy_cache
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(env)
-            .cloned();
-        let normalized_opt = match cached {
-            Some(v) => v,
-            None => {
-                let detected = env.detect_system_no_proxy().await;
-                let computed = detected.and_then(|raw| {
-                    let norm = aio_platform::normalize_no_proxy_list(&raw);
-                    (norm != raw.trim()).then_some(norm)
-                });
-                self.env_no_proxy_cache
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(env.clone(), computed.clone());
-                computed
-            }
-        };
-        let norm = normalized_opt?;
+        let (_proxy, detected_no_proxy) = self.proxy_cache.get_or_detect(env).await;
+        let raw = detected_no_proxy?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let norm = aio_platform::normalize_no_proxy_list(trimmed);
         let mut overlay = aio_platform::EnvOverlay::default();
         overlay.set.push(("NO_PROXY".to_owned(), norm.clone()));
         overlay.set.push(("no_proxy".to_owned(), norm));
@@ -814,26 +839,40 @@ impl WorkbenchService {
                 .iter_mut()
                 .find(|p| p.id == project_id)
                 .ok_or_else(|| anyhow!("项目不存在"))?;
-            proj.name = trimmed.to_string();
-            proj.updated_at = now;
-            proj.clone()
+            let mut candidate = proj.clone();
+            candidate.name = trimmed.to_string();
+            candidate.updated_at = now;
+            self.repo.upsert_project(&candidate)?;
+            *proj = candidate.clone();
+            candidate
         };
-        self.repo.upsert_project(&updated)?;
         let _ = self.events_tx.send(WorkbenchEvent::ProjectsChanged);
         Ok(updated)
     }
 
-    /// Moves `from_project_id` to `target_project_id`'s position and persists contiguous
-    /// `sort_order` values to SQLite. Returns `Ok(true)` when the order actually changed.
-    pub fn reorder_project(&self, from_project_id: &str, target_project_id: &str) -> Result<bool> {
+    fn ordered_user_projects_locked(projects: &[ProjectRecord]) -> Vec<ProjectRecord> {
+        let mut list: Vec<ProjectRecord> = projects
+            .iter()
+            .filter(|p| !crate::remote::is_internal_project_id(&p.id))
+            .cloned()
+            .collect();
+        list.sort_by(cmp_project_order);
+        list
+    }
+
+    fn apply_project_reorder_locked(
+        &self,
+        guard: &mut [ProjectRecord],
+        from_project_id: &str,
+        target_project_id: &str,
+    ) -> Result<bool> {
         if from_project_id == target_project_id
             || crate::remote::is_internal_project_id(from_project_id)
             || crate::remote::is_internal_project_id(target_project_id)
         {
             return Ok(false);
         }
-
-        let mut ordered = self.list_projects();
+        let mut ordered = Self::ordered_user_projects_locked(guard);
         let Some(from_idx) = ordered.iter().position(|p| p.id == from_project_id) else {
             return Ok(false);
         };
@@ -854,20 +893,29 @@ impl WorkbenchService {
             .collect();
         self.repo.update_project_orders(&updates)?;
 
-        {
-            let order_map: HashMap<&str, i64> = updates
-                .iter()
-                .map(|(id, order)| (id.as_str(), *order))
-                .collect();
-            let mut guard = self.projects.write().expect("projects lock");
-            for proj in guard.iter_mut() {
-                if let Some(&order) = order_map.get(proj.id.as_str()) {
-                    proj.sort_order = order;
-                }
+        let order_map: HashMap<&str, i64> = updates
+            .iter()
+            .map(|(id, order)| (id.as_str(), *order))
+            .collect();
+        for proj in guard.iter_mut() {
+            if let Some(&order) = order_map.get(proj.id.as_str()) {
+                proj.sort_order = order;
             }
         }
-        let _ = self.events_tx.send(WorkbenchEvent::ProjectsChanged);
         Ok(true)
+    }
+
+    /// Moves `from_project_id` to `target_project_id`'s position and persists contiguous
+    /// `sort_order` values to SQLite. Returns `Ok(true)` when the order actually changed.
+    pub fn reorder_project(&self, from_project_id: &str, target_project_id: &str) -> Result<bool> {
+        let changed = {
+            let mut guard = self.projects.write().expect("projects lock");
+            self.apply_project_reorder_locked(&mut guard, from_project_id, target_project_id)?
+        };
+        if changed {
+            let _ = self.events_tx.send(WorkbenchEvent::ProjectsChanged);
+        }
+        Ok(changed)
     }
 
     /// Moves `project_id` one slot up or down in the project list.
@@ -875,19 +923,27 @@ impl WorkbenchService {
         if crate::remote::is_internal_project_id(project_id) {
             return Ok(false);
         }
-        let ordered = self.list_projects();
-        let Some(idx) = ordered.iter().position(|p| p.id == project_id) else {
-            return Ok(false);
+        let changed = {
+            let mut guard = self.projects.write().expect("projects lock");
+            let ordered = Self::ordered_user_projects_locked(&guard);
+            let Some(idx) = ordered.iter().position(|p| p.id == project_id) else {
+                return Ok(false);
+            };
+            let neighbor_idx = if move_up {
+                idx.checked_sub(1)
+            } else {
+                (idx + 1 < ordered.len()).then_some(idx + 1)
+            };
+            let Some(neighbor_idx) = neighbor_idx else {
+                return Ok(false);
+            };
+            let target_id = ordered[neighbor_idx].id.clone();
+            self.apply_project_reorder_locked(&mut guard, project_id, &target_id)?
         };
-        let neighbor_idx = if move_up {
-            idx.checked_sub(1)
-        } else {
-            (idx + 1 < ordered.len()).then_some(idx + 1)
-        };
-        let Some(neighbor_idx) = neighbor_idx else {
-            return Ok(false);
-        };
-        self.reorder_project(project_id, &ordered[neighbor_idx].id)
+        if changed {
+            let _ = self.events_tx.send(WorkbenchEvent::ProjectsChanged);
+        }
+        Ok(changed)
     }
 
     /// Moves `project_id` directly to the top of the project list.
@@ -895,11 +951,18 @@ impl WorkbenchService {
         if crate::remote::is_internal_project_id(project_id) {
             return Ok(false);
         }
-        let ordered = self.list_projects();
-        let Some(first) = ordered.first() else {
-            return Ok(false);
+        let changed = {
+            let mut guard = self.projects.write().expect("projects lock");
+            let ordered = Self::ordered_user_projects_locked(&guard);
+            let Some(first_id) = ordered.first().map(|p| p.id.clone()) else {
+                return Ok(false);
+            };
+            self.apply_project_reorder_locked(&mut guard, project_id, &first_id)?
         };
-        self.reorder_project(project_id, &first.id)
+        if changed {
+            let _ = self.events_tx.send(WorkbenchEvent::ProjectsChanged);
+        }
+        Ok(changed)
     }
 
     pub fn delete_project(&self, project_id: &str) -> Result<()> {
@@ -923,6 +986,21 @@ impl WorkbenchService {
             .write()
             .expect("projects lock")
             .retain(|p| p.id != project_id);
+        {
+            let mut trusted = self
+                .trusted_mcp_projects
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if trusted.remove(project_id)
+                && let Ok(serialized) = serde_json::to_string(&*trusted)
+                && let Err(err) = self
+                    .repo
+                    .database()
+                    .set_kv(TRUSTED_MCP_PROJECTS_KV_KEY, &serialized)
+            {
+                tracing::warn!(%err, project_id, "failed to prune deleted project from trusted MCP set");
+            }
+        }
         let _ = self.events_tx.send(WorkbenchEvent::ProjectsChanged);
         let _ = self.events_tx.send(WorkbenchEvent::SessionsChanged);
         Ok(())
@@ -1683,7 +1761,13 @@ impl WorkbenchService {
         let ext_epoch = self
             .extension_config_epoch
             .load(std::sync::atomic::Ordering::Acquire);
-        let mut issued_session_token = false;
+        let mut cleanup = OpenSessionCleanup {
+            service: self,
+            session_id: record.id.clone(),
+            issued_session_token: false,
+            client: None,
+            armed: true,
+        };
         let mut injected_mcp = if record.project_id == crate::remote::BOT_PROJECT_ID {
             vec![
                 self.remote
@@ -1702,7 +1786,7 @@ impl WorkbenchService {
                 .await
             {
                 Ok(inj) => {
-                    issued_session_token = true;
+                    cleanup.issued_session_token = true;
                     vec![inj]
                 }
                 Err(err) => {
@@ -1724,236 +1808,257 @@ impl WorkbenchService {
             }
         };
 
-        let result = async {
-            if !crate::remote::is_internal_project_id(&record.project_id) {
-                let mut candidate_roots = Vec::with_capacity(2);
-                if !record.cwd.trim().is_empty() && record.cwd != project.root_path {
-                    candidate_roots.push(record.cwd.clone());
-                }
-                candidate_roots.push(project.root_path.clone());
-                let loaded = crate::extensions::load_project_mcp_injections_for_roots(
-                    &project.env,
-                    &candidate_roots,
-                    kind,
-                )
-                .await;
-                for warning in loaded.warnings {
-                    self.mutate_session(&record.id, |s| {
-                        s.push_timeline(TimelineItem::SystemNotice {
-                            level: NoticeLevel::Warning,
-                            message: warning,
-                        });
+        let mut injected_norm_names: HashSet<String> = injected_mcp
+            .iter()
+            .map(|srv| aio_agent::normalize_mcp_server_name(&srv.name))
+            .collect();
+
+        if !crate::remote::is_internal_project_id(&record.project_id) {
+            let mut candidate_roots = Vec::with_capacity(2);
+            if !record.cwd.trim().is_empty() && record.cwd != project.root_path {
+                candidate_roots.push(record.cwd.clone());
+            }
+            candidate_roots.push(project.root_path.clone());
+            let loaded = crate::extensions::load_project_mcp_injections_for_roots(
+                &project.env,
+                &candidate_roots,
+                kind,
+            )
+            .await;
+            for warning in loaded.warnings {
+                self.mutate_session(&record.id, |s| {
+                    s.push_timeline(TimelineItem::SystemNotice {
+                        level: NoticeLevel::Warning,
+                        message: warning,
                     });
-                }
-                if !loaded.servers.is_empty() {
-                    if self.is_project_mcp_trusted(&project.id) {
-                        for srv in loaded.servers {
-                            if !injected_mcp.iter().any(|existing| existing.name == srv.name) {
-                                injected_mcp.push(srv);
-                            }
-                        }
-                    } else {
-                        let names: Vec<String> =
-                            loaded.servers.iter().map(|s| s.name.clone()).collect();
-                        self.mutate_session(&record.id, |s| {
-                            s.push_timeline(TimelineItem::SystemNotice {
-                                level: NoticeLevel::Warning,
-                                message: format!(
-                                    "检测到项目级 MCP 配置（{}），但项目「{}」尚未信任；出于安全考虑本次未自动注入，请在弹窗或设置中确认信任后自动生效。",
-                                    names.join("、"),
-                                    project.name
-                                ),
-                            });
-                        });
-                        let _ = self.events_tx.send(WorkbenchEvent::ProjectMcpTrustRequired {
-                            project_id: project.id.clone(),
-                            project_name: project.name.clone(),
-                            server_names: names,
-                        });
-                    }
-                }
-                if self.mcp_oauth.has_any_tokens() {
-                    let global_http =
-                        crate::extensions::load_global_http_mcp_injections(&project.env, kind)
-                            .await;
-                    for srv in global_http {
-                        let url = match &srv.transport {
-                            aio_agent::McpServerInjectionTransport::Http { url, .. }
-                            | aio_agent::McpServerInjectionTransport::Sse { url, .. } => {
-                                Some(url.as_str())
-                            }
-                            _ => None,
-                        };
-                        if let Some(url) = url
-                            && self.mcp_oauth.meta_for_url(url).is_some()
-                            && !injected_mcp.iter().any(|existing| existing.name == srv.name)
-                        {
+                });
+            }
+            let trusted_project = self.is_project_mcp_trusted(&project.id);
+            let project_disabled_names = if trusted_project {
+                loaded.disabled_names
+            } else {
+                HashSet::new()
+            };
+            if !loaded.servers.is_empty() {
+                if trusted_project {
+                    for srv in loaded.servers {
+                        let norm = aio_agent::normalize_mcp_server_name(&srv.name);
+                        if injected_norm_names.insert(norm) {
                             injected_mcp.push(srv);
                         }
                     }
+                } else {
+                    let names: Vec<String> =
+                        loaded.servers.iter().map(|s| s.name.clone()).collect();
+                    self.mutate_session(&record.id, |s| {
+                        s.push_timeline(TimelineItem::SystemNotice {
+                            level: NoticeLevel::Warning,
+                            message: format!(
+                                "检测到项目级 MCP 配置（{}），但项目「{}」尚未信任；出于安全考虑本次未自动注入，请在弹窗或设置中确认信任后自动生效。",
+                                names.join("、"),
+                                project.name
+                            ),
+                        });
+                    });
+                    let _ = self.events_tx.send(WorkbenchEvent::ProjectMcpTrustRequired {
+                        project_id: project.id.clone(),
+                        project_name: project.name.clone(),
+                        server_names: names,
+                    });
                 }
             }
-            // Enrich non-builtin HTTP/SSE MCPs with AIO-managed OAuth Bearer tokens (auto-refreshing
-            // when needed) so a single OAuth login works identically for both Agy and Codex.
-            let resolved_proxy = self.agent_resolved_proxy(kind, &project.env);
-            for srv in &mut injected_mcp {
-                if srv.is_builtin {
-                    continue;
-                }
-                let (url, headers, has_native_bearer) = match &mut srv.transport {
-                    aio_agent::McpServerInjectionTransport::Http {
-                        url,
-                        headers,
-                        bearer_token_env_var,
-                        ..
-                    } => (url.as_str(), headers, bearer_token_env_var.is_some()),
-                    aio_agent::McpServerInjectionTransport::Sse { url, headers } => {
-                        (url.as_str(), headers, false)
+            if self.mcp_oauth.has_any_tokens() {
+                let global_http =
+                    crate::extensions::load_global_http_mcp_injections(&project.env, kind).await;
+                for srv in global_http {
+                    let url = match &srv.transport {
+                        aio_agent::McpServerInjectionTransport::Http { url, .. }
+                        | aio_agent::McpServerInjectionTransport::Sse { url, .. } => {
+                            Some(url.as_str())
+                        }
+                        _ => None,
+                    };
+                    let norm = aio_agent::normalize_mcp_server_name(&srv.name);
+                    if let Some(url) = url
+                        && !project_disabled_names.contains(&norm)
+                        && self.mcp_oauth.has_token_for_url(url)
+                        && injected_norm_names.insert(norm)
+                    {
+                        injected_mcp.push(srv);
                     }
-                    aio_agent::McpServerInjectionTransport::Stdio { .. } => continue,
-                };
-                let has_explicit_auth = has_native_bearer
-                    || headers
+                }
+            }
+        }
+        // Enrich non-builtin HTTP/SSE MCPs with AIO-managed OAuth Bearer tokens (auto-refreshing
+        // when needed) so a single OAuth login works identically for both Agy and Codex.
+        let resolved_proxy = self.agent_resolved_proxy(kind, &project.env);
+        for srv in &mut injected_mcp {
+            if srv.is_builtin {
+                continue;
+            }
+            let (url, headers, has_native_auth) = match &mut srv.transport {
+                aio_agent::McpServerInjectionTransport::Http {
+                    url,
+                    headers,
+                    bearer_token_env_var,
+                    env_http_headers,
+                } => {
+                    let has_env_auth = env_http_headers
                         .iter()
                         .any(|(k, _)| k.eq_ignore_ascii_case("authorization"));
-                if has_explicit_auth {
+                    (
+                        url.as_str(),
+                        headers,
+                        bearer_token_env_var.is_some() || has_env_auth,
+                    )
+                }
+                aio_agent::McpServerInjectionTransport::Sse { url, headers } => {
+                    (url.as_str(), headers, false)
+                }
+                aio_agent::McpServerInjectionTransport::Stdio { .. } => continue,
+            };
+            let has_explicit_auth = has_native_auth
+                || headers
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("authorization"));
+            if has_explicit_auth {
+                continue;
+            }
+            match self
+                .mcp_oauth
+                .resolve_or_refresh_bearer_token(&project.env, &resolved_proxy, url, false)
+                .await
+            {
+                Ok(Some(token)) => {
+                    headers.push(("Authorization".to_owned(), format!("Bearer {token}")));
+                }
+                Ok(None) => {}
+                Err(crate::ResolveTokenError::ReauthRequired(err)) => {
+                    let name = srv.name.clone();
+                    self.mutate_session(&record.id, |s| {
+                        s.push_timeline(TimelineItem::SystemNotice {
+                            level: NoticeLevel::Warning,
+                            message: format!(
+                                "MCP「{name}」OAuth 凭据已失效，请前往「设置 → MCP 与 Skills」重新登录：{err}"
+                            ),
+                        });
+                    });
+                }
+                Err(crate::ResolveTokenError::Transport(err)) => {
+                    let name = srv.name.clone();
+                    self.mutate_session(&record.id, |s| {
+                        s.push_timeline(TimelineItem::SystemNotice {
+                            level: NoticeLevel::Warning,
+                            message: format!(
+                                "MCP「{name}」刷新 OAuth 凭据时网络异常（请检查代理或网络）：{err}"
+                            ),
+                        });
+                    });
+                }
+            }
+        }
+        let mut env_overlay = resolved_proxy.to_env_overlay();
+        if matches!(resolved_proxy, crate::ResolvedAgentProxy::System)
+            && let Some(no_proxy_overlay) = self.system_no_proxy_overlay(&project.env).await
+        {
+            env_overlay.set.extend(no_proxy_overlay.set);
+        }
+        let target = aio_agent::Target::new(&project.env, &binary, &record.cwd)
+            .with_env_overlay(env_overlay)
+            .with_mcp_servers(&injected_mcp);
+        let Connection { client, mut events } = self.provider(kind).connect(target).await?;
+        cleanup.client = Some(Arc::clone(&client));
+        let config = client
+            .start(&record.cwd, record.native_session_id.as_deref())
+            .await?;
+
+        // Buffer the replay until initialization and all saved settings have succeeded.
+        // A failed resume must leave the user's local timeline intact.
+        let mut initial = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            initial.push(event);
+        }
+        let native_id = initial
+            .iter()
+            .find_map(|event| match event {
+                AgentEvent::SessionInitialized { session_id, .. } => Some(session_id.clone()),
+                _ => None,
+            })
+            .context("Agent 未返回会话 ID")?;
+        for (key, saved, current) in [
+            (ConfigKey::Mode, &record.mode_id, &config.mode),
+            (ConfigKey::Model, &record.model_id, &config.model),
+            (
+                ConfigKey::ThoughtLevel,
+                &record.thought_level,
+                &config.thought_level,
+            ),
+        ] {
+            if let Some(value) = saved
+                && saved != current
+                && let Err(err) = client.configure(&native_id, key, value).await
+            {
+                self.mutate_session(&record.id, |s| {
+                    s.config.available_modes = config.available_modes.clone();
+                    s.config.available_models = config.available_models.clone();
+                    s.config.available_thought_levels = config.available_thought_levels.clone();
+                });
+                return Err(err).context("恢复会话参数失败，请检查本会话的审批、模型和推理选项");
+            }
+        }
+        while let Ok(event) = events.try_recv() {
+            initial.push(event);
+        }
+        anyhow::ensure!(
+            !initial
+                .iter()
+                .any(|e| matches!(e, AgentEvent::ProcessExited { .. })),
+            "Agent 已退出"
+        );
+        if let Some(tier) = initial.iter().find_map(|event| match event {
+            AgentEvent::SessionInitialized { tier_name, .. } => tier_name.clone(),
+            _ => None,
+        }) {
+            self.set_tier(kind, &project.id, tier);
+        }
+
+        let sid = record.id.clone();
+        self.require_enabled(kind)?;
+        {
+            let mut live = self.live.write().unwrap();
+            let mut sessions = self.sessions.write().unwrap();
+            let snapshot = sessions.get_mut(&sid).context("会话已删除")?;
+            anyhow::ensure!(
+                snapshot.record.status == SessionStatus::Connecting,
+                "连接已取消"
+            );
+            let preserve_local_timeline =
+                record.native_session_id.is_some() && !snapshot.timeline.is_empty();
+            for event in initial {
+                if preserve_local_timeline && is_replay_timeline_event(&event) {
                     continue;
                 }
-                match self
-                    .mcp_oauth
-                    .resolve_bearer_token(&project.env, &resolved_proxy, url, false)
-                    .await
-                {
-                    Ok(Some(token)) => {
-                        headers.push(("Authorization".to_owned(), format!("Bearer {token}")));
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        let name = srv.name.clone();
-                        self.mutate_session(&record.id, |s| {
-                            s.push_timeline(TimelineItem::SystemNotice {
-                                level: NoticeLevel::Warning,
-                                message: format!(
-                                    "MCP「{name}」OAuth 凭据刷新失败，请前往「设置 → MCP 与 Skills」重新登录：{err}"
-                                ),
-                            });
-                        });
-                    }
-                }
+                apply_agent_event(snapshot, &event);
             }
-            let mut env_overlay = resolved_proxy.to_env_overlay();
-            if matches!(resolved_proxy, crate::ResolvedAgentProxy::System)
-                && let Some(no_proxy_overlay) = self.system_no_proxy_overlay(&project.env).await
+            if self
+                .extension_config_epoch
+                .load(std::sync::atomic::Ordering::Acquire)
+                != ext_epoch
             {
-                env_overlay.set.extend(no_proxy_overlay.set);
+                snapshot.push_timeline(TimelineItem::SystemNotice {
+                    level: NoticeLevel::Info,
+                    message: "会话启动期间扩展配置发生变更，若需加载最新 MCP 请在当前轮次后重连或新建会话。".to_owned(),
+                });
             }
-            let target = aio_agent::Target::new(&project.env, &binary, &record.cwd)
-                .with_env_overlay(env_overlay)
-                .with_mcp_servers(&injected_mcp);
-            let Connection { client, mut events } = self.provider(kind).connect(target).await?;
-            let config = client
-                .start(&record.cwd, record.native_session_id.as_deref())
-                .await?;
-
-            // Buffer the replay until initialization and all saved settings have succeeded.
-            // A failed resume must leave the user's local timeline intact.
-            let mut initial = Vec::new();
-            while let Ok(event) = events.try_recv() {
-                initial.push(event);
-            }
-            let native_id = initial
-                .iter()
-                .find_map(|event| match event {
-                    AgentEvent::SessionInitialized { session_id, .. } => Some(session_id.clone()),
-                    _ => None,
-                })
-                .context("Agent 未返回会话 ID")?;
-            for (key, saved, current) in [
-                (ConfigKey::Mode, &record.mode_id, &config.mode),
-                (ConfigKey::Model, &record.model_id, &config.model),
-                (
-                    ConfigKey::ThoughtLevel,
-                    &record.thought_level,
-                    &config.thought_level,
-                ),
-            ] {
-                if let Some(value) = saved
-                    && saved != current
-                    && let Err(err) = client.configure(&native_id, key, value).await
-                {
-                    self.mutate_session(&record.id, |s| {
-                        s.config.available_modes = config.available_modes.clone();
-                        s.config.available_models = config.available_models.clone();
-                        s.config.available_thought_levels = config.available_thought_levels.clone();
-                    });
-                    return Err(err).context("恢复会话参数失败，请检查本会话的审批、模型和推理选项");
-                }
-            }
-            while let Ok(event) = events.try_recv() {
-                initial.push(event);
-            }
-            anyhow::ensure!(
-                !initial
-                    .iter()
-                    .any(|e| matches!(e, AgentEvent::ProcessExited { .. })),
-                "Agent 已退出"
+            live.insert(
+                sid.clone(),
+                LiveSession {
+                    client: client.clone(),
+                    native_session_id: native_id,
+                },
             );
-            if let Some(tier) = initial.iter().find_map(|event| match event {
-                AgentEvent::SessionInitialized { tier_name, .. } => tier_name.clone(),
-                _ => None,
-            }) {
-                self.set_tier(kind, &project.id, tier);
-            }
-
-            let sid = record.id.clone();
-            self.require_enabled(kind)?;
-            {
-                let mut live = self.live.write().unwrap();
-                let mut sessions = self.sessions.write().unwrap();
-                let snapshot = sessions.get_mut(&sid).context("会话已删除")?;
-                anyhow::ensure!(
-                    snapshot.record.status == SessionStatus::Connecting,
-                    "连接已取消"
-                );
-                let preserve_local_timeline =
-                    record.native_session_id.is_some() && !snapshot.timeline.is_empty();
-                for event in initial {
-                    if preserve_local_timeline && is_replay_timeline_event(&event) {
-                        continue;
-                    }
-                    apply_agent_event(snapshot, &event);
-                }
-                if self
-                    .extension_config_epoch
-                    .load(std::sync::atomic::Ordering::Acquire)
-                    != ext_epoch
-                {
-                    snapshot.push_timeline(TimelineItem::SystemNotice {
-                        level: NoticeLevel::Info,
-                        message: "会话启动期间扩展配置发生变更，若需加载最新 MCP 请在当前轮次后重连或新建会话。".to_owned(),
-                    });
-                }
-                live.insert(
-                    sid.clone(),
-                    LiveSession {
-                        client: client.clone(),
-                        native_session_id: native_id,
-                    },
-                );
-            }
-            Ok((sid, client, events))
         }
-        .await;
-
-        let (sid, client, mut events) = match result {
-            Ok(ok) => ok,
-            Err(err) => {
-                if issued_session_token {
-                    self.remote.mcp_hub.revoke_session_token(&record.id);
-                }
-                return Err(err);
-            }
-        };
+        cleanup.armed = false;
         self.persist_session(&sid);
         let _ = self.events_tx.send(WorkbenchEvent::SessionUpdated {
             session_id: sid.clone(),
@@ -2059,7 +2164,8 @@ impl WorkbenchService {
                     }
                     AgentEvent::ToolCall { .. }
                     | AgentEvent::PermissionRequested { .. }
-                    | AgentEvent::PermissionResolved { .. } => {
+                    | AgentEvent::PermissionResolved { .. }
+                    | AgentEvent::Notice { .. } => {
                         this.schedule_persist_session(&sid);
                     }
                     _ => {
@@ -2782,25 +2888,64 @@ impl WorkbenchService {
         env: &ExecutionEnv,
         scope: &crate::extensions::ExtensionScope,
     ) -> (usize, usize) {
+        match scope {
+            crate::extensions::ExtensionScope::Global => {
+                self.disconnect_idle_sessions_matching(SessionInvalidationScope::GlobalEnv(env))
+            }
+            crate::extensions::ExtensionScope::Project { project_id, .. } => {
+                self.disconnect_idle_sessions_matching(SessionInvalidationScope::Project(
+                    project_id,
+                ))
+            }
+        }
+    }
+
+    /// Disconnects all idle live sessions across every project and environment (used after global
+    /// OAuth credential changes, which are keyed by canonical MCP server URL).
+    pub fn disconnect_all_idle_sessions(&self) -> (usize, usize) {
+        self.disconnect_idle_sessions_matching(SessionInvalidationScope::All)
+    }
+
+    fn disconnect_idle_sessions_matching(
+        &self,
+        scope: SessionInvalidationScope<'_>,
+    ) -> (usize, usize) {
         self.extension_config_epoch
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 
-        let mut candidate_ids: HashSet<String> = self
+        let live_ids: HashSet<String> = self
             .live
             .read()
             .expect("live lock")
             .keys()
             .cloned()
             .collect();
-        // Also inspect sessions currently in `Connecting` state (mid-`open_session`).
-        for sid in self.sessions.read().expect("sessions lock").keys() {
-            if self
-                .with_session(sid, |s| s.record.status == SessionStatus::Connecting)
-                .unwrap_or(false)
-            {
-                candidate_ids.insert(sid.clone());
-            }
-        }
+
+        // Snapshot matching candidates in a single non-re-entrant read pass (never nest
+        // `self.sessions.read()` inside itself, which can deadlock against a waiting writer).
+        let candidates: Vec<(String, String, SessionStatus)> = {
+            let sessions = self.sessions.read().expect("sessions lock");
+            sessions
+                .iter()
+                .filter(|(sid, snap)| {
+                    live_ids.contains(*sid) || snap.record.status == SessionStatus::Connecting
+                })
+                .map(|(sid, snap)| (sid.clone(), snap.record.project_id.clone(), snap.record.status))
+                .collect()
+        };
+
+        let matching_global_projects: Option<HashSet<String>> = match scope {
+            SessionInvalidationScope::GlobalEnv(target_env) => Some(
+                self.projects
+                    .read()
+                    .expect("projects lock")
+                    .iter()
+                    .filter(|p| &p.env == target_env)
+                    .map(|p| p.id.clone())
+                    .collect(),
+            ),
+            SessionInvalidationScope::All | SessionInvalidationScope::Project(_) => None,
+        };
 
         let in_flight_snapshot: HashSet<String> = self
             .in_flight_turns
@@ -2813,19 +2958,13 @@ impl WorkbenchService {
 
         let mut to_disconnect = Vec::new();
         let mut active_running = 0usize;
-        for sid in candidate_ids {
-            let Some((project_id, status)) =
-                self.with_session(&sid, |s| (s.record.project_id.clone(), s.record.status))
-            else {
-                continue;
-            };
+        for (sid, project_id, status) in candidates {
             let matches_scope = match scope {
-                crate::extensions::ExtensionScope::Global => self
-                    .get_project(&project_id)
-                    .is_some_and(|p| p.env == *env),
-                crate::extensions::ExtensionScope::Project { project_id: pid, .. } => {
-                    project_id == *pid
-                }
+                SessionInvalidationScope::All => true,
+                SessionInvalidationScope::GlobalEnv(_) => matching_global_projects
+                    .as_ref()
+                    .is_some_and(|set| set.contains(&project_id)),
+                SessionInvalidationScope::Project(pid) => project_id == pid,
             };
             if !matches_scope {
                 continue;

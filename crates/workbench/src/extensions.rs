@@ -2,13 +2,14 @@
 //! across Local and WSL execution environments, supporting both Global and Project scopes
 //! plus one-click dual-Agent synchronization.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, RwLock};
 
 use aio_agent::{
     AgentKind, McpServerInjection, McpServerInjectionTransport, is_reserved_builtin_mcp_name,
+    normalize_mcp_server_name,
 };
 use aio_platform::ExecutionEnv;
 use anyhow::{Context, Result, bail, ensure};
@@ -1279,6 +1280,9 @@ fn mcp_read_paths_for(kind: AgentKind, home: &str, scope: &ExtensionScope) -> Ve
 #[derive(Debug, Clone, Default)]
 pub struct ProjectMcpLoadResult {
     pub servers: Vec<McpServerInjection>,
+    /// Normalized names of servers explicitly marked disabled in project config, used to prevent
+    /// global HTTP OAuth MCP injection from resurrecting a server disabled at project scope.
+    pub disabled_names: HashSet<String>,
     pub warnings: Vec<String>,
 }
 
@@ -1321,22 +1325,11 @@ pub async fn load_global_http_mcp_injections(
     let env_cloned = env.clone();
     tokio::task::spawn_blocking(move || {
         let _guard = EXTENSIONS_IO_LOCK.read().unwrap_or_else(|e| e.into_inner());
-        let mut seen: HashMap<String, (McpServerInjectionTransport, bool)> = HashMap::new();
-        for env_path in mcp_read_paths_for(kind, &home, &ExtensionScope::Global) {
-            let host_path = env_cloned.to_host_path(&env_path);
-            let read_res = match kind {
-                AgentKind::Agy => read_agy_mcp_injections_file(&host_path),
-                AgentKind::Codex => read_codex_mcp_injections_file(&host_path),
-            };
-            if let Ok(list) = read_res {
-                for (name, transport, enabled) in list {
-                    seen.entry(name).or_insert((transport, enabled));
-                }
-            }
-        }
+        let paths = mcp_read_paths_for(kind, &home, &ExtensionScope::Global);
+        let (seen, _) = load_mcp_injections_for_paths_sync(&env_cloned, &paths, kind, false);
         let mut servers: Vec<McpServerInjection> = seen
-            .into_iter()
-            .filter_map(|(name, (transport, enabled))| {
+            .into_values()
+            .filter_map(|(name, transport, enabled)| {
                 if !enabled || is_reserved_builtin_mcp_name(&name) {
                     return None;
                 }
@@ -1514,44 +1507,61 @@ fn read_codex_mcp_injections_file(
     Ok(out)
 }
 
+type LoadedMcpMap = HashMap<String, (String, McpServerInjectionTransport, bool)>;
+
+fn load_mcp_injections_for_paths_sync(
+    env: &ExecutionEnv,
+    env_paths: &[String],
+    kind: AgentKind,
+    collect_warnings: bool,
+) -> (LoadedMcpMap, Vec<String>) {
+    let mut seen: LoadedMcpMap = HashMap::new();
+    let mut warnings = Vec::new();
+    for env_path in env_paths {
+        let host_path = env.to_host_path(env_path);
+        let read_res = match kind {
+            AgentKind::Agy => read_agy_mcp_injections_file(&host_path),
+            AgentKind::Codex => read_codex_mcp_injections_file(&host_path),
+        };
+        match read_res {
+            Ok(list) => {
+                for (name, transport, enabled) in list {
+                    let norm = normalize_mcp_server_name(&name);
+                    seen.entry(norm).or_insert((name, transport, enabled));
+                }
+            }
+            Err(err) if collect_warnings => {
+                tracing::warn!(path = %env_path, %err, "failed to parse project MCP config");
+                warnings.push(format!("项目 MCP 配置解析失败（{env_path}）：{err}"));
+            }
+            Err(_) => {}
+        }
+    }
+    (seen, warnings)
+}
+
 fn load_project_mcp_injections_for_roots_sync(
     env: &ExecutionEnv,
     roots: &[String],
     kind: AgentKind,
 ) -> ProjectMcpLoadResult {
     let _guard = EXTENSIONS_IO_LOCK.read().unwrap_or_else(|e| e.into_inner());
-    let mut seen: HashMap<String, (McpServerInjectionTransport, bool)> = HashMap::new();
-    let mut warnings = Vec::new();
-
+    let mut paths = Vec::new();
     for root_path in roots {
         let scope = ExtensionScope::Project {
             project_id: String::new(),
             project_name: String::new(),
             root_path: root_path.clone(),
         };
-        for env_path in mcp_read_paths_for(kind, "", &scope) {
-            let host_path = env.to_host_path(&env_path);
-            let read_res = match kind {
-                AgentKind::Agy => read_agy_mcp_injections_file(&host_path),
-                AgentKind::Codex => read_codex_mcp_injections_file(&host_path),
-            };
-            match read_res {
-                Ok(list) => {
-                    for (name, transport, enabled) in list {
-                        seen.entry(name).or_insert((transport, enabled));
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(path = %env_path, %err, "failed to parse project MCP config");
-                    warnings.push(format!("项目 MCP 配置解析失败（{env_path}）：{err}"));
-                }
-            }
-        }
+        paths.extend(mcp_read_paths_for(kind, "", &scope));
     }
 
+    let (seen, mut warnings) = load_mcp_injections_for_paths_sync(env, &paths, kind, true);
     let mut servers = Vec::new();
-    for (name, (transport, enabled)) in seen {
+    let mut disabled_names = HashSet::new();
+    for (norm, (name, transport, enabled)) in seen {
         if !enabled {
+            disabled_names.insert(norm);
             continue;
         }
         if is_reserved_builtin_mcp_name(&name) {
@@ -1568,7 +1578,11 @@ fn load_project_mcp_injections_for_roots_sync(
         });
     }
     servers.sort_by_key(|a| a.name.to_lowercase());
-    ProjectMcpLoadResult { servers, warnings }
+    ProjectMcpLoadResult {
+        servers,
+        disabled_names,
+        warnings,
+    }
 }
 
 /// Saves (creates or updates) an MCP server across the selected target agents, removing it
@@ -2150,6 +2164,7 @@ enabled = false
         );
         assert_eq!(agy_res.servers.len(), 1);
         assert_eq!(agy_res.servers[0].name, "workhub_api");
+        assert!(agy_res.disabled_names.contains("disabled_in_wt"));
         assert!(matches!(
             &agy_res.servers[0].transport,
             McpServerInjectionTransport::Sse { url, .. } if url == "http://127.0.0.1:8080/sse"
@@ -2174,6 +2189,7 @@ enabled = false
         );
         assert_eq!(codex_res.servers.len(), 1);
         assert_eq!(codex_res.servers[0].name, "codex_enabled");
+        assert!(codex_res.disabled_names.contains("codex_disabled"));
         assert!(matches!(
             &codex_res.servers[0].transport,
             McpServerInjectionTransport::Http {

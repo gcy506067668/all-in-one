@@ -65,20 +65,26 @@ impl gpui::Render for DraggedProject {
 }
 
 #[derive(Debug, Clone)]
+pub struct ProjectMenuTarget {
+    pub project_id: String,
+    pub root_path: String,
+    pub can_move_top: bool,
+    pub can_move_up: bool,
+    pub can_move_down: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionMenuTarget {
+    pub session_id: String,
+    pub has_wt: bool,
+    pub is_pinned: bool,
+    pub is_archived: bool,
+}
+
+#[derive(Debug, Clone)]
 pub enum SidebarContextTarget {
-    Project {
-        project_id: String,
-        root_path: String,
-        can_move_top: bool,
-        can_move_up: bool,
-        can_move_down: bool,
-    },
-    Session {
-        session_id: String,
-        has_wt: bool,
-        is_pinned: bool,
-        is_archived: bool,
-    },
+    Project(ProjectMenuTarget),
+    Session(SessionMenuTarget),
 }
 
 #[derive(Debug, Clone)]
@@ -203,7 +209,7 @@ impl AioApp {
                     .pb_2()
                     .flex()
                     .flex_col()
-                    .gap_2()
+                    .gap_1()
                     .when(total_projects == 0, |d| {
                         d.child(
                             div()
@@ -235,19 +241,20 @@ impl AioApp {
                     .children(filtered_projects.into_iter().enumerate().map(|(row_idx, proj)| {
                         let pid = proj.id.clone();
                         let pid_new = proj.id.clone();
-                        let pid_menu = proj.id.clone();
-                        let pid_ctx = proj.id.clone();
                         let pid_drag = proj.id.clone();
                         let pid_drag_over = proj.id.clone();
                         let pid_drop = proj.id.clone();
                         let proj_name_drag = proj.name.clone();
-                        let proj_root_copy = proj.root_path.clone();
-                        let proj_root_ctx = proj.root_path.clone();
                         let pid_empty_new = proj.id.clone();
                         let can_drag = !is_filtering && visible_projects_count > 1;
-                        let can_move_top = !is_filtering && row_idx > 1;
-                        let can_move_up = !is_filtering && row_idx > 0;
-                        let can_move_down = !is_filtering && row_idx + 1 < visible_projects_count;
+                        let menu_target = ProjectMenuTarget {
+                            project_id: proj.id.clone(),
+                            root_path: proj.root_path.clone(),
+                            can_move_top: !is_filtering && row_idx > 1,
+                            can_move_up: !is_filtering && row_idx > 0,
+                            can_move_down: !is_filtering && row_idx + 1 < visible_projects_count,
+                        };
+                        let menu_target_ctx = menu_target.clone();
                         let app_for_menu = weak_app.clone();
                         let app_for_sess = weak_app.clone();
                         let expanded = is_filtering || self.expanded_projects.contains(&proj.id);
@@ -273,9 +280,41 @@ impl AioApp {
 
                         let proj_group = SharedString::from(format!("proj-row-{}", proj.id));
                         div()
+                            .id(SharedString::from(format!("tree-proj-group-{}", proj.id)))
+                            .py(px(2.0))
+                            .rounded(px(RADIUS_SM))
                             .flex()
                             .flex_col()
                             .gap_0p5()
+                            .when(can_drag, |group| {
+                                group
+                                    .drag_over::<DraggedProject>(move |style, drag, _, _| {
+                                        if drag.project_id != pid_drag_over {
+                                            let base = style
+                                                .border_color(c(ACCENT_BLUE))
+                                                .bg(c(ACCENT_BLUE_BG));
+                                            // Swap 2px padding for 2px drop border so height never shifts.
+                                            if drag.source_index > row_idx {
+                                                base.pt_0().border_t_2()
+                                            } else {
+                                                base.pb_0().border_b_2()
+                                            }
+                                        } else {
+                                            style
+                                        }
+                                    })
+                                    .on_drop(cx.listener(
+                                        move |this, drag: &DraggedProject, _, cx| {
+                                            if drag.project_id != pid_drop {
+                                                this.reorder_project(
+                                                    drag.project_id.clone(),
+                                                    pid_drop.clone(),
+                                                    cx,
+                                                );
+                                            }
+                                        },
+                                    ))
+                            })
                             .child(
                                 // Quiet project group header (stays subordinate to sessions below)
                                 div()
@@ -299,31 +338,6 @@ impl AioApp {
                                             },
                                             |drag, _, _, cx| cx.new(|_| drag.clone()),
                                         )
-                                        .drag_over::<DraggedProject>(move |style, drag, _, _| {
-                                            if drag.project_id != pid_drag_over {
-                                                let base = style
-                                                    .border_color(c(ACCENT_BLUE))
-                                                    .bg(c(ACCENT_BLUE_BG));
-                                                if drag.source_index > row_idx {
-                                                    base.border_t_2()
-                                                } else {
-                                                    base.border_b_2()
-                                                }
-                                            } else {
-                                                style
-                                            }
-                                        })
-                                        .on_drop(cx.listener(
-                                            move |this, drag: &DraggedProject, _, cx| {
-                                                if drag.project_id != pid_drop {
-                                                    this.reorder_project(
-                                                        drag.project_id.clone(),
-                                                        pid_drop.clone(),
-                                                        cx,
-                                                    );
-                                                }
-                                            },
-                                        ))
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.selected_project_id = Some(pid.clone());
@@ -336,15 +350,12 @@ impl AioApp {
                                         MouseButton::Right,
                                         cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
                                             cx.stop_propagation();
-                                            this.selected_project_id = Some(pid_ctx.clone());
+                                            this.selected_project_id =
+                                                Some(menu_target_ctx.project_id.clone());
                                             this.sidebar_context_menu = Some(SidebarContextMenu {
-                                                target: SidebarContextTarget::Project {
-                                                    project_id: pid_ctx.clone(),
-                                                    root_path: proj_root_ctx.clone(),
-                                                    can_move_top,
-                                                    can_move_up,
-                                                    can_move_down,
-                                                },
+                                                target: SidebarContextTarget::Project(
+                                                    menu_target_ctx.clone(),
+                                                ),
                                                 position: ev.position,
                                             });
                                             cx.notify();
@@ -475,11 +486,7 @@ impl AioApp {
                                                                 });
                                                             build_project_menu_panel(
                                                                 "pop",
-                                                                pid_menu.clone(),
-                                                                proj_root_copy.clone(),
-                                                                can_move_top,
-                                                                can_move_up,
-                                                                can_move_down,
+                                                                menu_target.clone(),
                                                                 app_for_menu.clone(),
                                                                 dismiss,
                                                             )
@@ -532,12 +539,17 @@ impl AioApp {
                                                 == Some(&sess.id);
                                             let sid = sess.id.clone();
                                             let sid_menu = sess.id.clone();
-                                            let sid_ctx = sess.id.clone();
                                             let pid_sess = sess.project_id.clone();
                                             let pid_sess_ctx = sess.project_id.clone();
-                                            let has_wt = sess.worktree_branch.is_some();
                                             let is_pinned = sess.pinned;
                                             let is_archived = sess.archived;
+                                            let sess_menu_target = SessionMenuTarget {
+                                                session_id: sess.id.clone(),
+                                                has_wt: sess.worktree_branch.is_some(),
+                                                is_pinned,
+                                                is_archived,
+                                            };
+                                            let sess_menu_target_ctx = sess_menu_target.clone();
                                             let app_sess = app_for_sess.clone();
                                             let wt_branch = sess.worktree_branch.clone();
                                             let show_live_dot = !matches!(
@@ -581,13 +593,10 @@ impl AioApp {
                                                             this.sidebar_context_menu =
                                                                 Some(SidebarContextMenu {
                                                                     target:
-                                                                        SidebarContextTarget::Session {
-                                                                            session_id: sid_ctx
+                                                                        SidebarContextTarget::Session(
+                                                                            sess_menu_target_ctx
                                                                                 .clone(),
-                                                                            has_wt,
-                                                                            is_pinned,
-                                                                            is_archived,
-                                                                        },
+                                                                        ),
                                                                     position: ev.position,
                                                                 });
                                                             cx.notify();
@@ -801,10 +810,7 @@ impl AioApp {
                                                                     });
                                                                 build_session_menu_panel(
                                                                     "sp",
-                                                                    sid_menu.clone(),
-                                                                    has_wt,
-                                                                    is_pinned,
-                                                                    is_archived,
+                                                                    sess_menu_target.clone(),
                                                                     app_sess.clone(),
                                                                     dismiss,
                                                                 )
@@ -859,36 +865,12 @@ impl AioApp {
         });
 
         let panel = match menu.target {
-            SidebarContextTarget::Project {
-                project_id,
-                root_path,
-                can_move_top,
-                can_move_up,
-                can_move_down,
-            } => build_project_menu_panel(
-                "ctx-proj",
-                project_id,
-                root_path,
-                can_move_top,
-                can_move_up,
-                can_move_down,
-                weak_app,
-                dismiss,
-            ),
-            SidebarContextTarget::Session {
-                session_id,
-                has_wt,
-                is_pinned,
-                is_archived,
-            } => build_session_menu_panel(
-                "ctx-sess",
-                session_id,
-                has_wt,
-                is_pinned,
-                is_archived,
-                weak_app,
-                dismiss,
-            ),
+            SidebarContextTarget::Project(target) => {
+                build_project_menu_panel("ctx-proj", target, weak_app, dismiss)
+            }
+            SidebarContextTarget::Session(target) => {
+                build_session_menu_panel("ctx-sess", target, weak_app, dismiss)
+            }
         };
 
         deferred(
@@ -927,236 +909,177 @@ impl AioApp {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+fn menu_action_handler(
+    weak_app: &WeakEntity<AioApp>,
+    dismiss: &DismissFn,
+    action: impl Fn(&mut AioApp, &mut Window, &mut Context<AioApp>) + 'static,
+) -> impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static {
+    let weak_app = weak_app.clone();
+    let dismiss = dismiss.clone();
+    move |_, window, cx| {
+        dismiss(window, cx);
+        if let Some(app) = weak_app.upgrade() {
+            app.update(cx, |this, cx| action(this, window, cx));
+        }
+    }
+}
+
 fn build_project_menu_panel(
     prefix: &'static str,
-    pid: String,
-    root_path: String,
-    can_move_top: bool,
-    can_move_up: bool,
-    can_move_down: bool,
+    target: ProjectMenuTarget,
     weak_app: WeakEntity<AioApp>,
     dismiss: DismissFn,
 ) -> gpui::Div {
-    let d1 = dismiss.clone();
-    let d_code = dismiss.clone();
-    let d_top = dismiss.clone();
-    let d_up = dismiss.clone();
-    let d_down = dismiss.clone();
-    let d2 = dismiss.clone();
-    let d3 = dismiss.clone();
-    let d4 = dismiss.clone();
-    let d5 = dismiss;
-    let a1 = weak_app.clone();
-    let a_code = weak_app.clone();
-    let a_top = weak_app.clone();
-    let a_up = weak_app.clone();
-    let a_down = weak_app.clone();
-    let a2 = weak_app.clone();
-    let a3 = weak_app.clone();
-    let a4 = weak_app.clone();
-    let a5 = weak_app;
-    let p1 = pid.clone();
-    let p_code = pid.clone();
-    let p_top = pid.clone();
-    let p_up = pid.clone();
-    let p_down = pid.clone();
-    let p2 = pid.clone();
-    let p3 = pid.clone();
-    let p4 = pid.clone();
-    let p5 = pid;
+    let pid = target.project_id;
+    let root_path = target.root_path;
 
     menu_panel()
         .min_w(px(216.0))
         .child(
-            menu_item_row(SharedString::from(format!("{prefix}-new-{p1}")), false)
-                .on_click(move |_, window, cx| {
-                    d1(window, cx);
-                    if let Some(app) = a1.upgrade() {
-                        app.update(cx, |this, cx| {
-                            this.open_new_session_modal(p1.clone(), window, cx);
-                        });
+            menu_item_row(SharedString::from(format!("{prefix}-new-{pid}")), false)
+                .on_click(menu_action_handler(&weak_app, &dismiss, {
+                    let pid = pid.clone();
+                    move |this, window, cx| {
+                        this.open_new_session_modal(pid.clone(), window, cx);
                     }
-                })
+                }))
                 .child(menu_label(IconName::Plus, TEXT_SECONDARY, "新建会话")),
         )
         .child(
-            menu_item_row(SharedString::from(format!("{prefix}-code-{p_code}")), false)
-                .on_click(move |_, window, cx| {
-                    d_code(window, cx);
-                    if let Some(app) = a_code.upgrade() {
-                        app.update(cx, |this, cx| {
-                            this.open_project_in_code(&p_code, window, cx);
-                        });
+            menu_item_row(SharedString::from(format!("{prefix}-code-{pid}")), false)
+                .on_click(menu_action_handler(&weak_app, &dismiss, {
+                    let pid = pid.clone();
+                    move |this, window, cx| {
+                        this.open_project_in_code(&pid, window, cx);
                     }
-                })
+                }))
                 .child(menu_label(IconName::FolderOpen, TEXT_SECONDARY, "打开工作区")),
         )
         .child(menu_divider())
-        .when(can_move_up, |panel| {
+        .when(target.can_move_up, |panel| {
             panel.child(
-                menu_item_row(SharedString::from(format!("{prefix}-up-{p_up}")), false)
-                    .on_click(move |_, window, cx| {
-                        d_up(window, cx);
-                        if let Some(app) = a_up.upgrade() {
-                            app.update(cx, |this, cx| {
-                                this.move_project(p_up.clone(), true, cx);
-                            });
+                menu_item_row(SharedString::from(format!("{prefix}-up-{pid}")), false)
+                    .on_click(menu_action_handler(&weak_app, &dismiss, {
+                        let pid = pid.clone();
+                        move |this, _, cx| {
+                            this.move_project(pid.clone(), true, cx);
                         }
-                    })
+                    }))
                     .child(menu_label(IconName::ArrowUp, TEXT_SECONDARY, "上移")),
             )
         })
-        .when(can_move_down, |panel| {
+        .when(target.can_move_down, |panel| {
             panel.child(
-                menu_item_row(SharedString::from(format!("{prefix}-down-{p_down}")), false)
-                    .on_click(move |_, window, cx| {
-                        d_down(window, cx);
-                        if let Some(app) = a_down.upgrade() {
-                            app.update(cx, |this, cx| {
-                                this.move_project(p_down.clone(), false, cx);
-                            });
+                menu_item_row(SharedString::from(format!("{prefix}-down-{pid}")), false)
+                    .on_click(menu_action_handler(&weak_app, &dismiss, {
+                        let pid = pid.clone();
+                        move |this, _, cx| {
+                            this.move_project(pid.clone(), false, cx);
                         }
-                    })
+                    }))
                     .child(menu_label(IconName::ArrowDown, TEXT_SECONDARY, "下移")),
             )
         })
-        .when(can_move_top, |panel| {
+        .when(target.can_move_top, |panel| {
             panel.child(
-                menu_item_row(SharedString::from(format!("{prefix}-top-{p_top}")), false)
-                    .on_click(move |_, window, cx| {
-                        d_top(window, cx);
-                        if let Some(app) = a_top.upgrade() {
-                            app.update(cx, |this, cx| {
-                                this.move_project_to_top(p_top.clone(), cx);
-                            });
+                menu_item_row(SharedString::from(format!("{prefix}-top-{pid}")), false)
+                    .on_click(menu_action_handler(&weak_app, &dismiss, {
+                        let pid = pid.clone();
+                        move |this, _, cx| {
+                            this.move_project_to_top(pid.clone(), cx);
                         }
-                    })
+                    }))
                     .child(menu_label(IconName::ArrowUp, TEXT_SECONDARY, "移至顶部")),
             )
         })
         .child(
-            menu_item_row(SharedString::from(format!("{prefix}-imp-{p2}")), false)
-                .on_click(move |_, window, cx| {
-                    d2(window, cx);
-                    if let Some(app) = a2.upgrade() {
-                        app.update(cx, |this, cx| {
-                            this.open_import_native_modal(p2.clone(), cx);
-                        });
+            menu_item_row(SharedString::from(format!("{prefix}-imp-{pid}")), false)
+                .on_click(menu_action_handler(&weak_app, &dismiss, {
+                    let pid = pid.clone();
+                    move |this, _, cx| {
+                        this.open_import_native_modal(pid.clone(), cx);
                     }
-                })
+                }))
                 .child(menu_label(IconName::Download, TEXT_SECONDARY, "导入历史对话")),
         )
         .child(
-            menu_item_row(SharedString::from(format!("{prefix}-ren-{p3}")), false)
-                .on_click(move |_, window, cx| {
-                    d3(window, cx);
-                    if let Some(app) = a3.upgrade() {
-                        app.update(cx, |this, cx| {
-                            this.open_rename_project_modal(p3.clone(), window, cx);
-                        });
+            menu_item_row(SharedString::from(format!("{prefix}-ren-{pid}")), false)
+                .on_click(menu_action_handler(&weak_app, &dismiss, {
+                    let pid = pid.clone();
+                    move |this, window, cx| {
+                        this.open_rename_project_modal(pid.clone(), window, cx);
                     }
-                })
+                }))
                 .child(menu_label(IconName::Pencil, TEXT_SECONDARY, "重命名项目")),
         )
         .child(
-            menu_item_row(SharedString::from(format!("{prefix}-copy-{p4}")), false)
-                .on_click(move |_, window, cx| {
-                    d4(window, cx);
-                    if let Some(app) = a4.upgrade() {
-                        app.update(cx, |this, cx| {
-                            this.copy_text_with_feedback(
-                                format!("proj-{p4}"),
-                                root_path.clone(),
-                                Some("已复制项目路径"),
-                                cx,
-                            );
-                        });
+            menu_item_row(SharedString::from(format!("{prefix}-copy-{pid}")), false)
+                .on_click(menu_action_handler(&weak_app, &dismiss, {
+                    let pid = pid.clone();
+                    move |this, _, cx| {
+                        this.copy_text_with_feedback(
+                            format!("proj-{pid}"),
+                            root_path.clone(),
+                            Some("已复制项目路径"),
+                            cx,
+                        );
                     }
-                })
+                }))
                 .child(menu_label(IconName::Copy, TEXT_SECONDARY, "复制目录路径")),
         )
         .child(menu_divider())
         .child(
-            menu_danger_row(SharedString::from(format!("{prefix}-del-{p5}")))
-                .on_click(move |_, window, cx| {
-                    d5(window, cx);
-                    if let Some(app) = a5.upgrade() {
-                        app.update(cx, |this, cx| {
-                            this.open_confirm_delete_project(p5.clone(), cx);
-                        });
-                    }
-                })
+            menu_danger_row(SharedString::from(format!("{prefix}-del-{pid}")))
+                .on_click(menu_action_handler(&weak_app, &dismiss, move |this, _, cx| {
+                    this.open_confirm_delete_project(pid.clone(), cx);
+                }))
                 .child(menu_label(IconName::X, ACCENT_RED, "移除项目")),
         )
 }
 
 fn build_session_menu_panel(
     prefix: &'static str,
-    sid: String,
-    has_wt: bool,
-    is_pinned: bool,
-    is_archived: bool,
+    target: SessionMenuTarget,
     weak_app: WeakEntity<AioApp>,
     dismiss: DismissFn,
 ) -> gpui::Div {
-    let d0 = dismiss.clone();
-    let d1 = dismiss.clone();
-    let d2 = dismiss.clone();
-    let d3 = dismiss.clone();
-    let d4 = dismiss.clone();
-    let d5 = dismiss;
-    let a0 = weak_app.clone();
-    let a1 = weak_app.clone();
-    let a2 = weak_app.clone();
-    let a3 = weak_app.clone();
-    let a4 = weak_app.clone();
-    let a5 = weak_app;
-    let s0 = sid.clone();
-    let s1 = sid.clone();
-    let s2 = sid.clone();
-    let s3 = sid.clone();
-    let s4 = sid.clone();
-    let s5 = sid;
+    let sid = target.session_id;
+    let has_wt = target.has_wt;
+    let is_pinned = target.is_pinned;
+    let is_archived = target.is_archived;
 
     menu_panel()
         .min_w(px(216.0))
         .child(
-            menu_item_row(SharedString::from(format!("{prefix}-code-{s0}")), false)
-                .on_click(move |_, window, cx| {
-                    d0(window, cx);
-                    if let Some(app) = a0.upgrade() {
-                        app.update(cx, |this, cx| {
-                            this.open_session_in_code(&s0, None, window, cx);
-                        });
+            menu_item_row(SharedString::from(format!("{prefix}-code-{sid}")), false)
+                .on_click(menu_action_handler(&weak_app, &dismiss, {
+                    let sid = sid.clone();
+                    move |this, window, cx| {
+                        this.open_session_in_code(&sid, None, window, cx);
                     }
-                })
+                }))
                 .child(menu_label(IconName::FolderOpen, TEXT_SECONDARY, "打开工作区"))
                 .when(has_wt, |d| d.child(badge("Worktree", BadgeTone::Amber))),
         )
         .child(menu_divider())
         .child(
-            menu_item_row(SharedString::from(format!("{prefix}-ren-{s1}")), false)
-                .on_click(move |_, window, cx| {
-                    d1(window, cx);
-                    if let Some(app) = a1.upgrade() {
-                        app.update(cx, |this, cx| {
-                            this.open_rename_session_modal(s1.clone(), window, cx);
-                        });
+            menu_item_row(SharedString::from(format!("{prefix}-ren-{sid}")), false)
+                .on_click(menu_action_handler(&weak_app, &dismiss, {
+                    let sid = sid.clone();
+                    move |this, window, cx| {
+                        this.open_rename_session_modal(sid.clone(), window, cx);
                     }
-                })
+                }))
                 .child(menu_label(IconName::Pencil, TEXT_SECONDARY, "重命名")),
         )
         .child(
-            menu_item_row(SharedString::from(format!("{prefix}-pin-{s2}")), false)
-                .on_click(move |_, window, cx| {
-                    d2(window, cx);
-                    if let Some(app) = a2.upgrade() {
-                        app.update(cx, |this, cx| {
-                            this.toggle_pin_session(s2.clone(), cx);
-                        });
+            menu_item_row(SharedString::from(format!("{prefix}-pin-{sid}")), false)
+                .on_click(menu_action_handler(&weak_app, &dismiss, {
+                    let sid = sid.clone();
+                    move |this, _, cx| {
+                        this.toggle_pin_session(sid.clone(), cx);
                     }
-                })
+                }))
                 .child(menu_label(
                     IconName::Pin,
                     TEXT_SECONDARY,
@@ -1164,15 +1087,13 @@ fn build_session_menu_panel(
                 )),
         )
         .child(
-            menu_item_row(SharedString::from(format!("{prefix}-arch-{s3}")), false)
-                .on_click(move |_, window, cx| {
-                    d3(window, cx);
-                    if let Some(app) = a3.upgrade() {
-                        app.update(cx, |this, cx| {
-                            this.toggle_archive_session(s3.clone(), cx);
-                        });
+            menu_item_row(SharedString::from(format!("{prefix}-arch-{sid}")), false)
+                .on_click(menu_action_handler(&weak_app, &dismiss, {
+                    let sid = sid.clone();
+                    move |this, _, cx| {
+                        this.toggle_archive_session(sid.clone(), cx);
                     }
-                })
+                }))
                 .child(menu_label(
                     if is_archived {
                         IconName::ArchiveRestore
@@ -1184,15 +1105,13 @@ fn build_session_menu_panel(
                 )),
         )
         .child(
-            menu_item_row(SharedString::from(format!("{prefix}-exp-{s4}")), false)
-                .on_click(move |_, window, cx| {
-                    d4(window, cx);
-                    if let Some(app) = a4.upgrade() {
-                        app.update(cx, |this, cx| {
-                            this.export_session(s4.clone(), cx);
-                        });
+            menu_item_row(SharedString::from(format!("{prefix}-exp-{sid}")), false)
+                .on_click(menu_action_handler(&weak_app, &dismiss, {
+                    let sid = sid.clone();
+                    move |this, _, cx| {
+                        this.export_session(sid.clone(), cx);
                     }
-                })
+                }))
                 .child(menu_label(
                     IconName::FileDown,
                     TEXT_SECONDARY,
@@ -1201,15 +1120,10 @@ fn build_session_menu_panel(
         )
         .child(menu_divider())
         .child(
-            menu_danger_row(SharedString::from(format!("{prefix}-del-{s5}")))
-                .on_click(move |_, window, cx| {
-                    d5(window, cx);
-                    if let Some(app) = a5.upgrade() {
-                        app.update(cx, |this, cx| {
-                            this.open_confirm_delete_session(s5.clone(), has_wt, cx);
-                        });
-                    }
-                })
+            menu_danger_row(SharedString::from(format!("{prefix}-del-{sid}")))
+                .on_click(menu_action_handler(&weak_app, &dismiss, move |this, _, cx| {
+                    this.open_confirm_delete_session(sid.clone(), has_wt, cx);
+                }))
                 .child(menu_label(IconName::X, ACCENT_RED, "删除会话")),
         )
 }

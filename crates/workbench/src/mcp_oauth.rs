@@ -7,8 +7,10 @@
 //! vars when Agent sessions connect.
 
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock, Weak};
+use std::time::{Duration, Instant};
 
 use aio_platform::{
     Database, ExecutionEnv, OsSecretStore, no_proxy_matches_host, normalize_no_proxy_list,
@@ -19,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex as AsyncMutex, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 use url::Url;
 
 use crate::agents::ResolvedAgentProxy;
@@ -27,8 +29,14 @@ use crate::agents::ResolvedAgentProxy;
 const OAUTH_INDEX_KV_KEY: &str = "workbench.mcp_oauth_index.v1";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(12);
 const OAUTH_CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
+const CALLBACK_CONN_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CALLBACK_ATTEMPTS: usize = 32;
 const REFRESH_SKEW_SECS: i64 = 60;
 const MAX_CALLBACK_REQUEST_BYTES: usize = 16 * 1024;
+const MAX_OAUTH_JSON_BYTES: usize = 256 * 1024;
+const MAX_MCP_PROBE_BYTES: usize = 2 * 1024 * 1024;
+const ENV_PROXY_CACHE_TTL: Duration = Duration::from_secs(30);
+const MAX_CACHED_HTTP_CLIENTS: usize = 8;
 
 /// Non-secret OAuth session metadata cached in SQLite `app_kv` for instant UI rendering.
 /// Actual secrets (`access_token`, `refresh_token`, `client_secret`) live solely in [`OsSecretStore`].
@@ -36,6 +44,7 @@ const MAX_CALLBACK_REQUEST_BYTES: usize = 16 * 1024;
 pub struct McpOAuthMeta {
     pub canonical_url: String,
     pub server_url: String,
+    #[serde(default)]
     pub resource: String,
     pub token_endpoint: String,
     pub client_id: String,
@@ -45,6 +54,10 @@ pub struct McpOAuthMeta {
     pub expires_at_unix: Option<i64>,
     #[serde(default)]
     pub has_refresh_token: bool,
+    #[serde(default)]
+    pub has_client_secret: bool,
+    #[serde(default)]
+    pub ttl_secs: Option<i64>,
     pub updated_at: String,
 }
 
@@ -55,8 +68,12 @@ impl McpOAuthMeta {
     }
 
     fn needs_refresh(&self) -> bool {
+        let skew = match self.ttl_secs {
+            Some(ttl) if ttl > 0 => REFRESH_SKEW_SECS.min((ttl / 4).max(1)),
+            _ => REFRESH_SKEW_SECS,
+        };
         self.expires_at_unix
-            .is_some_and(|exp| chrono::Utc::now().timestamp().saturating_add(REFRESH_SKEW_SECS) >= exp)
+            .is_some_and(|exp| chrono::Utc::now().timestamp().saturating_add(skew) >= exp)
     }
 }
 
@@ -80,17 +97,119 @@ pub struct McpHttpProbeResult {
     pub status: McpHttpProbeStatus,
 }
 
+/// Typed distinction between expired/revoked OAuth credentials and transient network/proxy
+/// failures so callers never mislabel a 502/DNS outage as "认证已过期".
+#[derive(Debug)]
+pub enum ResolveTokenError {
+    ReauthRequired(String),
+    Transport(String),
+}
+
+impl std::fmt::Display for ResolveTokenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ReauthRequired(msg) | Self::Transport(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for ResolveTokenError {}
+
+#[derive(Debug, Clone)]
+struct CachedSystemProxy {
+    proxy_url: Option<String>,
+    no_proxy: Option<String>,
+    fetched_at: Instant,
+    epoch: u64,
+}
+
+/// Short-TTL cache of system `(proxy_url, no_proxy)` per [`ExecutionEnv`], avoiding repeated
+/// `reg.exe` / `scutil` / `wsl.exe bash -lc` subprocess storms across probes and session connects.
+pub struct EnvProxyCache {
+    entries: RwLock<HashMap<ExecutionEnv, CachedSystemProxy>>,
+    epoch: AtomicU64,
+}
+
+impl Default for EnvProxyCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EnvProxyCache {
+    pub fn new() -> Self {
+        Self {
+            entries: RwLock::new(HashMap::new()),
+            epoch: AtomicU64::new(0),
+        }
+    }
+
+    pub fn invalidate(&self) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        self.entries
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    pub async fn get_or_detect(&self, env: &ExecutionEnv) -> (Option<String>, Option<String>) {
+        let cur_epoch = self.epoch.load(Ordering::Acquire);
+        if let Some(hit) = self
+            .entries
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(env)
+            .filter(|c| c.epoch == cur_epoch && c.fetched_at.elapsed() < ENV_PROXY_CACHE_TTL)
+            .cloned()
+        {
+            return (hit.proxy_url, hit.no_proxy);
+        }
+
+        let (proxy_url, no_proxy) = env.detect_system_proxy_config().await;
+        // Skip caching if settings were invalidated mid-detection, and avoid pinning transient
+        // empty lookups for the full TTL window.
+        if self.epoch.load(Ordering::Acquire) == cur_epoch
+            && (proxy_url.is_some() || no_proxy.is_some())
+        {
+            self.entries
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    env.clone(),
+                    CachedSystemProxy {
+                        proxy_url: proxy_url.clone(),
+                        no_proxy: no_proxy.clone(),
+                        fetched_at: Instant::now(),
+                        epoch: cur_epoch,
+                    },
+                );
+        }
+        (proxy_url, no_proxy)
+    }
+}
+
 /// Manages MCP OAuth credentials, token refresh serialization, browser OAuth login, and HTTP MCP
 /// connectivity probing.
 pub struct McpOAuthManager {
     db: Database,
     secrets: Arc<OsSecretStore>,
+    proxy_cache: Arc<EnvProxyCache>,
     index: RwLock<HashMap<String, McpOAuthMeta>>,
-    refresh_locks: RwLock<HashMap<String, Arc<AsyncMutex<()>>>>,
+    generations: RwLock<HashMap<String, u64>>,
+    refresh_locks: RwLock<HashMap<String, Weak<AsyncMutex<()>>>>,
+    /// Serializes whole-map SQLite `OAUTH_INDEX_KV_KEY` + keyring persistence across concurrent
+    /// logins, refreshes, and logouts (never held across network I/O). Lock order:
+    /// `refresh_lock` -> `persist_lock` -> sync `RwLock`s.
+    persist_lock: AsyncMutex<()>,
+    http_clients: RwLock<HashMap<(Option<String>, String), reqwest::Client>>,
 }
 
 impl McpOAuthManager {
-    pub fn new(db: Database, secrets: Arc<OsSecretStore>) -> Self {
+    pub fn new(
+        db: Database,
+        secrets: Arc<OsSecretStore>,
+        proxy_cache: Arc<EnvProxyCache>,
+    ) -> Self {
         let index: HashMap<String, McpOAuthMeta> = db
             .get_kv(OAUTH_INDEX_KV_KEY)
             .ok()
@@ -100,8 +219,12 @@ impl McpOAuthManager {
         Self {
             db,
             secrets,
+            proxy_cache,
             index: RwLock::new(index),
+            generations: RwLock::new(HashMap::new()),
             refresh_locks: RwLock::new(HashMap::new()),
+            persist_lock: AsyncMutex::new(()),
+            http_clients: RwLock::new(HashMap::new()),
         }
     }
 
@@ -114,6 +237,17 @@ impl McpOAuthManager {
             .cloned()
     }
 
+    /// Cheap read-only existence check avoiding cloning [`McpOAuthMeta`] on every UI frame.
+    pub fn has_token_for_url(&self, server_url: &str) -> bool {
+        let Some(key) = canonical_mcp_url(server_url) else {
+            return false;
+        };
+        self.index
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&key)
+    }
+
     pub fn has_any_tokens(&self) -> bool {
         !self
             .index
@@ -122,43 +256,101 @@ impl McpOAuthManager {
             .is_empty()
     }
 
-    /// Removes stored OAuth tokens and metadata for `server_url`.
-    pub fn logout(&self, server_url: &str) -> Result<()> {
+    /// Removes stored OAuth tokens and metadata for `server_url` off the async executor / UI
+    /// thread, bumping the URL generation under `persist_lock` so any in-flight token refresh
+    /// cannot overwrite SQLite or resurrect keyring secrets.
+    pub async fn logout_async(&self, server_url: &str) -> Result<()> {
         let Some(canonical) = canonical_mcp_url(server_url) else {
             return Ok(());
         };
+        let _persist = self.persist_lock.lock().await;
+        self.bump_generation(&canonical);
+
+        let serialized_opt = {
+            let guard = self.index.read().unwrap_or_else(|e| e.into_inner());
+            if !guard.contains_key(&canonical) {
+                None
+            } else {
+                let mut next = guard.clone();
+                next.remove(&canonical);
+                Some(serde_json::to_string(&next)?)
+            }
+        };
+
+        let secrets = Arc::clone(&self.secrets);
+        let db = self.db.clone();
         let hash = keyring_prefix(&canonical);
-        let _ = self.secrets.forget(&format!("{hash}-at"));
-        let _ = self.secrets.forget(&format!("{hash}-rt"));
-        let _ = self.secrets.forget(&format!("{hash}-cs"));
-        let mut guard = self.index.write().unwrap_or_else(|e| e.into_inner());
-        if guard.remove(&canonical).is_some() {
-            let serialized = serde_json::to_string(&*guard)?;
-            self.db.set_kv(OAUTH_INDEX_KV_KEY, &serialized)?;
-        }
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            if let Some(json) = serialized_opt {
+                db.set_kv(OAUTH_INDEX_KV_KEY, &json)?;
+            }
+            for suffix in ["at", "rt", "cs"] {
+                if let Err(err) = secrets.forget(&format!("{hash}-{suffix}")) {
+                    tracing::warn!(%err, key = %format!("{hash}-{suffix}"), "failed to remove MCP OAuth secret");
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(anyhow::Error::from)??;
+
+        self.index
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&canonical);
+        self.refresh_locks
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&canonical);
         Ok(())
     }
 
     /// Returns a valid OAuth access token for `server_url` if one has been stored via AIO OAuth,
     /// transparently refreshing it via `refresh_token` when expired or near expiry.
-    pub async fn resolve_bearer_token(
+    pub async fn resolve_or_refresh_bearer_token(
         &self,
         env: &ExecutionEnv,
         proxy: &ResolvedAgentProxy,
         server_url: &str,
         force_refresh: bool,
-    ) -> Result<Option<String>> {
+    ) -> std::result::Result<Option<String>, ResolveTokenError> {
         let Some(canonical) = canonical_mcp_url(server_url) else {
             return Ok(None);
         };
-        let lock = self.refresh_lock_for(&canonical);
+        if !self.has_token_for_url(server_url) {
+            return Ok(None);
+        }
+        let http = self
+            .http_client_for(env, proxy)
+            .await
+            .map_err(|e| ResolveTokenError::Transport(e.to_string()))?;
+        self.resolve_bearer_token_with_client(&http, &canonical, server_url, force_refresh)
+            .await
+    }
+
+    async fn resolve_bearer_token_with_client(
+        &self,
+        http: &reqwest::Client,
+        canonical: &str,
+        server_url: &str,
+        force_refresh: bool,
+    ) -> std::result::Result<Option<String>, ResolveTokenError> {
+        let lock = self.refresh_lock_for(canonical);
         let _guard = lock.lock().await;
 
         let Some(meta) = self.meta_for_url(server_url) else {
             return Ok(None);
         };
-        let hash = keyring_prefix(&canonical);
-        let access_token = self.secrets.load(&format!("{hash}-at"))?;
+        let start_gen = self.current_generation(canonical);
+        let hash = keyring_prefix(canonical);
+
+        let secrets_load = Arc::clone(&self.secrets);
+        let at_key = format!("{hash}-at");
+        let access_token = tokio::task::spawn_blocking(move || secrets_load.load(&at_key))
+            .await
+            .map_err(|e| ResolveTokenError::Transport(e.to_string()))?
+            .map_err(|e| ResolveTokenError::Transport(e.to_string()))?;
+
         if !force_refresh
             && !meta.needs_refresh()
             && let Some(token) = access_token.as_ref().filter(|t| !t.trim().is_empty())
@@ -166,7 +358,35 @@ impl McpOAuthManager {
             return Ok(Some(token.as_str().to_owned()));
         }
 
-        let refresh_token = self.secrets.load(&format!("{hash}-rt"))?;
+        if !meta.has_refresh_token {
+            if !force_refresh
+                && !meta.is_expired()
+                && let Some(token) = access_token.filter(|t| !t.trim().is_empty())
+            {
+                return Ok(Some(token.as_str().to_owned()));
+            }
+            return Err(ResolveTokenError::ReauthRequired(
+                "MCP OAuth 凭据已过期且无刷新令牌，请重新进行 OAuth 登录".to_owned(),
+            ));
+        }
+
+        let secrets_rt = Arc::clone(&self.secrets);
+        let rt_key = format!("{hash}-rt");
+        let cs_key = format!("{hash}-cs");
+        let load_cs = meta.has_client_secret;
+        let (refresh_token, client_secret) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let rt = secrets_rt.load(&rt_key)?;
+            let cs = if load_cs {
+                secrets_rt.load(&cs_key)?
+            } else {
+                None
+            };
+            Ok((rt, cs))
+        })
+        .await
+        .map_err(|e| ResolveTokenError::Transport(e.to_string()))?
+        .map_err(|e| ResolveTokenError::Transport(e.to_string()))?;
+
         let Some(refresh_token) = refresh_token.filter(|t| !t.trim().is_empty()) else {
             if !force_refresh
                 && !meta.is_expired()
@@ -174,36 +394,51 @@ impl McpOAuthManager {
             {
                 return Ok(Some(token.as_str().to_owned()));
             }
-            bail!("MCP OAuth 凭据已过期且无刷新令牌，请重新进行 OAuth 登录");
+            return Err(ResolveTokenError::ReauthRequired(
+                "MCP OAuth 刷新令牌缺失，请重新进行 OAuth 登录".to_owned(),
+            ));
         };
 
-        let client_secret = self.secrets.load(&format!("{hash}-cs"))?;
-        let http = build_mcp_http_client(env, proxy).await?;
+        let base_url = Url::parse(server_url)
+            .map_err(|e| ResolveTokenError::Transport(format!("无效 MCP 地址：{e}")))?;
+        validate_oauth_endpoint_url(&meta.token_endpoint, &base_url, None)
+            .map_err(|e| ResolveTokenError::ReauthRequired(e.to_string()))?;
+
         let refreshed = refresh_oauth_token(
-            &http,
+            http,
             &meta,
             refresh_token.as_str(),
             client_secret.as_deref().map(|s| s.as_str()),
         )
         .await?;
 
-        self.persist_tokens(
-            &canonical,
-            McpOAuthMeta {
-                canonical_url: canonical.clone(),
-                server_url: meta.server_url,
-                resource: meta.resource,
-                token_endpoint: meta.token_endpoint,
-                client_id: meta.client_id,
-                scope: refreshed.scope.or(meta.scope),
-                expires_at_unix: refreshed.expires_at_unix,
-                has_refresh_token: refreshed.refresh_token.is_some() || meta.has_refresh_token,
-                updated_at: chrono::Utc::now().to_rfc3339(),
-            },
+        // Refuse to resurrect credentials if the user logged out or re-logged in while refreshing.
+        if self.current_generation(canonical) != start_gen || !self.has_token_for_url(server_url) {
+            return Ok(None);
+        }
+
+        let updated_meta = McpOAuthMeta {
+            canonical_url: canonical.to_owned(),
+            server_url: meta.server_url,
+            resource: meta.resource,
+            token_endpoint: meta.token_endpoint,
+            client_id: meta.client_id,
+            scope: refreshed.scope.or(meta.scope),
+            expires_at_unix: refreshed.expires_at_unix,
+            has_refresh_token: refreshed.refresh_token.is_some() || meta.has_refresh_token,
+            has_client_secret: meta.has_client_secret,
+            ttl_secs: refreshed.ttl_secs.or(meta.ttl_secs),
+            updated_at: chrono::Utc::now().to_rfc3339(),
+        };
+        self.update_refreshed_tokens_async(
+            canonical,
+            start_gen,
+            updated_meta,
             &refreshed.access_token,
             refreshed.refresh_token.as_deref(),
-            None,
-        )?;
+        )
+        .await
+        .map_err(|e| ResolveTokenError::Transport(e.to_string()))?;
         Ok(Some(refreshed.access_token))
     }
 
@@ -216,7 +451,7 @@ impl McpOAuthManager {
         server_url: &str,
         static_headers: &[(String, String)],
     ) -> McpHttpProbeResult {
-        let http = match build_mcp_http_client(env, proxy).await {
+        let http = match self.http_client_for(env, proxy).await {
             Ok(c) => c,
             Err(err) => {
                 return McpHttpProbeResult {
@@ -229,21 +464,31 @@ impl McpOAuthManager {
         let has_static_auth = static_headers
             .iter()
             .any(|(k, _)| k.eq_ignore_ascii_case("authorization"));
-        let has_saved_oauth = self.meta_for_url(server_url).is_some();
+        let canonical = canonical_mcp_url(server_url);
 
         let mut oauth_token: Option<String> = None;
-        if !has_static_auth && has_saved_oauth {
-            match self.resolve_bearer_token(env, proxy, server_url, false).await {
+        if !has_static_auth
+            && let Some(canon) = canonical.as_deref()
+            && self.has_token_for_url(server_url)
+        {
+            match self
+                .resolve_bearer_token_with_client(&http, canon, server_url, false)
+                .await
+            {
                 Ok(tok) => oauth_token = tok,
-                Err(_) => {
+                Err(ResolveTokenError::ReauthRequired(_)) => {
                     return McpHttpProbeResult {
                         url: server_url.to_owned(),
                         status: McpHttpProbeStatus::AuthRequired {
-                            scope: self
-                                .meta_for_url(server_url)
-                                .and_then(|m| m.scope),
-                            has_saved_oauth: true,
+                            scope: self.meta_for_url(server_url).and_then(|m| m.scope),
+                            has_saved_oauth: self.has_token_for_url(server_url),
                         },
+                    };
+                }
+                Err(ResolveTokenError::Transport(msg)) => {
+                    return McpHttpProbeResult {
+                        url: server_url.to_owned(),
+                        status: McpHttpProbeStatus::Error(msg),
                     };
                 }
             }
@@ -266,10 +511,12 @@ impl McpOAuthManager {
                 },
             },
             ProbeOnceOutcome::Unauthorized { scope } => {
-                // Retry once with a forced refresh if we had a saved OAuth token.
-                if !has_static_auth && oauth_token.is_some()
+                // Retry once with a forced refresh if we used a saved OAuth token.
+                if !has_static_auth
+                    && oauth_token.is_some()
+                    && let Some(canon) = canonical.as_deref()
                     && let Ok(Some(refreshed)) = self
-                        .resolve_bearer_token(env, proxy, server_url, true)
+                        .resolve_bearer_token_with_client(&http, canon, server_url, true)
                         .await
                     && let ProbeOnceOutcome::Connected { tool_count } =
                         probe_initialize_once(&http, server_url, static_headers, Some(&refreshed))
@@ -287,7 +534,7 @@ impl McpOAuthManager {
                     url: server_url.to_owned(),
                     status: McpHttpProbeStatus::AuthRequired {
                         scope,
-                        has_saved_oauth,
+                        has_saved_oauth: self.has_token_for_url(server_url),
                     },
                 }
             }
@@ -306,16 +553,22 @@ impl McpOAuthManager {
         env: &ExecutionEnv,
         proxy: &ResolvedAgentProxy,
         server_url: &str,
+        static_headers: &[(String, String)],
         auth_url_tx: oneshot::Sender<String>,
     ) -> Result<McpOAuthMeta> {
         let canonical =
             canonical_mcp_url(server_url).ok_or_else(|| anyhow!("无效的 MCP 服务地址"))?;
-        let http = build_mcp_http_client(env, proxy).await?;
+        let http = self.http_client_for(env, proxy).await?;
+        let non_auth_headers: Vec<(String, String)> = static_headers
+            .iter()
+            .filter(|(k, _)| !k.eq_ignore_ascii_case("authorization"))
+            .cloned()
+            .collect();
 
         // 1. Trigger a lightweight unauthenticated probe to read `WWW-Authenticate` metadata.
-        let challenge = fetch_www_authenticate_challenge(&http, server_url).await;
+        let challenge = fetch_www_authenticate_challenge(&http, server_url, &non_auth_headers).await;
 
-        // 2. Discover Protected Resource Metadata (RFC 9728) & Authorization Server Metadata (RFC 8414).
+        // 2. Discover & strictly validate Protected Resource Metadata (RFC 9728) & AS Metadata (RFC 8414).
         let discovered = discover_oauth_metadata(&http, server_url, challenge.as_ref()).await?;
 
         // 3. Bind local ephemeral loopback callback listener on the host machine (same machine as browser).
@@ -360,14 +613,16 @@ impl McpOAuthManager {
             pairs.append_pair("state", &state);
             pairs.append_pair("code_challenge", &code_challenge);
             pairs.append_pair("code_challenge_method", "S256");
-            if !discovered.resource.is_empty() {
-                pairs.append_pair("resource", &discovered.resource);
+            if let Some(resource) = discovered.resource.as_deref().filter(|r| !r.is_empty()) {
+                pairs.append_pair("resource", resource);
             }
             if let Some(scope) = &requested_scope {
                 pairs.append_pair("scope", scope);
             }
         }
-        let _ = auth_url_tx.send(auth_url.to_string());
+        if auth_url_tx.send(auth_url.to_string()).is_err() {
+            bail!("OAuth 登录已取消");
+        }
 
         // 6. Wait for browser redirect callback on 127.0.0.1:<port>/callback.
         let code = wait_for_oauth_callback(&listener, &state).await?;
@@ -375,38 +630,94 @@ impl McpOAuthManager {
         // 7. Exchange authorization code for access_token (+ optional refresh_token).
         let token_res = exchange_authorization_code(
             &http,
-            &discovered.token_endpoint,
-            &registration.client_id,
-            registration.client_secret.as_deref(),
-            &code,
-            &redirect_uri,
-            &code_verifier,
-            &discovered.resource,
+            &CodeExchangeRequest {
+                token_endpoint: &discovered.token_endpoint,
+                client_id: &registration.client_id,
+                client_secret: registration.client_secret.as_deref(),
+                code: &code,
+                redirect_uri: &redirect_uri,
+                code_verifier: &code_verifier,
+                resource: discovered.resource.as_deref().unwrap_or(""),
+            },
         )
         .await?;
 
         let meta = McpOAuthMeta {
             canonical_url: canonical.clone(),
-            server_url: server_url.trim().to_owned(),
-            resource: discovered.resource,
+            server_url: canonical.clone(),
+            resource: discovered.resource.unwrap_or_default(),
             token_endpoint: discovered.token_endpoint,
             client_id: registration.client_id,
             scope: token_res.scope.or(requested_scope),
             expires_at_unix: token_res.expires_at_unix,
             has_refresh_token: token_res.refresh_token.is_some(),
+            has_client_secret: registration.client_secret.is_some(),
+            ttl_secs: token_res.ttl_secs,
             updated_at: chrono::Utc::now().to_rfc3339(),
         };
-        self.persist_tokens(
+        self.replace_oauth_session_async(
             &canonical,
             meta.clone(),
             &token_res.access_token,
             token_res.refresh_token.as_deref(),
             registration.client_secret.as_deref(),
-        )?;
+        )
+        .await?;
         Ok(meta)
     }
 
-    fn persist_tokens(
+    async fn http_client_for(
+        &self,
+        env: &ExecutionEnv,
+        proxy: &ResolvedAgentProxy,
+    ) -> Result<reqwest::Client> {
+        let (proxy_url, no_proxy_rules) = match proxy {
+            ResolvedAgentProxy::Direct => (None, String::new()),
+            ResolvedAgentProxy::Custom { url, no_proxy } => {
+                (Some(url.clone()), normalize_no_proxy_list(no_proxy))
+            }
+            ResolvedAgentProxy::System => {
+                let (detected_proxy, detected_no_proxy) = self.proxy_cache.get_or_detect(env).await;
+                let norm = if detected_proxy.is_some() {
+                    detected_no_proxy
+                        .as_deref()
+                        .map(normalize_no_proxy_list)
+                        .unwrap_or_else(|| normalize_no_proxy_list(""))
+                } else {
+                    String::new()
+                };
+                (detected_proxy, norm)
+            }
+        };
+
+        let cache_key = (proxy_url.clone(), no_proxy_rules.clone());
+        if let Some(cached) = self
+            .http_clients
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&cache_key)
+            .cloned()
+        {
+            return Ok(cached);
+        }
+
+        // Building a rustls client loads OS native root certificates synchronously; run it on
+        // the blocking pool so Tokio workers are never stalled.
+        let client = tokio::task::spawn_blocking(move || {
+            build_mcp_http_client_sync(proxy_url.as_deref(), &no_proxy_rules)
+        })
+        .await
+        .map_err(anyhow::Error::from)??;
+
+        let mut guard = self.http_clients.write().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_CACHED_HTTP_CLIENTS {
+            guard.clear();
+        }
+        guard.insert(cache_key, client.clone());
+        Ok(client)
+    }
+
+    async fn replace_oauth_session_async(
         &self,
         canonical: &str,
         meta: McpOAuthMeta,
@@ -414,19 +725,117 @@ impl McpOAuthManager {
         refresh_token: Option<&str>,
         client_secret: Option<&str>,
     ) -> Result<()> {
+        let lock = self.refresh_lock_for(canonical);
+        let _guard = lock.lock().await;
+        let _persist = self.persist_lock.lock().await;
+        self.bump_generation(canonical);
+
+        let serialized = {
+            let mut next = self.index.read().unwrap_or_else(|e| e.into_inner()).clone();
+            next.insert(canonical.to_owned(), meta.clone());
+            serde_json::to_string(&next)?
+        };
+        let secrets = Arc::clone(&self.secrets);
+        let db = self.db.clone();
         let hash = keyring_prefix(canonical);
-        self.secrets.save(&format!("{hash}-at"), access_token)?;
-        if let Some(rt) = refresh_token.filter(|s| !s.trim().is_empty()) {
-            self.secrets.save(&format!("{hash}-rt"), rt)?;
-        }
-        if let Some(cs) = client_secret.filter(|s| !s.trim().is_empty()) {
-            self.secrets.save(&format!("{hash}-cs"), cs)?;
-        }
-        let mut guard = self.index.write().unwrap_or_else(|e| e.into_inner());
-        guard.insert(canonical.to_owned(), meta);
-        let serialized = serde_json::to_string(&*guard)?;
-        self.db.set_kv(OAUTH_INDEX_KV_KEY, &serialized)?;
+        let at = access_token.to_owned();
+        let rt = refresh_token
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned);
+        let cs = client_secret
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned);
+
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            secrets.save(&format!("{hash}-at"), &at)?;
+            match rt {
+                Some(v) => secrets.save(&format!("{hash}-rt"), &v)?,
+                None => {
+                    let _ = secrets.forget(&format!("{hash}-rt"));
+                }
+            }
+            match cs {
+                Some(v) => secrets.save(&format!("{hash}-cs"), &v)?,
+                None => {
+                    let _ = secrets.forget(&format!("{hash}-cs"));
+                }
+            }
+            db.set_kv(OAUTH_INDEX_KV_KEY, &serialized)?;
+            Ok(())
+        })
+        .await
+        .map_err(anyhow::Error::from)??;
+
+        self.index
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(canonical.to_owned(), meta);
         Ok(())
+    }
+
+    async fn update_refreshed_tokens_async(
+        &self,
+        canonical: &str,
+        expected_gen: u64,
+        meta: McpOAuthMeta,
+        access_token: &str,
+        rotated_refresh_token: Option<&str>,
+    ) -> Result<()> {
+        let _persist = self.persist_lock.lock().await;
+        if self.current_generation(canonical) != expected_gen {
+            return Ok(());
+        }
+        let serialized = {
+            let mut next = self.index.read().unwrap_or_else(|e| e.into_inner()).clone();
+            if !next.contains_key(canonical) {
+                return Ok(());
+            }
+            next.insert(canonical.to_owned(), meta.clone());
+            serde_json::to_string(&next)?
+        };
+
+        let secrets = Arc::clone(&self.secrets);
+        let db = self.db.clone();
+        let hash = keyring_prefix(canonical);
+        let at = access_token.to_owned();
+        let rt = rotated_refresh_token
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned);
+
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            // Persist rotated refresh token first so a subsequent failure never loses the new
+            // refresh token after the server invalidated the previous one.
+            if let Some(v) = rt {
+                secrets.save(&format!("{hash}-rt"), &v)?;
+            }
+            secrets.save(&format!("{hash}-at"), &at)?;
+            db.set_kv(OAUTH_INDEX_KV_KEY, &serialized)?;
+            Ok(())
+        })
+        .await
+        .map_err(anyhow::Error::from)??;
+
+        self.index
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(canonical.to_owned(), meta);
+        Ok(())
+    }
+
+    fn current_generation(&self, canonical: &str) -> u64 {
+        self.generations
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(canonical)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn bump_generation(&self, canonical: &str) -> u64 {
+        let mut guard = self.generations.write().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.entry(canonical.to_owned()).or_insert(0);
+        *entry = entry.wrapping_add(1);
+        *entry
     }
 
     fn refresh_lock_for(&self, canonical: &str) -> Arc<AsyncMutex<()>> {
@@ -435,34 +844,44 @@ impl McpOAuthManager {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(canonical)
+            .and_then(Weak::upgrade)
         {
-            return Arc::clone(existing);
+            return existing;
         }
         let mut guard = self
             .refresh_locks
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        Arc::clone(
-            guard
-                .entry(canonical.to_owned())
-                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
-        )
+        guard.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = guard.get(canonical).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let fresh = Arc::new(AsyncMutex::new(()));
+        guard.insert(canonical.to_owned(), Arc::downgrade(&fresh));
+        fresh
     }
 }
 
-/// Canonicalizes an HTTP(S) MCP URL into a stable cache/keyring key (lowercase scheme+host,
-/// default port stripped, fragment stripped, trailing slash normalized).
+/// Canonicalizes an HTTP(S) MCP URL into a stable cache/keyring key: rejects embedded userinfo,
+/// strips query strings & fragments (avoiding secret leakage into SQLite), lowercases scheme+host,
+/// strips default ports, and normalizes trailing slashes on the path component only.
 pub fn canonical_mcp_url(raw: &str) -> Option<String> {
     let mut parsed = Url::parse(raw.trim()).ok()?;
     if !matches!(parsed.scheme(), "http" | "https") || !parsed.has_host() {
         return None;
     }
-    parsed.set_fragment(None);
-    let mut out = parsed.to_string();
-    while out.len() > parsed.origin().ascii_serialization().len() + 1 && out.ends_with('/') {
-        out.pop();
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
     }
-    Some(out)
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    let trimmed_path = parsed.path().trim_end_matches('/').to_owned();
+    if trimmed_path.is_empty() {
+        parsed.set_path("/");
+    } else {
+        parsed.set_path(&trimmed_path);
+    }
+    Some(parsed.to_string())
 }
 
 fn keyring_prefix(canonical_url: &str) -> String {
@@ -470,34 +889,87 @@ fn keyring_prefix(canonical_url: &str) -> String {
     format!("mcp-{}", &digest[..32])
 }
 
-async fn build_mcp_http_client(
-    env: &ExecutionEnv,
-    proxy: &ResolvedAgentProxy,
-) -> Result<reqwest::Client> {
+fn is_loopback_or_link_local_host(host: &str) -> bool {
+    let clean = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if clean == "localhost" || clean.ends_with(".localhost") {
+        return true;
+    }
+    if let Ok(ip) = clean.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => {
+                v4.is_loopback() || v4.is_link_local() || v4.is_unspecified()
+            }
+            IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+                    || v6.to_ipv4_mapped().is_some_and(|v4| {
+                        v4.is_loopback() || v4.is_link_local() || v4.is_unspecified()
+                    })
+            }
+        };
+    }
+    false
+}
+
+/// Validates every server-supplied OAuth URL (`resource_metadata`, `authorization_servers`,
+/// `authorization_endpoint`, `token_endpoint`, `registration_endpoint`) against URI-scheme
+/// execution, HTTPS downgrade, userinfo smuggling, SSRF to loopback/link-local, and origin mix-up.
+fn validate_oauth_endpoint_url(
+    raw: &str,
+    base_server: &Url,
+    require_same_origin_with: Option<&Url>,
+) -> Result<Url> {
+    let trimmed = raw.trim();
+    let parsed = Url::parse(trimmed).context("OAuth 端点 URL 格式无效")?;
+    ensure!(
+        matches!(parsed.scheme(), "http" | "https") && parsed.has_host(),
+        "OAuth 端点必须使用 http:// 或 https:// 协议"
+    );
+    ensure!(
+        parsed.username().is_empty() && parsed.password().is_none(),
+        "OAuth 端点不允许包含内嵌凭据"
+    );
+    if base_server.scheme() == "https" {
+        ensure!(
+            parsed.scheme() == "https",
+            "HTTPS MCP 服务不允许降级到明文 HTTP OAuth 端点"
+        );
+    }
+    let base_is_loopback = base_server
+        .host_str()
+        .is_some_and(is_loopback_or_link_local_host);
+    if !base_is_loopback
+        && parsed
+            .host_str()
+            .is_some_and(is_loopback_or_link_local_host)
+    {
+        bail!("拒绝重定向到本机或链路本地地址的 OAuth 端点");
+    }
+    if let Some(expected_origin) = require_same_origin_with {
+        ensure!(
+            parsed.origin() == expected_origin.origin(),
+            "OAuth 端点与授权服务器不同源，已拒绝以防 Mix-Up 攻击"
+        );
+    }
+    Ok(parsed)
+}
+
+fn build_mcp_http_client_sync(proxy_url: Option<&str>, no_proxy_rules: &str) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .timeout(HTTP_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
         .no_proxy();
 
-    let (proxy_url, no_proxy_rules) = match proxy {
-        ResolvedAgentProxy::Direct => (None, String::new()),
-        ResolvedAgentProxy::Custom { url, no_proxy } => {
-            (Some(url.clone()), normalize_no_proxy_list(no_proxy))
-        }
-        ResolvedAgentProxy::System => {
-            let detected_proxy = env.detect_system_proxy().await;
-            let detected_no_proxy = env
-                .detect_system_no_proxy()
-                .await
-                .map(|raw| normalize_no_proxy_list(&raw))
-                .unwrap_or_else(|| normalize_no_proxy_list(""));
-            (detected_proxy, detected_no_proxy)
-        }
-    };
-
     if let Some(proxy_url) = proxy_url
-        && let Ok(parsed_proxy) = Url::parse(&proxy_url)
+        && let Ok(parsed_proxy) = Url::parse(proxy_url)
     {
-        let rules = Arc::new(no_proxy_rules);
+        let rules = Arc::new(no_proxy_rules.to_owned());
         builder = builder.proxy(reqwest::Proxy::custom(move |target_url| {
             let host = target_url.host_str().unwrap_or("");
             if no_proxy_matches_host(&rules, host) {
@@ -509,6 +981,72 @@ async fn build_mcp_http_client(
     }
 
     builder.build().context("初始化 HTTP 客户端失败")
+}
+
+fn apply_mcp_headers(
+    mut req: reqwest::RequestBuilder,
+    static_headers: &[(String, String)],
+    oauth_bearer: Option<&str>,
+    session_id: Option<&str>,
+) -> reqwest::RequestBuilder {
+    req = req
+        .header("Accept", "application/json, text/event-stream")
+        .header("Content-Type", "application/json");
+    for (k, v) in static_headers {
+        req = req.header(k.as_str(), v.as_str());
+    }
+    if let Some(tok) = oauth_bearer {
+        req = req.bearer_auth(tok);
+    }
+    if let Some(sid) = session_id {
+        req = req.header("Mcp-Session-Id", sid);
+    }
+    req
+}
+
+fn mcp_initialize_body() -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": {
+                "name": "all-in-one",
+                "version": env!("CARGO_PKG_VERSION"),
+            }
+        }
+    })
+}
+
+/// Reads an HTTP response body with a strict byte ceiling, and optionally stops as soon as the
+/// first complete JSON-RPC `data:` frame arrives on an open `text/event-stream` response so
+/// Streamable HTTP endpoints never hang until timeout.
+async fn read_response_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    stop_on_first_sse_json: bool,
+) -> Result<String> {
+    let is_sse = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("text/event-stream"));
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await.context("读取 HTTP 响应体失败")? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            bail!("HTTP 响应体超过上限（{max_bytes} 字节）");
+        }
+        buf.extend_from_slice(&chunk);
+        if stop_on_first_sse_json && is_sse {
+            let text = String::from_utf8_lossy(&buf);
+            if parse_jsonrpc_or_sse_payload(&text).is_some() {
+                return Ok(text.into_owned());
+            }
+        }
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -586,34 +1124,18 @@ async fn probe_initialize_once(
     static_headers: &[(String, String)],
     oauth_bearer: Option<&str>,
 ) -> ProbeOnceOutcome {
-    let init_body = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": "2025-03-26",
-            "capabilities": {},
-            "clientInfo": {
-                "name": "all-in-one",
-                "version": env!("CARGO_PKG_VERSION"),
-            }
-        }
-    });
-
-    let mut req = http
-        .post(server_url)
-        .header("Accept", "application/json, text/event-stream")
-        .header("Content-Type", "application/json");
-    for (k, v) in static_headers {
-        req = req.header(k.as_str(), v.as_str());
-    }
-    if let Some(tok) = oauth_bearer {
-        req = req.bearer_auth(tok);
-    }
-
-    let resp = match req.json(&init_body).send().await {
+    let resp = match apply_mcp_headers(
+        http.post(server_url),
+        static_headers,
+        oauth_bearer,
+        None,
+    )
+    .json(&mcp_initialize_body())
+    .send()
+    .await
+    {
         Ok(r) => r,
-        Err(err) => return ProbeOnceOutcome::Error(classify_reqwest_error(&err)),
+        Err(err) => return ProbeOnceOutcome::Error(classify_reqwest_error(err)),
     };
 
     let status = resp.status();
@@ -625,6 +1147,12 @@ async fn probe_initialize_once(
             .and_then(parse_www_authenticate_bearer)
             .and_then(|c| c.scope);
         return ProbeOnceOutcome::Unauthorized { scope };
+    }
+    if status.is_redirection() {
+        return ProbeOnceOutcome::Error(format!(
+            "HTTP {} 重定向（请直接填写最终 MCP 地址或检查是否被 SSO 拦截）",
+            status.as_u16()
+        ));
     }
     if !status.is_success() {
         let code = status.as_u16();
@@ -641,15 +1169,41 @@ async fn probe_initialize_once(
         .get("mcp-session-id")
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    let body = resp.text().await.unwrap_or_default();
-    if let Some(rpc_err) = extract_jsonrpc_error(&body) {
-        return ProbeOnceOutcome::Error(rpc_err);
+    let body = match read_response_bounded(resp, MAX_MCP_PROBE_BYTES, true).await {
+        Ok(b) => b,
+        Err(err) => return ProbeOnceOutcome::Error(err.to_string()),
+    };
+    let Some(payload) = parse_jsonrpc_or_sse_payload(&body) else {
+        return ProbeOnceOutcome::Error(
+            "服务端返回非 MCP JSON-RPC 响应（请检查地址是否为 Streamable HTTP MCP 端点）"
+                .to_owned(),
+        );
+    };
+    if let Some(rpc_err) = payload.get("error").filter(|v| !v.is_null()) {
+        let msg = rpc_err
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("MCP 返回 JSON-RPC 错误");
+        return ProbeOnceOutcome::Error(msg.to_owned());
+    }
+    if payload.get("result").is_none_or(Value::is_null) {
+        return ProbeOnceOutcome::Error("MCP 初始化响应缺少 result 字段".to_owned());
     }
 
-    // Best-effort `notifications/initialized` + `tools/list` so UI can show exact tool count.
-    let tool_count =
-        fetch_tool_count(http, server_url, static_headers, oauth_bearer, session_id.as_deref())
+    // Best-effort `notifications/initialized` + `tools/list`, then close the probe session.
+    let tool_count = fetch_tool_count(
+        http,
+        server_url,
+        static_headers,
+        oauth_bearer,
+        session_id.as_deref(),
+    )
+    .await;
+    if let Some(sid) = session_id.as_deref() {
+        let _ = apply_mcp_headers(http.delete(server_url), static_headers, oauth_bearer, Some(sid))
+            .send()
             .await;
+    }
     ProbeOnceOutcome::Connected { tool_count }
 }
 
@@ -660,28 +1214,12 @@ async fn fetch_tool_count(
     oauth_bearer: Option<&str>,
     session_id: Option<&str>,
 ) -> Option<usize> {
-    let apply_headers = |mut req: reqwest::RequestBuilder| {
-        req = req
-            .header("Accept", "application/json, text/event-stream")
-            .header("Content-Type", "application/json");
-        for (k, v) in static_headers {
-            req = req.header(k.as_str(), v.as_str());
-        }
-        if let Some(tok) = oauth_bearer {
-            req = req.bearer_auth(tok);
-        }
-        if let Some(sid) = session_id {
-            req = req.header("Mcp-Session-Id", sid);
-        }
-        req
-    };
-
-    let _ = apply_headers(http.post(server_url))
+    let _ = apply_mcp_headers(http.post(server_url), static_headers, oauth_bearer, session_id)
         .json(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
         .send()
         .await;
 
-    let resp = apply_headers(http.post(server_url))
+    let resp = apply_mcp_headers(http.post(server_url), static_headers, oauth_bearer, session_id)
         .json(&json!({
             "jsonrpc": "2.0",
             "id": 2,
@@ -694,7 +1232,9 @@ async fn fetch_tool_count(
     if !resp.status().is_success() {
         return None;
     }
-    let body = resp.text().await.ok()?;
+    let body = read_response_bounded(resp, MAX_MCP_PROBE_BYTES, true)
+        .await
+        .ok()?;
     let payload = parse_jsonrpc_or_sse_payload(&body)?;
     payload
         .pointer("/result/tools")
@@ -707,14 +1247,18 @@ fn parse_jsonrpc_or_sse_payload(body: &str) -> Option<Value> {
     if trimmed.is_empty() {
         return None;
     }
-    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+        && val.is_object()
+    {
         return Some(val);
     }
     // Streamable HTTP may reply with `text/event-stream` (`data: {...}\n\n`).
     for line in trimmed.lines() {
         if let Some(data) = line.strip_prefix("data:") {
             let payload = data.trim();
-            if let Ok(val) = serde_json::from_str::<Value>(payload) {
+            if let Ok(val) = serde_json::from_str::<Value>(payload)
+                && val.is_object()
+            {
                 return Some(val);
             }
         }
@@ -722,44 +1266,24 @@ fn parse_jsonrpc_or_sse_payload(body: &str) -> Option<Value> {
     None
 }
 
-fn extract_jsonrpc_error(body: &str) -> Option<String> {
-    let val = parse_jsonrpc_or_sse_payload(body)?;
-    let err = val.get("error").filter(|v| !v.is_null())?;
-    let msg = err
-        .get("message")
-        .and_then(Value::as_str)
-        .unwrap_or("MCP 返回 JSON-RPC 错误");
-    Some(msg.to_owned())
-}
-
-fn classify_reqwest_error(err: &reqwest::Error) -> String {
+fn classify_reqwest_error(err: reqwest::Error) -> String {
     if err.is_timeout() {
         "连接超时".to_owned()
     } else if err.is_connect() {
         "无法连接到 MCP 服务地址".to_owned()
     } else {
-        format!("请求失败：{err}")
+        // Strip full URL so query strings or embedded tokens never enter errors/logs.
+        format!("请求失败：{}", err.without_url())
     }
 }
 
 async fn fetch_www_authenticate_challenge(
     http: &reqwest::Client,
     server_url: &str,
+    non_auth_headers: &[(String, String)],
 ) -> Option<WwwAuthChallenge> {
-    let resp = http
-        .post(server_url)
-        .header("Accept", "application/json, text/event-stream")
-        .header("Content-Type", "application/json")
-        .json(&json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-03-26",
-                "capabilities": {},
-                "clientInfo": { "name": "all-in-one", "version": env!("CARGO_PKG_VERSION") }
-            }
-        }))
+    let resp = apply_mcp_headers(http.post(server_url), non_auth_headers, None, None)
+        .json(&mcp_initialize_body())
         .send()
         .await
         .ok()?;
@@ -770,11 +1294,50 @@ async fn fetch_www_authenticate_challenge(
 }
 
 struct DiscoveredOAuthMetadata {
-    resource: String,
+    resource: Option<String>,
     authorization_endpoint: String,
     token_endpoint: String,
     registration_endpoint: String,
     scopes_supported: Vec<String>,
+}
+
+fn resource_matches_server(advertised_resource: &str, canonical_server: &str) -> bool {
+    let Some(adv_canon) = canonical_mcp_url(advertised_resource) else {
+        return false;
+    };
+    if adv_canon == canonical_server {
+        return true;
+    }
+    // RFC 9728 §3.3 allows the protected resource identifier to be a parent path prefix on the
+    // exact same origin (e.g. `https://api.example.com` for `https://api.example.com/mcp`).
+    let (Ok(adv), Ok(srv)) = (Url::parse(&adv_canon), Url::parse(canonical_server)) else {
+        return false;
+    };
+    if adv.origin() != srv.origin() {
+        return false;
+    }
+    let adv_path = adv.path().trim_end_matches('/');
+    let srv_path = srv.path().trim_end_matches('/');
+    adv_path.is_empty()
+        || srv_path == adv_path
+        || (srv_path.starts_with(adv_path)
+            && srv_path.as_bytes().get(adv_path.len()) == Some(&b'/'))
+}
+
+async fn fetch_json_bounded(http: &reqwest::Client, url: &str) -> Option<Value> {
+    let resp = http
+        .get(url)
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body = read_response_bounded(resp, MAX_OAUTH_JSON_BYTES, false)
+        .await
+        .ok()?;
+    serde_json::from_str::<Value>(&body).ok()
 }
 
 async fn discover_oauth_metadata(
@@ -782,12 +1345,16 @@ async fn discover_oauth_metadata(
     server_url: &str,
     challenge: Option<&WwwAuthChallenge>,
 ) -> Result<DiscoveredOAuthMetadata> {
-    let parsed = Url::parse(server_url.trim()).context("MCP 服务地址格式无效")?;
+    let canonical_server =
+        canonical_mcp_url(server_url).ok_or_else(|| anyhow!("MCP 服务地址格式无效"))?;
+    let parsed = Url::parse(&canonical_server).context("MCP 服务地址格式无效")?;
     let origin = parsed.origin().ascii_serialization();
     let path = parsed.path().trim_end_matches('/');
 
     let mut prm_candidates: Vec<String> = Vec::new();
-    if let Some(rm) = challenge.and_then(|c| c.resource_metadata.as_deref()) {
+    if let Some(rm) = challenge.and_then(|c| c.resource_metadata.as_deref())
+        && validate_oauth_endpoint_url(rm, &parsed, Some(&parsed)).is_ok()
+    {
         prm_candidates.push(rm.to_owned());
     }
     if !path.is_empty() && path != "/" {
@@ -797,20 +1364,26 @@ async fn discover_oauth_metadata(
 
     let mut prm_json: Option<Value> = None;
     for candidate in &prm_candidates {
-        if let Ok(resp) = http.get(candidate).send().await
-            && resp.status().is_success()
-            && let Ok(val) = resp.json::<Value>().await
-        {
+        if let Some(val) = fetch_json_bounded(http, candidate).await {
             prm_json = Some(val);
             break;
         }
     }
 
-    let resource = prm_json
+    let resource = match prm_json
         .as_ref()
         .and_then(|v| v.get("resource").and_then(Value::as_str))
-        .unwrap_or(server_url.trim())
-        .to_owned();
+    {
+        Some(adv) => {
+            ensure!(
+                resource_matches_server(adv, &canonical_server),
+                "OAuth 资源标识 (resource) 与当前 MCP 地址不匹配，已拒绝以防 Mix-Up 攻击"
+            );
+            Some(adv.to_owned())
+        }
+        None => prm_json.as_ref().map(|_| canonical_server.clone()),
+    };
+
     let scopes_supported: Vec<String> = prm_json
         .as_ref()
         .and_then(|v| v.get("scopes_supported").and_then(Value::as_array))
@@ -821,59 +1394,93 @@ async fn discover_oauth_metadata(
                 .collect()
         })
         .unwrap_or_default();
-    let auth_server = prm_json
+
+    let mut auth_servers: Vec<String> = prm_json
         .as_ref()
         .and_then(|v| v.get("authorization_servers").and_then(Value::as_array))
-        .and_then(|arr| arr.first())
-        .and_then(Value::as_str)
-        .unwrap_or(&origin)
-        .trim_end_matches('/')
-        .to_owned();
-
-    let auth_parsed = Url::parse(&auth_server).context("授权服务器地址格式无效")?;
-    let auth_origin = auth_parsed.origin().ascii_serialization();
-    let auth_path = auth_parsed.path().trim_end_matches('/');
-
-    let mut as_candidates = Vec::new();
-    if !auth_path.is_empty() && auth_path != "/" {
-        as_candidates.push(format!(
-            "{auth_origin}/.well-known/oauth-authorization-server{auth_path}"
-        ));
-        as_candidates.push(format!(
-            "{auth_origin}/.well-known/openid-configuration{auth_path}"
-        ));
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().trim_end_matches('/').to_owned())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if auth_servers.is_empty() {
+        auth_servers.push(origin.clone());
     }
-    as_candidates.push(format!("{auth_origin}/.well-known/oauth-authorization-server"));
-    as_candidates.push(format!("{auth_server}/.well-known/openid-configuration"));
 
-    let mut as_json: Option<Value> = None;
-    for candidate in &as_candidates {
-        if let Ok(resp) = http.get(candidate).send().await
-            && resp.status().is_success()
-            && let Ok(val) = resp.json::<Value>().await
-            && val.get("authorization_endpoint").is_some()
-            && val.get("token_endpoint").is_some()
-        {
-            as_json = Some(val);
+    let mut discovered_as: Option<(Url, String, Value)> = None;
+    for auth_server in &auth_servers {
+        let Ok(auth_parsed) = validate_oauth_endpoint_url(auth_server, &parsed, None) else {
+            continue;
+        };
+        let auth_origin = auth_parsed.origin().ascii_serialization();
+        let auth_path = auth_parsed.path().trim_end_matches('/');
+
+        let mut as_candidates = Vec::new();
+        if !auth_path.is_empty() && auth_path != "/" {
+            as_candidates.push(format!(
+                "{auth_origin}/.well-known/oauth-authorization-server{auth_path}"
+            ));
+            as_candidates.push(format!(
+                "{auth_origin}/.well-known/openid-configuration{auth_path}"
+            ));
+        }
+        as_candidates.push(format!("{auth_origin}/.well-known/oauth-authorization-server"));
+        as_candidates.push(format!("{auth_server}/.well-known/openid-configuration"));
+
+        for candidate in &as_candidates {
+            if let Some(val) = fetch_json_bounded(http, candidate).await
+                && val.get("authorization_endpoint").is_some()
+                && val.get("token_endpoint").is_some()
+            {
+                discovered_as = Some((auth_parsed, auth_server.clone(), val));
+                break;
+            }
+        }
+        if discovered_as.is_some() {
             break;
         }
     }
-    let as_meta = as_json.ok_or_else(|| {
-        anyhow!("未能发现该 MCP 的 OAuth 元数据（/.well-known/oauth-authorization-server）")
+
+    let (_auth_parsed, auth_server_str, as_meta) = discovered_as.ok_or_else(|| {
+        anyhow!("未能发现该 MCP 的有效 OAuth 元数据（/.well-known/oauth-authorization-server）")
     })?;
 
-    let authorization_endpoint = as_meta["authorization_endpoint"]
+    // RFC 8414 §3.3: `issuer` MUST match the authorization server identifier used for discovery
+    // (canonicalized so explicit default ports like `:443` match omitted default ports).
+    if let Some(issuer) = as_meta.get("issuer").and_then(Value::as_str) {
+        let issuer_canon = canonical_mcp_url(issuer);
+        let auth_canon = canonical_mcp_url(&auth_server_str);
+        ensure!(
+            issuer_canon.is_some() && issuer_canon == auth_canon,
+            "OAuth 元数据 issuer 与授权服务器不匹配，已拒绝以防 Mix-Up 攻击"
+        );
+    }
+
+    let raw_auth_ep = as_meta["authorization_endpoint"]
         .as_str()
-        .context("OAuth 元数据缺少 authorization_endpoint")?
-        .to_owned();
-    let token_endpoint = as_meta["token_endpoint"]
+        .context("OAuth 元数据缺少 authorization_endpoint")?;
+    let raw_token_ep = as_meta["token_endpoint"]
         .as_str()
-        .context("OAuth 元数据缺少 token_endpoint")?
-        .to_owned();
-    let registration_endpoint = as_meta["registration_endpoint"]
+        .context("OAuth 元数据缺少 token_endpoint")?;
+    let raw_reg_ep = as_meta["registration_endpoint"]
         .as_str()
-        .ok_or_else(|| anyhow!("该 OAuth 服务未开启动态客户端注册（registration_endpoint），请改用静态 Bearer Token 请求头"))?
-        .to_owned();
+        .ok_or_else(|| {
+            anyhow!(
+                "该 OAuth 服务未开启动态客户端注册（registration_endpoint），请改用静态 Bearer Token 请求头"
+            )
+        })?;
+
+    // Real-world OAuth IdPs (e.g. Google `accounts.google.com` + `oauth2.googleapis.com` or
+    // enterprise SSO gateways) routinely serve authorize/token/register on separate hosts, so
+    // enforce scheme, TLS downgrade, userinfo, and SSRF protections without requiring same-origin.
+    let authorization_endpoint =
+        validate_oauth_endpoint_url(raw_auth_ep, &parsed, None)?.to_string();
+    let token_endpoint = validate_oauth_endpoint_url(raw_token_ep, &parsed, None)?.to_string();
+    let registration_endpoint =
+        validate_oauth_endpoint_url(raw_reg_ep, &parsed, None)?.to_string();
 
     Ok(DiscoveredOAuthMetadata {
         resource,
@@ -887,6 +1494,24 @@ async fn discover_oauth_metadata(
 struct DynamicClientRegistration {
     client_id: String,
     client_secret: Option<String>,
+}
+
+fn summarize_oauth_error_body(status_code: u16, body: &str) -> String {
+    if let Ok(val) = serde_json::from_str::<Value>(body) {
+        let code = val.get("error").and_then(Value::as_str).unwrap_or("");
+        let desc = val
+            .get("error_description")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !code.is_empty() && !desc.is_empty() {
+            let short_desc: String = desc.chars().take(120).collect();
+            return format!("HTTP {status_code} ({code}: {short_desc})");
+        }
+        if !code.is_empty() {
+            return format!("HTTP {status_code} ({code})");
+        }
+    }
+    format!("HTTP {status_code}")
 }
 
 async fn register_dynamic_client(
@@ -905,14 +1530,15 @@ async fn register_dynamic_client(
         }))
         .send()
         .await
-        .context("动态注册 OAuth 客户端请求失败")?;
+        .map_err(|err| anyhow!("动态注册 OAuth 客户端请求失败：{}", classify_reqwest_error(err)))?;
     let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
+    let body = read_response_bounded(resp, MAX_OAUTH_JSON_BYTES, false)
+        .await
+        .unwrap_or_default();
     ensure!(
         status.is_success(),
-        "动态注册 OAuth 客户端失败（HTTP {}）：{}",
-        status.as_u16(),
-        body.chars().take(240).collect::<String>()
+        "动态注册 OAuth 客户端失败（{}）",
+        summarize_oauth_error_body(status.as_u16(), &body)
     );
     let val: Value = serde_json::from_str(&body).context("解析 OAuth 客户端注册响应失败")?;
     let client_id = val["client_id"]
@@ -930,84 +1556,160 @@ async fn register_dynamic_client(
     })
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 async fn wait_for_oauth_callback(listener: &TcpListener, expected_state: &str) -> Result<String> {
+    let (result_tx, mut result_rx) = mpsc::channel::<Result<String>>(4);
+    let expected = Arc::new(expected_state.to_owned());
+
     let run = async {
+        let mut attempts = 0usize;
         loop {
-            let (mut stream, _) = listener.accept().await.context("等待 OAuth 回调失败")?;
-            let mut buf = vec![0u8; MAX_CALLBACK_REQUEST_BYTES];
-            let n = stream.read(&mut buf).await.unwrap_or(0);
-            if n == 0 {
-                continue;
+            tokio::select! {
+                maybe_outcome = result_rx.recv() => {
+                    if let Some(outcome) = maybe_outcome {
+                        return outcome;
+                    }
+                }
+                accepted = listener.accept() => {
+                    let (stream, _) = accepted.context("等待 OAuth 回调失败")?;
+                    attempts += 1;
+                    if attempts > MAX_CALLBACK_ATTEMPTS {
+                        bail!("本地 OAuth 回调收到过多无效请求，已中止");
+                    }
+                    let tx = result_tx.clone();
+                    let expected = Arc::clone(&expected);
+                    // Handle each accepted socket concurrently with a short read timeout so idle
+                    // browser pre-connect sockets cannot block the real redirect callback.
+                    tokio::spawn(async move {
+                        if let Some(outcome) = handle_callback_connection(stream, &expected).await {
+                            let _ = tx.send(outcome).await;
+                        }
+                    });
+                }
             }
-            let req_text = String::from_utf8_lossy(&buf[..n]);
-            let Some(request_line) = req_text.lines().next() else {
-                continue;
-            };
-            let target = request_line.split_whitespace().nth(1).unwrap_or("/");
-            let parsed = match Url::parse(&format!("http://127.0.0.1{target}")) {
-                Ok(u) => u,
-                Err(_) => continue,
-            };
-            if parsed.path() != "/callback" {
-                let _ = write_http_response(
-                    &mut stream,
-                    "404 Not Found",
-                    "text/plain; charset=utf-8",
-                    "Not Found",
-                )
-                .await;
-                continue;
-            }
-            let params: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
-            if let Some(err_code) = params.get("error") {
-                let desc = params
-                    .get("error_description")
-                    .map(String::as_str)
-                    .unwrap_or(err_code.as_str());
-                let _ = write_http_response(
-                    &mut stream,
-                    "400 Bad Request",
-                    "text/html; charset=utf-8",
-                    &render_callback_html(false, desc),
-                )
-                .await;
-                bail!("OAuth 授权被拒绝或失败：{desc}");
-            }
-            let state = params.get("state").map(String::as_str).unwrap_or("");
-            if state != expected_state {
-                let _ = write_http_response(
-                    &mut stream,
-                    "400 Bad Request",
-                    "text/html; charset=utf-8",
-                    &render_callback_html(false, "state 校验失败，请返回 All-in-One 重试"),
-                )
-                .await;
-                bail!("OAuth 回调 state 校验失败");
-            }
-            let Some(code) = params.get("code").filter(|c| !c.trim().is_empty()) else {
-                let _ = write_http_response(
-                    &mut stream,
-                    "400 Bad Request",
-                    "text/html; charset=utf-8",
-                    &render_callback_html(false, "回调缺少授权码 (code)"),
-                )
-                .await;
-                bail!("OAuth 回调缺少授权码 (code)");
-            };
-            let _ = write_http_response(
-                &mut stream,
-                "200 OK",
-                "text/html; charset=utf-8",
-                &render_callback_html(true, "授权已完成，可关闭此标签页返回 All-in-One。"),
-            )
-            .await;
-            return Ok(code.clone());
         }
     };
 
     tokio::time::timeout(OAUTH_CALLBACK_TIMEOUT, run)
         .await
         .map_err(|_| anyhow!("等待浏览器 OAuth 回调超时（5 分钟），请重试"))?
+}
+
+async fn handle_callback_connection(
+    mut stream: tokio::net::TcpStream,
+    expected_state: &str,
+) -> Option<Result<String>> {
+    let mut buf = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 2048];
+    let read_res = tokio::time::timeout(CALLBACK_CONN_TIMEOUT, async {
+        loop {
+            let n = stream.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            let remaining = MAX_CALLBACK_REQUEST_BYTES.saturating_sub(buf.len());
+            if remaining == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n.min(remaining)]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        Some(())
+    })
+    .await;
+    if read_res.is_err() || buf.is_empty() {
+        return None;
+    }
+
+    let req_text = String::from_utf8_lossy(&buf);
+    let request_line = req_text.lines().next()?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+    if method != "GET" || !target.starts_with('/') || target.starts_with("//") {
+        let _ = write_http_response(
+            &mut stream,
+            "405 Method Not Allowed",
+            "text/plain; charset=utf-8",
+            "Method Not Allowed",
+        )
+        .await;
+        return None;
+    }
+
+    let parsed = Url::parse(&format!("http://127.0.0.1{target}")).ok()?;
+    if parsed.path() != "/callback" {
+        let _ = write_http_response(
+            &mut stream,
+            "404 Not Found",
+            "text/plain; charset=utf-8",
+            "Not Found",
+        )
+        .await;
+        return None;
+    }
+
+    let params: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+    let state = params.get("state").map(String::as_str).unwrap_or("");
+    // Verify CSRF `state` BEFORE inspecting `error` or `code`; keep listening on stale/stray hits.
+    if !constant_time_eq(state.as_bytes(), expected_state.as_bytes()) {
+        let _ = write_http_response(
+            &mut stream,
+            "400 Bad Request",
+            "text/html; charset=utf-8",
+            &render_callback_html(false, "state 校验失败，请返回 All-in-One 重试"),
+        )
+        .await;
+        return None;
+    }
+
+    if let Some(err_code) = params.get("error") {
+        let desc = params
+            .get("error_description")
+            .map(String::as_str)
+            .unwrap_or(err_code.as_str());
+        let short_desc: String = desc.chars().take(160).collect();
+        let _ = write_http_response(
+            &mut stream,
+            "400 Bad Request",
+            "text/html; charset=utf-8",
+            &render_callback_html(false, &short_desc),
+        )
+        .await;
+        return Some(Err(anyhow!("OAuth 授权被拒绝或失败：{short_desc}")));
+    }
+
+    let Some(code) = params.get("code").filter(|c| !c.trim().is_empty()) else {
+        let _ = write_http_response(
+            &mut stream,
+            "400 Bad Request",
+            "text/html; charset=utf-8",
+            &render_callback_html(false, "回调缺少授权码 (code)"),
+        )
+        .await;
+        return Some(Err(anyhow!("OAuth 回调缺少授权码 (code)")));
+    };
+
+    let _ = write_http_response(
+        &mut stream,
+        "200 OK",
+        "text/html; charset=utf-8",
+        &render_callback_html(true, "授权已完成，可关闭此标签页返回 All-in-One。"),
+    )
+    .await;
+    Some(Ok(code.clone()))
 }
 
 async fn write_http_response(
@@ -1017,7 +1719,14 @@ async fn write_http_response(
     body: &str,
 ) -> Result<()> {
     let resp = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\n\
+         Content-Type: {content_type}\r\n\
+         Content-Length: {}\r\n\
+         Cache-Control: no-store\r\n\
+         Referrer-Policy: no-referrer\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\n\
+         Connection: close\r\n\r\n{body}",
         body.len()
     );
     stream.write_all(resp.as_bytes()).await?;
@@ -1029,7 +1738,9 @@ fn render_callback_html(ok: bool, detail: &str) -> String {
     let escaped = detail
         .replace('&', "&amp;")
         .replace('<', "&lt;")
-        .replace('>', "&gt;");
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;");
     let (title, accent) = if ok {
         ("MCP OAuth 授权成功", "#22c55e")
     } else {
@@ -1051,33 +1762,39 @@ struct TokenExchangeResponse {
     refresh_token: Option<String>,
     scope: Option<String>,
     expires_at_unix: Option<i64>,
+    ttl_secs: Option<i64>,
 }
 
-#[allow(clippy::too_many_arguments)]
+struct CodeExchangeRequest<'a> {
+    token_endpoint: &'a str,
+    client_id: &'a str,
+    client_secret: Option<&'a str>,
+    code: &'a str,
+    redirect_uri: &'a str,
+    code_verifier: &'a str,
+    resource: &'a str,
+}
+
 async fn exchange_authorization_code(
     http: &reqwest::Client,
-    token_endpoint: &str,
-    client_id: &str,
-    client_secret: Option<&str>,
-    code: &str,
-    redirect_uri: &str,
-    code_verifier: &str,
-    resource: &str,
+    req: &CodeExchangeRequest<'_>,
 ) -> Result<TokenExchangeResponse> {
     let mut form = vec![
         ("grant_type", "authorization_code"),
-        ("code", code),
-        ("redirect_uri", redirect_uri),
-        ("client_id", client_id),
-        ("code_verifier", code_verifier),
+        ("code", req.code),
+        ("redirect_uri", req.redirect_uri),
+        ("client_id", req.client_id),
+        ("code_verifier", req.code_verifier),
     ];
-    if !resource.is_empty() {
-        form.push(("resource", resource));
+    if !req.resource.is_empty() {
+        form.push(("resource", req.resource));
     }
-    if let Some(secret) = client_secret {
+    if let Some(secret) = req.client_secret {
         form.push(("client_secret", secret));
     }
-    post_token_endpoint(http, token_endpoint, &form).await
+    post_token_endpoint(http, req.token_endpoint, &form)
+        .await
+        .map_err(|e| anyhow!("{e}"))
 }
 
 async fn refresh_oauth_token(
@@ -1085,7 +1802,7 @@ async fn refresh_oauth_token(
     meta: &McpOAuthMeta,
     refresh_token: &str,
     client_secret: Option<&str>,
-) -> Result<TokenExchangeResponse> {
+) -> std::result::Result<TokenExchangeResponse, ResolveTokenError> {
     let mut form = vec![
         ("grant_type", "refresh_token"),
         ("refresh_token", refresh_token),
@@ -1100,50 +1817,83 @@ async fn refresh_oauth_token(
     post_token_endpoint(http, &meta.token_endpoint, &form).await
 }
 
+fn parse_expires_in_secs(val: &Value) -> Option<i64> {
+    if let Some(i) = val.as_i64() {
+        return Some(i);
+    }
+    if let Some(u) = val.as_u64() {
+        return i64::try_from(u).ok();
+    }
+    val.as_f64()
+        .filter(|f| f.is_finite() && *f >= 0.0 && *f <= (i64::MAX as f64))
+        .map(|f| f as i64)
+}
+
 async fn post_token_endpoint(
     http: &reqwest::Client,
     token_endpoint: &str,
     form: &[(&str, &str)],
-) -> Result<TokenExchangeResponse> {
+) -> std::result::Result<TokenExchangeResponse, ResolveTokenError> {
+    let request_started = chrono::Utc::now().timestamp();
     let resp = http
         .post(token_endpoint)
         .header("Accept", "application/json")
         .form(form)
         .send()
         .await
-        .context("请求 OAuth token_endpoint 失败")?;
+        .map_err(|err| {
+            ResolveTokenError::Transport(format!(
+                "请求 OAuth token_endpoint 失败：{}",
+                classify_reqwest_error(err)
+            ))
+        })?;
     let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
-    ensure!(
-        status.is_success(),
-        "获取 OAuth 令牌失败（HTTP {}）：{}",
-        status.as_u16(),
-        body.chars().take(240).collect::<String>()
-    );
-    let val: Value = serde_json::from_str(&body).context("解析 OAuth 令牌响应失败")?;
+    let body = read_response_bounded(resp, MAX_OAUTH_JSON_BYTES, false)
+        .await
+        .unwrap_or_default();
+    if !status.is_success() {
+        let summary = summarize_oauth_error_body(status.as_u16(), &body);
+        let msg = format!("获取 OAuth 令牌失败（{summary}）");
+        return if matches!(status.as_u16(), 400 | 401 | 403) {
+            Err(ResolveTokenError::ReauthRequired(msg))
+        } else {
+            Err(ResolveTokenError::Transport(msg))
+        };
+    }
+    let val: Value = serde_json::from_str(&body)
+        .map_err(|_| ResolveTokenError::Transport("解析 OAuth 令牌响应失败".to_owned()))?;
     let access_token = val["access_token"]
         .as_str()
-        .filter(|s| !s.trim().is_empty())
-        .context("OAuth 令牌响应缺少 access_token")?
+        .filter(|s| {
+            !s.is_empty() && !s.chars().any(|c| c.is_control() || c.is_whitespace())
+        })
+        .ok_or_else(|| {
+            ResolveTokenError::Transport("OAuth 令牌响应缺少有效 access_token".to_owned())
+        })?
         .to_owned();
     let refresh_token = val["refresh_token"]
         .as_str()
-        .filter(|s| !s.trim().is_empty())
+        .filter(|s| !s.trim().is_empty() && !s.chars().any(char::is_control))
         .map(str::to_owned);
     let scope = val["scope"]
         .as_str()
         .filter(|s| !s.trim().is_empty())
         .map(str::to_owned);
-    let expires_at_unix = val["expires_in"]
-        .as_i64()
-        .filter(|&secs| secs > 0)
-        .map(|secs| chrono::Utc::now().timestamp().saturating_add(secs));
+    let ttl_secs = val.get("expires_in").and_then(parse_expires_in_secs);
+    let expires_at_unix = ttl_secs.map(|secs| {
+        if secs <= 0 {
+            request_started
+        } else {
+            request_started.saturating_add(secs)
+        }
+    });
 
     Ok(TokenExchangeResponse {
         access_token,
         refresh_token,
         scope,
         expires_at_unix,
+        ttl_secs,
     })
 }
 
@@ -1276,26 +2026,85 @@ mod tests {
 
     #[test]
     fn parses_www_authenticate_bearer_header_with_metadata_and_scope() {
-        let header = r#"Bearer resource_metadata="http://workhub-mcp-http.cloud-domain-prod.workhub.ruijianai-inc.com/.well-known/oauth-protected-resource/mcp", scope="workhub:app:read""#;
+        let header = r#"Bearer resource_metadata="https://mcp-http.prod.corp.example.com/.well-known/oauth-protected-resource/mcp", scope="corp:app:read""#;
         let parsed = parse_www_authenticate_bearer(header).expect("parsed");
         assert_eq!(
             parsed.resource_metadata.as_deref(),
-            Some("http://workhub-mcp-http.cloud-domain-prod.workhub.ruijianai-inc.com/.well-known/oauth-protected-resource/mcp")
+            Some("https://mcp-http.prod.corp.example.com/.well-known/oauth-protected-resource/mcp")
         );
-        assert_eq!(parsed.scope.as_deref(), Some("workhub:app:read"));
+        assert_eq!(parsed.scope.as_deref(), Some("corp:app:read"));
     }
 
     #[test]
-    fn canonicalizes_mcp_urls_consistently() {
+    fn canonicalizes_mcp_urls_stripping_queries_and_rejecting_userinfo() {
         assert_eq!(
             canonical_mcp_url("HTTP://Example.COM:80/mcp/"),
             Some("http://example.com/mcp".to_owned())
         );
         assert_eq!(
-            canonical_mcp_url("https://example.com:443/mcp#frag"),
+            canonical_mcp_url("https://example.com:443/mcp/?token=secret#frag"),
             Some("https://example.com/mcp".to_owned())
         );
+        assert_eq!(
+            canonical_mcp_url("https://user:pass@example.com/mcp"),
+            None
+        );
         assert_eq!(canonical_mcp_url("ftp://example.com/mcp"), None);
+    }
+
+    #[test]
+    fn validates_oauth_endpoints_against_uri_schemes_downgrade_ssrf_and_mixup() {
+        let https_srv = Url::parse("https://mcp.corp.example.com/mcp").unwrap();
+        let auth_as = Url::parse("https://auth.corp.example.com").unwrap();
+
+        // Valid HTTPS endpoint sharing AS origin passes.
+        assert!(
+            validate_oauth_endpoint_url(
+                "https://auth.corp.example.com/oauth2/authorize",
+                &https_srv,
+                Some(&auth_as)
+            )
+            .is_ok()
+        );
+        // Arbitrary OS schemes rejected.
+        assert!(validate_oauth_endpoint_url("file:///etc/passwd", &https_srv, None).is_err());
+        assert!(validate_oauth_endpoint_url("javascript:alert(1)", &https_srv, None).is_err());
+        assert!(validate_oauth_endpoint_url("ms-msdt:id", &https_srv, None).is_err());
+        // HTTPS -> HTTP downgrade rejected.
+        assert!(
+            validate_oauth_endpoint_url("http://auth.corp.example.com/token", &https_srv, None)
+                .is_err()
+        );
+        // Loopback / cloud metadata SSRF rejected for non-loopback MCP server.
+        assert!(
+            validate_oauth_endpoint_url("https://127.0.0.1:9000/token", &https_srv, None).is_err()
+        );
+        assert!(
+            validate_oauth_endpoint_url("https://169.254.169.254/latest", &https_srv, None)
+                .is_err()
+        );
+        // Cross-origin token endpoint (mix-up) rejected.
+        assert!(
+            validate_oauth_endpoint_url(
+                "https://evil.example.net/oauth2/token",
+                &https_srv,
+                Some(&auth_as)
+            )
+            .is_err()
+        );
+        // Resource mix-up validation.
+        assert!(resource_matches_server(
+            "https://mcp.corp.example.com/mcp",
+            "https://mcp.corp.example.com/mcp"
+        ));
+        assert!(resource_matches_server(
+            "https://mcp.corp.example.com",
+            "https://mcp.corp.example.com/mcp"
+        ));
+        assert!(!resource_matches_server(
+            "https://other.corp.example.com/mcp",
+            "https://mcp.corp.example.com/mcp"
+        ));
     }
 
     #[test]
@@ -1306,44 +2115,169 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn oauth_manager_persists_secrets_outside_sqlite_and_cleans_up_on_logout() {
+    async fn oauth_manager_isolates_secrets_clears_stale_on_relogin_and_cleans_up_on_logout() {
         let db = Database::open_in_memory().expect("db");
         let secrets = Arc::new(OsSecretStore::in_memory());
-        let mgr = McpOAuthManager::new(db.clone(), secrets.clone());
-        let url = "http://workhub.internal/mcp";
+        let mgr = McpOAuthManager::new(db.clone(), secrets.clone(), Arc::new(EnvProxyCache::new()));
+        let url = "http://mcp.corp.example.com/mcp";
         let canonical = canonical_mcp_url(url).unwrap();
         let meta = McpOAuthMeta {
             canonical_url: canonical.clone(),
-            server_url: url.to_owned(),
-            resource: url.to_owned(),
-            token_endpoint: "http://workhub.internal/oauth2/token".to_owned(),
+            server_url: canonical.clone(),
+            resource: canonical.clone(),
+            token_endpoint: "http://mcp.corp.example.com/oauth2/token".to_owned(),
             client_id: "cid-1".to_owned(),
-            scope: Some("workhub:app:read".to_owned()),
+            scope: Some("corp:app:read".to_owned()),
             expires_at_unix: Some(chrono::Utc::now().timestamp() + 3600),
             has_refresh_token: true,
+            has_client_secret: true,
+            ttl_secs: Some(3600),
             updated_at: chrono::Utc::now().to_rfc3339(),
         };
-        mgr.persist_tokens(&canonical, meta, "secret-access-tok", Some("secret-refresh-tok"), None)
-            .expect("persist");
+        mgr.replace_oauth_session_async(
+            &canonical,
+            meta.clone(),
+            "secret-access-tok",
+            Some("secret-refresh-tok"),
+            Some("secret-client-sec"),
+        )
+        .await
+        .expect("persist");
 
-        // SQLite KV stores metadata only, never access or refresh tokens.
+        // SQLite KV stores metadata only, never access/refresh/client secrets.
         let kv_raw = db.get_kv(OAUTH_INDEX_KV_KEY).unwrap().unwrap();
         assert!(!kv_raw.contains("secret-access-tok"));
         assert!(!kv_raw.contains("secret-refresh-tok"));
+        assert!(!kv_raw.contains("secret-client-sec"));
 
         let resolved = mgr
-            .resolve_bearer_token(&ExecutionEnv::Local, &ResolvedAgentProxy::Direct, url, false)
+            .resolve_or_refresh_bearer_token(
+                &ExecutionEnv::Local,
+                &ResolvedAgentProxy::Direct,
+                url,
+                false,
+            )
             .await
             .expect("resolve");
         assert_eq!(resolved.as_deref(), Some("secret-access-tok"));
 
-        mgr.logout(url).expect("logout");
-        assert!(mgr.meta_for_url(url).is_none());
+        // Re-login without refresh_token or client_secret MUST forget stale secrets in keyring.
+        let meta2 = McpOAuthMeta {
+            has_refresh_token: false,
+            has_client_secret: false,
+            client_id: "cid-2".to_owned(),
+            ..meta
+        };
+        mgr.replace_oauth_session_async(&canonical, meta2, "secret-access-tok-2", None, None)
+            .await
+            .expect("relogin");
+        let hash = keyring_prefix(&canonical);
+        assert!(secrets.load(&format!("{hash}-rt")).unwrap().is_none());
+        assert!(secrets.load(&format!("{hash}-cs")).unwrap().is_none());
+
+        mgr.logout_async(url).await.expect("logout");
+        assert!(!mgr.has_token_for_url(url));
         assert_eq!(
-            mgr.resolve_bearer_token(&ExecutionEnv::Local, &ResolvedAgentProxy::Direct, url, false)
-                .await
-                .unwrap(),
+            mgr.resolve_or_refresh_bearer_token(
+                &ExecutionEnv::Local,
+                &ResolvedAgentProxy::Direct,
+                url,
+                false,
+            )
+            .await
+            .unwrap(),
             None
+        );
+    }
+
+    #[test]
+    fn builds_http_client_for_socks5_and_http_proxies() {
+        assert!(
+            build_mcp_http_client_sync(Some("http://127.0.0.1:7897"), "localhost,127.0.0.1,::1")
+                .is_ok()
+        );
+        assert!(
+            build_mcp_http_client_sync(Some("socks5://127.0.0.1:7897"), "localhost,127.0.0.1,::1")
+                .is_ok()
+        );
+        assert!(
+            build_mcp_http_client_sync(Some("socks5h://127.0.0.1:7897"), "localhost,127.0.0.1,::1")
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_oauth_saves_and_logout_never_lose_updates_or_resurrect() {
+        let db = Database::open_in_memory().unwrap();
+        let secrets = Arc::new(OsSecretStore::in_memory());
+        let proxy_cache = Arc::new(EnvProxyCache::new());
+        let mgr = Arc::new(McpOAuthManager::new(
+            db.clone(),
+            Arc::clone(&secrets),
+            Arc::clone(&proxy_cache),
+        ));
+
+        let url_a = "https://mcp-a.corp.example.com/mcp";
+        let url_b = "https://mcp-b.corp.example.com/mcp";
+        let canon_a = canonical_mcp_url(url_a).unwrap();
+        let canon_b = canonical_mcp_url(url_b).unwrap();
+
+        let make_meta = |canon: &str, cid: &str| McpOAuthMeta {
+            canonical_url: canon.to_owned(),
+            server_url: canon.to_owned(),
+            resource: canon.to_owned(),
+            token_endpoint: "https://oauth.corp.example.com/token".to_owned(),
+            client_id: cid.to_owned(),
+            scope: Some("read".to_owned()),
+            expires_at_unix: Some(chrono::Utc::now().timestamp() + 3600),
+            has_refresh_token: true,
+            has_client_secret: false,
+            ttl_secs: Some(3600),
+            updated_at: chrono::Utc::now().to_rfc3339(),
+        };
+
+        // 1. Concurrent logins for two distinct servers must BOTH persist into SQLite KV.
+        let (ra, rb) = tokio::join!(
+            mgr.replace_oauth_session_async(&canon_a, make_meta(&canon_a, "cid-a"), "at-a", Some("rt-a"), None),
+            mgr.replace_oauth_session_async(&canon_b, make_meta(&canon_b, "cid-b"), "at-b", Some("rt-b"), None),
+        );
+        ra.unwrap();
+        rb.unwrap();
+
+        let reloaded = McpOAuthManager::new(db.clone(), Arc::clone(&secrets), Arc::clone(&proxy_cache));
+        assert!(reloaded.has_token_for_url(url_a));
+        assert!(reloaded.has_token_for_url(url_b));
+
+        // 2. Capture generation before logout, then verify stale refresh write cannot resurrect A.
+        let stale_gen = mgr.current_generation(&canon_a);
+        mgr.logout_async(url_a).await.unwrap();
+        mgr.update_refreshed_tokens_async(
+            &canon_a,
+            stale_gen,
+            make_meta(&canon_a, "cid-a"),
+            "resurrected-at",
+            Some("resurrected-rt"),
+        )
+        .await
+        .unwrap();
+
+        let reloaded_after = McpOAuthManager::new(db, Arc::clone(&secrets), proxy_cache);
+        assert!(!reloaded_after.has_token_for_url(url_a));
+        assert!(reloaded_after.has_token_for_url(url_b));
+        let hash_a = keyring_prefix(&canon_a);
+        assert!(secrets.load(&format!("{hash_a}-at")).unwrap().is_none());
+        assert!(secrets.load(&format!("{hash_a}-rt")).unwrap().is_none());
+
+        // 3. Multi-host IdP endpoints (e.g. separate accounts / oauth2 hosts) are accepted while
+        //    downgrades and non-HTTP(S) schemes remain blocked.
+        let mcp_url = Url::parse("https://mcp.corp.example.com/mcp").unwrap();
+        assert!(
+            validate_oauth_endpoint_url("https://oauth2.idp.example.com/token", &mcp_url, None)
+                .is_ok()
+        );
+        assert!(
+            validate_oauth_endpoint_url("http://oauth2.idp.example.com/token", &mcp_url, None)
+                .is_err()
         );
     }
 }

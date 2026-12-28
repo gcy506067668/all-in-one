@@ -87,6 +87,7 @@ enum PendingDelete {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum McpProbeUiState {
     Probing,
+    UntrustedProject,
     Ready {
         tool_count: Option<usize>,
         uses_oauth: bool,
@@ -95,6 +96,14 @@ enum McpProbeUiState {
         has_saved_oauth: bool,
     },
     Error(String),
+}
+
+struct InFlightOAuth {
+    id: u64,
+    env: ExecutionEnv,
+    scope: ExtensionScope,
+    name: String,
+    abort_handle: tokio::task::AbortHandle,
 }
 
 pub struct ExtensionsEditorState {
@@ -111,7 +120,10 @@ pub struct ExtensionsEditorState {
     pending_delete: Option<PendingDelete>,
     mcp_probes: HashMap<String, McpProbeUiState>,
     mcp_probe_seq: u64,
-    oauth_in_flight: Option<String>,
+    mcp_entry_seq_counter: u64,
+    mcp_entry_probe_seq: HashMap<String, u64>,
+    oauth_flow_seq: u64,
+    oauth_in_flight: Option<InFlightOAuth>,
 
     // MCP form inputs
     mcp_name_input: Entity<InputState>,
@@ -146,6 +158,9 @@ impl ExtensionsEditorState {
             pending_delete: None,
             mcp_probes: HashMap::new(),
             mcp_probe_seq: 0,
+            mcp_entry_seq_counter: 0,
+            mcp_entry_probe_seq: HashMap::new(),
+            oauth_flow_seq: 0,
             oauth_in_flight: None,
             mcp_name_input: cx.new(|cx| InputState::new(window, cx).placeholder("例如 github")),
             mcp_command_input: cx.new(|cx| InputState::new(window, cx).placeholder("例如 npx / uvx")),
@@ -242,10 +257,13 @@ impl AioApp {
         }
         if env_changed || scope_changed {
             self.extensions.snapshot = ExtensionsSnapshot::default();
+            self.extensions.mcp_probes.clear();
+            self.extensions.mcp_entry_probe_seq.clear();
+            self.extensions.mcp_probe_seq = self.extensions.mcp_probe_seq.wrapping_add(1);
         }
         self.extensions.error = None;
         self.extensions.pending_delete = None;
-        self.refresh_extensions_snapshot(cx);
+        self.refresh_extensions_snapshot(true, cx);
     }
 
     fn select_extensions_env(&mut self, env: ExecutionEnv, cx: &mut Context<Self>) {
@@ -256,11 +274,12 @@ impl AioApp {
         self.extensions.scope = ExtensionScope::Global;
         self.extensions.snapshot = ExtensionsSnapshot::default();
         self.extensions.mcp_probes.clear();
+        self.extensions.mcp_entry_probe_seq.clear();
         self.extensions.mcp_probe_seq = self.extensions.mcp_probe_seq.wrapping_add(1);
         self.extensions.editor = None;
         self.extensions.pending_delete = None;
         self.extensions.error = None;
-        self.refresh_extensions_snapshot(cx);
+        self.refresh_extensions_snapshot(true, cx);
     }
 
     fn select_extensions_scope(&mut self, scope: ExtensionScope, cx: &mut Context<Self>) {
@@ -270,14 +289,15 @@ impl AioApp {
         self.extensions.scope = scope;
         self.extensions.snapshot = ExtensionsSnapshot::default();
         self.extensions.mcp_probes.clear();
+        self.extensions.mcp_entry_probe_seq.clear();
         self.extensions.mcp_probe_seq = self.extensions.mcp_probe_seq.wrapping_add(1);
         self.extensions.editor = None;
         self.extensions.pending_delete = None;
         self.extensions.error = None;
-        self.refresh_extensions_snapshot(cx);
+        self.refresh_extensions_snapshot(true, cx);
     }
 
-    fn refresh_extensions_snapshot(&mut self, cx: &mut Context<Self>) {
+    fn refresh_extensions_snapshot(&mut self, reprobe_http_mcps: bool, cx: &mut Context<Self>) {
         self.extensions.load_seq = self.extensions.load_seq.wrapping_add(1);
         let seq = self.extensions.load_seq;
         self.extensions.loading = true;
@@ -298,7 +318,9 @@ impl AioApp {
                 match result {
                     Ok(snap) => {
                         app.extensions.snapshot = snap;
-                        app.probe_visible_http_mcps(cx);
+                        if reprobe_http_mcps {
+                            app.probe_visible_http_mcps(cx);
+                        }
                     }
                     Err(err) => {
                         app.extensions.error = Some(format!("读取配置失败：{err}"));
@@ -313,8 +335,17 @@ impl AioApp {
 
     fn probe_visible_http_mcps(&mut self, cx: &mut Context<Self>) {
         self.extensions.mcp_probe_seq = self.extensions.mcp_probe_seq.wrapping_add(1);
-        let seq = self.extensions.mcp_probe_seq;
+        let scope_seq = self.extensions.mcp_probe_seq;
         self.extensions.mcp_probes.clear();
+        self.extensions.mcp_entry_probe_seq.clear();
+
+        // Never fire zero-click outbound probes against repositories the user has not yet trusted.
+        let is_untrusted_project = match &self.extensions.scope {
+            ExtensionScope::Project { project_id, .. } => {
+                !self.service.is_project_mcp_trusted(project_id)
+            }
+            ExtensionScope::Global => false,
+        };
 
         struct ProbeTarget {
             name: String,
@@ -337,30 +368,59 @@ impl AioApp {
             })
             .collect();
 
+        if is_untrusted_project {
+            for target in targets {
+                self.extensions
+                    .mcp_probes
+                    .insert(target.name, McpProbeUiState::UntrustedProject);
+            }
+            return;
+        }
+
         for target in targets {
+            let entry_seq = self.next_mcp_entry_probe_seq(&target.name);
             self.extensions
                 .mcp_probes
                 .insert(target.name.clone(), McpProbeUiState::Probing);
-            self.spawn_single_http_mcp_probe(seq, target.name, target.url, target.headers, cx);
+            self.spawn_single_http_mcp_probe(
+                scope_seq,
+                entry_seq,
+                target.name,
+                target.url,
+                target.headers,
+                cx,
+            );
         }
+    }
+
+    fn next_mcp_entry_probe_seq(&mut self, name: &str) -> u64 {
+        self.extensions.mcp_entry_seq_counter =
+            self.extensions.mcp_entry_seq_counter.wrapping_add(1);
+        let entry_seq = self.extensions.mcp_entry_seq_counter;
+        self.extensions
+            .mcp_entry_probe_seq
+            .insert(name.to_owned(), entry_seq);
+        entry_seq
     }
 
     fn probe_single_http_mcp(&mut self, entry: McpServerEntry, cx: &mut Context<Self>) {
         let McpTransport::Http { url, headers } = entry.transport else {
             return;
         };
-        let seq = self.extensions.mcp_probe_seq;
+        let scope_seq = self.extensions.mcp_probe_seq;
+        let entry_seq = self.next_mcp_entry_probe_seq(&entry.name);
         let headers_vec: Vec<(String, String)> = headers.into_iter().collect();
         self.extensions
             .mcp_probes
             .insert(entry.name.clone(), McpProbeUiState::Probing);
-        self.spawn_single_http_mcp_probe(seq, entry.name, url, headers_vec, cx);
+        self.spawn_single_http_mcp_probe(scope_seq, entry_seq, entry.name, url, headers_vec, cx);
         cx.notify();
     }
 
     fn spawn_single_http_mcp_probe(
         &self,
-        seq: u64,
+        scope_seq: u64,
+        entry_seq: u64,
         name: String,
         url: String,
         headers: Vec<(String, String)>,
@@ -390,7 +450,9 @@ impl AioApp {
                 Err(err) => McpProbeUiState::Error(format!("检测异常：{err}")),
             };
             let _ = this.update(cx, |app, cx| {
-                if app.extensions.mcp_probe_seq != seq {
+                if app.extensions.mcp_probe_seq != scope_seq
+                    || app.extensions.mcp_entry_probe_seq.get(&name).copied() != Some(entry_seq)
+                {
                     return;
                 }
                 app.extensions.mcp_probes.insert(name, ui_state);
@@ -400,57 +462,100 @@ impl AioApp {
         .detach();
     }
 
+    fn cancel_mcp_oauth_login(&mut self, cx: &mut Context<Self>) {
+        if let Some(flow) = self.extensions.oauth_in_flight.take() {
+            flow.abort_handle.abort();
+            self.show_toast(format!("已取消 MCP「{}」的 OAuth 授权", flow.name), cx);
+            cx.notify();
+        }
+    }
+
     fn start_mcp_oauth_login(&mut self, entry: McpServerEntry, cx: &mut Context<Self>) {
-        let McpTransport::Http { url, .. } = &entry.transport else {
+        let McpTransport::Http { url, headers } = &entry.transport else {
             return;
         };
+        if mcp_has_static_auth_header(&entry.transport) {
+            self.show_toast(
+                "已配置静态 Authorization 请求头，优先于 OAuth 生效；如需改用 OAuth 请先移除该请求头",
+                cx,
+            );
+            return;
+        }
         if self.extensions.oauth_in_flight.is_some() {
             return;
         }
         let name = entry.name.clone();
         let url = url.clone();
+        let headers_vec: Vec<(String, String)> =
+            headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         let env = self.extensions.env.clone();
         let scope = self.extensions.scope.clone();
         let service = self.service.clone();
         let runtime = self.service.runtime().clone();
-        self.extensions.oauth_in_flight = Some(name.clone());
         self.extensions.error = None;
+        self.extensions.oauth_flow_seq = self.extensions.oauth_flow_seq.wrapping_add(1);
+        let flow_id = self.extensions.oauth_flow_seq;
 
         let (auth_url_tx, auth_url_rx) = tokio::sync::oneshot::channel::<String>();
         let login_task = runtime.spawn({
             let service = service.clone();
             let env = env.clone();
             let url = url.clone();
-            async move { service.start_mcp_oauth_login(&env, &url, auth_url_tx).await }
+            async move {
+                service
+                    .start_mcp_oauth_login(&env, &url, &headers_vec, auth_url_tx)
+                    .await
+            }
+        });
+        self.extensions.oauth_in_flight = Some(InFlightOAuth {
+            id: flow_id,
+            env: env.clone(),
+            scope: scope.clone(),
+            name: name.clone(),
+            abort_handle: login_task.abort_handle(),
         });
 
-        // Open the browser as soon as the authorization URL is generated.
+        // Open the browser as soon as the authorization URL is generated, verifying scheme safety.
         cx.spawn(async move |this, cx| {
             if let Ok(auth_url) = auth_url_rx.await {
                 let _ = this.update(cx, |app, cx| {
-                    cx.open_url(&auth_url);
-                    app.show_toast("已在浏览器打开 OAuth 授权页，完成后将自动生效", cx);
+                    if auth_url.starts_with("https://") || auth_url.starts_with("http://") {
+                        cx.open_url(&auth_url);
+                        app.show_toast("已在浏览器打开 OAuth 授权页，完成后将自动生效", cx);
+                    } else {
+                        app.show_toast("已拦截非 HTTP(S) 的 OAuth 授权地址", cx);
+                    }
                 });
             }
         })
         .detach();
 
         cx.spawn(async move |this, cx| {
-            let outcome = login_task
-                .await
-                .map_err(anyhow::Error::from)
-                .and_then(|r| r);
+            let join_res = login_task.await;
             let _ = this.update(cx, |app, cx| {
-                if app.extensions.oauth_in_flight.as_deref() == Some(name.as_str()) {
+                if app
+                    .extensions
+                    .oauth_in_flight
+                    .as_ref()
+                    .is_some_and(|f| f.id == flow_id)
+                {
                     app.extensions.oauth_in_flight = None;
                 }
+                let outcome = match join_res {
+                    Ok(res) => res,
+                    Err(join_err) if join_err.is_cancelled() => {
+                        cx.notify();
+                        return;
+                    }
+                    Err(join_err) => Err(anyhow::Error::from(join_err)),
+                };
+                let same_context = app.extensions.env == env && app.extensions.scope == scope;
                 match outcome {
                     Ok(_) => {
-                        let active_running = app.refresh_agent_health_after_extension_change(
-                            &env,
-                            &scope,
-                            true,
-                        );
+                        // OAuth tokens apply globally across scopes/environments, without
+                        // silently granting project-MCP trust to an untrusted repository.
+                        let (_, active_running) = app.service.disconnect_all_idle_sessions();
+                        app.refresh_agent_health_for_scope(&env, &scope);
                         app.show_toast(
                             format_extension_change_toast(
                                 format!("MCP「{name}」OAuth 登录成功（已同步支持 Agy 与 Codex）"),
@@ -458,11 +563,17 @@ impl AioApp {
                             ),
                             cx,
                         );
-                        app.probe_single_http_mcp(entry, cx);
+                        if same_context {
+                            app.probe_single_http_mcp(entry, cx);
+                        }
                     }
                     Err(err) => {
-                        app.extensions.error =
-                            Some(format!("MCP「{name}」OAuth 登录失败：{err}"));
+                        let msg = format!("MCP「{name}」OAuth 登录失败：{err}");
+                        if same_context {
+                            app.extensions.error = Some(msg);
+                        } else {
+                            app.show_toast(msg, cx);
+                        }
                     }
                 }
                 cx.notify();
@@ -476,23 +587,45 @@ impl AioApp {
         let McpTransport::Http { url, .. } = &entry.transport else {
             return;
         };
+        let url = url.clone();
         let env = self.extensions.env.clone();
         let scope = self.extensions.scope.clone();
-        match self.service.logout_mcp_oauth(&env, &scope, url) {
-            Ok((_, active_running)) => {
-                self.show_toast(
-                    format_extension_change_toast(
-                        format!("已清除 MCP「{}」的 OAuth 凭据", entry.name),
-                        active_running,
-                    ),
-                    cx,
-                );
-                self.probe_single_http_mcp(entry, cx);
-            }
-            Err(err) => {
-                self.extensions.error = Some(format!("清除 OAuth 凭据失败：{err}"));
-            }
-        }
+        let service = self.service.clone();
+        let runtime = self.service.runtime().clone();
+        cx.spawn(async move |this, cx| {
+            let res = runtime
+                .spawn(async move { service.logout_mcp_oauth(&url).await })
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|r| r);
+            let _ = this.update(cx, |app, cx| {
+                let same_context = app.extensions.env == env && app.extensions.scope == scope;
+                match res {
+                    Ok((_, active_running)) => {
+                        app.show_toast(
+                            format_extension_change_toast(
+                                format!("已清除 MCP「{}」的 OAuth 凭据", entry.name),
+                                active_running,
+                            ),
+                            cx,
+                        );
+                        if same_context && entry.enabled {
+                            app.probe_single_http_mcp(entry, cx);
+                        }
+                    }
+                    Err(err) => {
+                        let msg = format!("清除 OAuth 凭据失败：{err}");
+                        if same_context {
+                            app.extensions.error = Some(msg);
+                        } else {
+                            app.show_toast(msg, cx);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -726,7 +859,7 @@ impl AioApp {
                             app.close_modal(cx);
                         }
                         if same_context {
-                            app.refresh_extensions_snapshot(cx);
+                            app.refresh_extensions_snapshot(true, cx);
                         }
                         let active_running = app.refresh_agent_health_after_extension_change(
                             &env_for_post,
@@ -808,7 +941,7 @@ impl AioApp {
                             app.close_modal(cx);
                         }
                         if same_context {
-                            app.refresh_extensions_snapshot(cx);
+                            app.refresh_extensions_snapshot(true, cx);
                         }
                         let active_running = app.refresh_agent_health_after_extension_change(
                             &env_for_post,
@@ -826,7 +959,7 @@ impl AioApp {
                     Ok((saved, Err(err))) => {
                         if saved > 0 {
                             if same_context {
-                                app.refresh_extensions_snapshot(cx);
+                                app.refresh_extensions_snapshot(true, cx);
                             }
                             let _ = app.refresh_agent_health_after_extension_change(
                                 &env_for_post,
@@ -890,12 +1023,14 @@ impl AioApp {
                 match res {
                     Ok(()) => {
                         if same_context {
-                            app.refresh_extensions_snapshot(cx);
+                            app.refresh_extensions_snapshot(true, cx);
                         }
+                        // Only enabling an MCP in a project grants project-MCP trust; disabling
+                        // an MCP in an untrusted repository must never elevate trust.
                         let active_running = app.refresh_agent_health_after_extension_change(
                             &env_for_post,
                             &scope_for_post,
-                            true,
+                            enabled,
                         );
                         app.show_toast(
                             format_extension_change_toast(
@@ -925,6 +1060,14 @@ impl AioApp {
         if self.extensions.saving || self.extensions.loading {
             return;
         }
+        if self.extensions.oauth_in_flight.as_ref().is_some_and(|f| {
+            f.env == self.extensions.env
+                && f.scope == self.extensions.scope
+                && f.name == name
+        }) && let Some(flow) = self.extensions.oauth_in_flight.take()
+        {
+            flow.abort_handle.abort();
+        }
         self.extensions.pending_delete = None;
         self.extensions.saving = true;
         self.extensions.save_seq = self.extensions.save_seq.wrapping_add(1);
@@ -950,12 +1093,15 @@ impl AioApp {
                 match res {
                     Ok(()) => {
                         if same_context {
-                            app.refresh_extensions_snapshot(cx);
+                            app.extensions.mcp_probes.remove(&label);
+                            app.extensions.mcp_entry_probe_seq.remove(&label);
+                            app.refresh_extensions_snapshot(true, cx);
                         }
+                        // Deleting an MCP must never implicitly trust an untrusted repository.
                         let active_running = app.refresh_agent_health_after_extension_change(
                             &env_for_post,
                             &scope_for_post,
-                            true,
+                            false,
                         );
                         app.show_toast(
                             format_extension_change_toast(
@@ -1119,7 +1265,7 @@ impl AioApp {
                             app.close_modal(cx);
                         }
                         if same_context {
-                            app.refresh_extensions_snapshot(cx);
+                            app.refresh_extensions_snapshot(false, cx);
                         }
                         let active_running = app.refresh_agent_health_after_extension_change(
                             &env_for_post,
@@ -1176,7 +1322,7 @@ impl AioApp {
                 match res {
                     Ok(()) => {
                         if same_context {
-                            app.refresh_extensions_snapshot(cx);
+                            app.refresh_extensions_snapshot(false, cx);
                         }
                         let active_running = app.refresh_agent_health_after_extension_change(
                             &env_for_post,
@@ -1204,6 +1350,26 @@ impl AioApp {
         cx.notify();
     }
 
+    fn refresh_agent_health_for_scope(&self, env: &ExecutionEnv, scope: &ExtensionScope) {
+        let matching_project_id = match scope {
+            ExtensionScope::Project { project_id, .. } => Some(project_id.clone()),
+            ExtensionScope::Global => self.current_scope().1.filter(|pid| {
+                self.service
+                    .get_project(pid)
+                    .is_some_and(|p| &p.env == env)
+            }),
+        };
+        for kind in self.service.agent_settings().enabled() {
+            if let Some(pid) = matching_project_id.clone() {
+                // Avoid firing `refresh_agent_for_env` concurrently with `refresh_agent` on the
+                // same environment (which races on `env_reports`).
+                self.service.refresh_agent(kind, Some(pid), true);
+            } else {
+                self.service.refresh_agent_for_env(kind, env.clone(), true);
+            }
+        }
+    }
+
     fn refresh_agent_health_after_extension_change(
         &self,
         env: &ExecutionEnv,
@@ -1225,24 +1391,7 @@ impl AioApp {
             self.service
                 .disconnect_idle_sessions_for_extension_scope(env, scope)
         };
-
-        let matching_project_id = match scope {
-            ExtensionScope::Project { project_id, .. } => Some(project_id.clone()),
-            ExtensionScope::Global => self.current_scope().1.filter(|pid| {
-                self.service
-                    .get_project(pid)
-                    .is_some_and(|p| &p.env == env)
-            }),
-        };
-        for kind in self.service.agent_settings().enabled() {
-            if let Some(pid) = matching_project_id.clone() {
-                // Avoid firing `refresh_agent_for_env` concurrently with `refresh_agent` on the
-                // same environment (which races on `env_reports`).
-                self.service.refresh_agent(kind, Some(pid), true);
-            } else {
-                self.service.refresh_agent_for_env(kind, env.clone(), true);
-            }
-        }
+        self.refresh_agent_health_for_scope(env, scope);
         active_running
     }
 
@@ -1977,11 +2126,8 @@ impl AioApp {
     }
 
     fn render_mcp_list_card(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let servers = self.extensions.snapshot.mcp_servers.clone();
         let loading = self.extensions.loading;
-        let pending_del = self.extensions.pending_delete.clone();
-
-        if servers.is_empty() {
+        if self.extensions.snapshot.mcp_servers.is_empty() {
             return surface_card()
                 .px_5()
                 .py_8()
@@ -2017,408 +2163,385 @@ impl AioApp {
         }
 
         let mut card = surface_card();
-        for (idx, entry) in servers.into_iter().enumerate() {
+        for (idx, entry) in self.extensions.snapshot.mcp_servers.iter().enumerate() {
             if idx > 0 {
                 card = card.child(row_divider());
             }
-            let name = entry.name.clone();
-            let summary = entry.transport.safe_summary();
-            let transport_badge = entry.transport.kind_label();
-            let is_http = matches!(entry.transport, McpTransport::Http { .. });
-            let http_url = match &entry.transport {
-                McpTransport::Http { url, .. } => Some(url.clone()),
-                McpTransport::Stdio { .. } => None,
-            };
-            let has_saved_oauth = http_url
-                .as_deref()
-                .is_some_and(|u| self.service.mcp_oauth_meta(u).is_some());
-            let probe_state = self.extensions.mcp_probes.get(&entry.name).cloned();
-            let is_oauth_in_flight =
-                self.extensions.oauth_in_flight.as_deref() == Some(entry.name.as_str());
-            let any_oauth_in_flight = self.extensions.oauth_in_flight.is_some();
-            let is_confirming =
-                pending_del.as_ref() == Some(&PendingDelete::Mcp(entry.name.clone()));
-            let entry_for_toggle = entry.clone();
-            let entry_for_edit = entry.clone();
-            let entry_for_probe = entry.clone();
-            let entry_for_oauth = entry.clone();
-            let entry_for_oauth_icon = entry.clone();
-            let entry_for_logout = entry.clone();
-            let entry_for_retry = entry.clone();
-            let entry_for_err_oauth = entry.clone();
-            let name_for_del = entry.name.clone();
-            let name_for_confirm = entry.name.clone();
+            card = card.child(self.render_mcp_server_row(idx, entry, cx));
+        }
+        card
+    }
 
-            let status_badge: Option<(String, BadgeTone)> = if is_http && entry.enabled {
-                if is_oauth_in_flight {
-                    Some(("OAuth 授权中…".to_owned(), BadgeTone::Amber))
-                } else {
-                    match &probe_state {
-                        Some(McpProbeUiState::Probing) => {
-                            Some(("检测中…".to_owned(), BadgeTone::Neutral))
-                        }
-                        Some(McpProbeUiState::Ready {
-                            tool_count,
-                            uses_oauth,
-                        }) => {
-                            let label = match (uses_oauth, tool_count) {
-                                (true, Some(n)) => format!("已认证 · {n} 工具"),
-                                (true, None) => "已认证".to_owned(),
-                                (false, Some(n)) => format!("已就绪 · {n} 工具"),
-                                (false, None) => "已就绪".to_owned(),
-                            };
-                            Some((label, BadgeTone::Green))
-                        }
-                        Some(McpProbeUiState::AuthRequired { has_saved_oauth }) => Some((
-                            if *has_saved_oauth {
-                                "认证已过期".to_owned()
-                            } else {
-                                "需 OAuth 认证".to_owned()
-                            },
-                            BadgeTone::Amber,
-                        )),
-                        Some(McpProbeUiState::Error(_)) => {
-                            Some(("连接失败".to_owned(), BadgeTone::Red))
-                        }
-                        None => has_saved_oauth
-                            .then(|| ("已 OAuth 认证".to_owned(), BadgeTone::Green)),
-                    }
-                }
-            } else {
-                None
-            };
-            let show_oauth_strip = is_http
-                && entry.enabled
-                && (is_oauth_in_flight
-                    || matches!(probe_state, Some(McpProbeUiState::AuthRequired { .. })));
-            let error_strip_msg = if is_http && entry.enabled && !is_oauth_in_flight {
-                match &probe_state {
-                    Some(McpProbeUiState::Error(msg)) => Some(msg.clone()),
-                    _ => None,
-                }
-            } else {
-                None
-            };
+    fn render_mcp_server_row(
+        &self,
+        idx: usize,
+        entry: &McpServerEntry,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let name = entry.name.clone();
+        let summary = entry.transport.safe_summary();
+        let transport_badge = entry.transport.kind_label();
+        let is_http = matches!(entry.transport, McpTransport::Http { .. });
+        let has_static_auth = mcp_has_static_auth_header(&entry.transport);
+        let http_url = match &entry.transport {
+            McpTransport::Http { url, .. } => Some(url.as_str()),
+            McpTransport::Stdio { .. } => None,
+        };
+        let has_saved_oauth = http_url.is_some_and(|u| self.service.has_mcp_oauth_token(u));
+        let probe_state = self.extensions.mcp_probes.get(&entry.name);
+        let is_oauth_in_flight = self.extensions.oauth_in_flight.as_ref().is_some_and(|f| {
+            f.env == self.extensions.env
+                && f.scope == self.extensions.scope
+                && f.name == entry.name
+        });
+        let any_oauth_in_flight = self.extensions.oauth_in_flight.is_some();
+        let is_confirming = matches!(
+            &self.extensions.pending_delete,
+            Some(PendingDelete::Mcp(target)) if target == &entry.name
+        );
 
-            card = card.child(
+        let status_badge = compute_mcp_status_badge(
+            is_http,
+            entry.enabled,
+            is_oauth_in_flight,
+            probe_state,
+            has_saved_oauth,
+        );
+        let show_oauth_strip = is_http
+            && entry.enabled
+            && !has_static_auth
+            && (is_oauth_in_flight
+                || matches!(probe_state, Some(McpProbeUiState::AuthRequired { .. })));
+        let error_strip_msg = if is_http && entry.enabled && !is_oauth_in_flight {
+            match probe_state {
+                Some(McpProbeUiState::Error(msg)) => Some(msg.clone()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let entry_for_toggle = entry.clone();
+        let entry_for_edit = entry.clone();
+        let entry_for_probe = entry.clone();
+        let entry_for_oauth = entry.clone();
+        let entry_for_oauth_icon = entry.clone();
+        let entry_for_logout = entry.clone();
+        let entry_for_retry = entry.clone();
+        let entry_for_err_oauth = entry.clone();
+        let name_for_del = entry.name.clone();
+        let name_for_confirm = entry.name.clone();
+
+        div()
+            .px_4()
+            .py_3()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
                 div()
-                    .px_4()
-                    .py_3()
                     .flex()
-                    .flex_col()
-                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
+                            .flex_col()
+                            .gap_1()
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .flex_wrap()
-                                            .child(
-                                                div()
-                                                    .text_size(text_ui())
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(c(if entry.enabled {
-                                                        TEXT_PRIMARY
-                                                    } else {
-                                                        TEXT_MUTED
-                                                    }))
-                                                    .child(name),
-                                            )
-                                            .child(badge(transport_badge, BadgeTone::Neutral))
-                                            .children(entry.agents.iter().map(|&k| {
-                                                badge(
-                                                    k.name(),
-                                                    if k == AgentKind::Agy {
-                                                        BadgeTone::Blue
-                                                    } else {
-                                                        BadgeTone::Green
-                                                    },
-                                                )
-                                            }))
-                                            .when_some(status_badge, |row, (label, tone)| {
-                                                row.child(badge(label, tone))
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .font_family("JetBrains Mono")
-                                            .text_size(text_micro())
-                                            .text_color(c(TEXT_MUTED))
-                                            .child(summary),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
                                     .flex()
                                     .items_center()
                                     .gap_1p5()
+                                    .flex_wrap()
                                     .child(
-                                        Switch::new(SharedString::from(format!(
-                                            "ext-mcp-sw-{}",
-                                            entry_for_toggle.name
+                                        div()
+                                            .text_size(text_ui())
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(c(if entry.enabled {
+                                                TEXT_PRIMARY
+                                            } else {
+                                                TEXT_MUTED
+                                            }))
+                                            .child(name),
+                                    )
+                                    .child(badge(transport_badge, BadgeTone::Neutral))
+                                    .children(entry.agents.iter().map(|&k| {
+                                        badge(
+                                            k.name(),
+                                            if k == AgentKind::Agy {
+                                                BadgeTone::Blue
+                                            } else {
+                                                BadgeTone::Green
+                                            },
+                                        )
+                                    }))
+                                    .when_some(status_badge, |row, (label, tone)| {
+                                        row.child(badge(label, tone))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_family("JetBrains Mono")
+                                    .text_size(text_micro())
+                                    .text_color(c(TEXT_MUTED))
+                                    .child(summary),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                Switch::new(SharedString::from(format!(
+                                    "ext-mcp-sw-{}",
+                                    entry_for_toggle.name
+                                )))
+                                .small()
+                                .checked(entry.enabled)
+                                .disabled(self.extensions.saving || self.extensions.loading)
+                                .on_change(cx.listener(move |this, on: &bool, _, cx| {
+                                    this.toggle_mcp_entry(entry_for_toggle.clone(), *on, cx);
+                                })),
+                            )
+                            .when(is_http && entry.enabled, |row| {
+                                row.child(
+                                    icon_action_trigger(
+                                        SharedString::from(format!("ext-mcp-probe-{idx}")),
+                                        false,
+                                    )
+                                    .tooltip(tip("检测连通性"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.probe_single_http_mcp(entry_for_probe.clone(), cx);
+                                    }))
+                                    .child(icon(IconName::RefreshCw, 13.0)),
+                                )
+                                .child(
+                                    icon_action_trigger(
+                                        SharedString::from(format!("ext-mcp-oauth-{idx}")),
+                                        has_saved_oauth && !has_static_auth,
+                                    )
+                                    .when(has_static_auth, |btn| btn.opacity(0.45))
+                                    .tooltip(tip(if has_static_auth {
+                                        "已配置静态 Authorization 请求头，优先于 OAuth 生效"
+                                    } else if has_saved_oauth {
+                                        "重新进行 OAuth 认证"
+                                    } else {
+                                        "OAuth 登录认证"
+                                    }))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.start_mcp_oauth_login(
+                                            entry_for_oauth_icon.clone(),
+                                            cx,
+                                        );
+                                    }))
+                                    .child(icon(IconName::KeyRound, 13.0)),
+                                )
+                            })
+                            .when(is_http && has_saved_oauth, |row| {
+                                row.child(
+                                    icon_action_trigger(
+                                        SharedString::from(format!("ext-mcp-logout-{idx}")),
+                                        false,
+                                    )
+                                    .tooltip(tip("清除 OAuth 凭据"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.logout_mcp_oauth(entry_for_logout.clone(), cx);
+                                    }))
+                                    .child(icon(IconName::Ban, 13.0)),
+                                )
+                            })
+                            .child(
+                                icon_action_trigger(
+                                    SharedString::from(format!("ext-mcp-edit-{idx}")),
+                                    false,
+                                )
+                                .tooltip(tip("编辑"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_edit_mcp_form(&entry_for_edit, window, cx);
+                                }))
+                                .child(icon(IconName::Pencil, 13.0)),
+                            )
+                            .child(
+                                icon_action_trigger(
+                                    SharedString::from(format!("ext-mcp-del-{idx}")),
+                                    is_confirming,
+                                )
+                                .tooltip(tip("删除"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.extensions.pending_delete =
+                                        Some(PendingDelete::Mcp(name_for_del.clone()));
+                                    cx.notify();
+                                }))
+                                .child(icon(IconName::Trash, 13.0).text_color(c(
+                                    if is_confirming {
+                                        ACCENT_RED
+                                    } else {
+                                        TEXT_SECONDARY
+                                    },
+                                ))),
+                            ),
+                    ),
+            )
+            .when(show_oauth_strip, |col| {
+                col.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(RADIUS_MD))
+                        .bg(c(ACCENT_AMBER_BG))
+                        .border_1()
+                        .border_color(c(ACCENT_AMBER_BORDER))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(text_caption())
+                                .text_color(c(ACCENT_AMBER))
+                                .child(if is_oauth_in_flight {
+                                    "已在浏览器打开授权页，等待回调完成…"
+                                } else {
+                                    "需要完成 OAuth 登录授权后才能加载该 MCP 工具（Agy 与 Codex 共用本次授权）"
+                                }),
+                        )
+                        .child(if is_oauth_in_flight {
+                            compact_button(SharedString::from(format!(
+                                "ext-mcp-oauth-cancel-{idx}"
+                            )))
+                            .px_2p5()
+                            .label("取消授权")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cancel_mcp_oauth_login(cx);
+                            }))
+                            .into_any_element()
+                        } else {
+                            compact_primary_button(SharedString::from(format!(
+                                "ext-mcp-oauth-cta-{idx}"
+                            )))
+                            .px_2p5()
+                            .disabled(any_oauth_in_flight)
+                            .label("OAuth 登录")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.start_mcp_oauth_login(entry_for_oauth.clone(), cx);
+                            }))
+                            .into_any_element()
+                        }),
+                )
+            })
+            .when_some(error_strip_msg, |col, err_msg| {
+                col.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(RADIUS_MD))
+                        .bg(c(ACCENT_RED_BG))
+                        .border_1()
+                        .border_color(c(ACCENT_RED_BORDER))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(text_caption())
+                                .text_color(c(ACCENT_RED_TEXT))
+                                .child(err_msg),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    compact_button(SharedString::from(format!(
+                                        "ext-mcp-err-retry-{idx}"
+                                    )))
+                                    .px_2p5()
+                                    .label("重试")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.probe_single_http_mcp(entry_for_retry.clone(), cx);
+                                    })),
+                                )
+                                .when(!has_static_auth, |bar| {
+                                    bar.child(
+                                        compact_button(SharedString::from(format!(
+                                            "ext-mcp-err-oauth-{idx}"
                                         )))
-                                        .small()
-                                        .checked(entry.enabled)
-                                        .disabled(self.extensions.saving || self.extensions.loading)
-                                        .on_change(cx.listener(move |this, on: &bool, _, cx| {
-                                            this.toggle_mcp_entry(
-                                                entry_for_toggle.clone(),
-                                                *on,
+                                        .px_2p5()
+                                        .disabled(any_oauth_in_flight)
+                                        .label("OAuth 登录")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.start_mcp_oauth_login(
+                                                entry_for_err_oauth.clone(),
                                                 cx,
                                             );
                                         })),
                                     )
-                                    .when(is_http && entry.enabled, |row| {
-                                        row.child(
-                                            icon_action_trigger(
-                                                SharedString::from(format!("ext-mcp-probe-{idx}")),
-                                                false,
-                                            )
-                                            .tooltip(tip("检测连通性"))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.probe_single_http_mcp(
-                                                    entry_for_probe.clone(),
-                                                    cx,
-                                                );
-                                            }))
-                                            .child(icon(IconName::RefreshCw, 13.0)),
-                                        )
-                                        .child(
-                                            icon_action_trigger(
-                                                SharedString::from(format!("ext-mcp-oauth-{idx}")),
-                                                has_saved_oauth,
-                                            )
-                                            .tooltip(tip(if has_saved_oauth {
-                                                "重新进行 OAuth 认证"
-                                            } else {
-                                                "OAuth 登录认证"
-                                            }))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.start_mcp_oauth_login(
-                                                    entry_for_oauth_icon.clone(),
-                                                    cx,
-                                                );
-                                            }))
-                                            .child(icon(IconName::KeyRound, 13.0)),
-                                        )
-                                    })
-                                    .when(is_http && has_saved_oauth, |row| {
-                                        row.child(
-                                            icon_action_trigger(
-                                                SharedString::from(format!("ext-mcp-logout-{idx}")),
-                                                false,
-                                            )
-                                            .tooltip(tip("清除 OAuth 凭据"))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.logout_mcp_oauth(
-                                                    entry_for_logout.clone(),
-                                                    cx,
-                                                );
-                                            }))
-                                            .child(icon(IconName::Ban, 13.0)),
-                                        )
-                                    })
-                                    .child(
-                                        icon_action_trigger(
-                                            SharedString::from(format!("ext-mcp-edit-{idx}")),
-                                            false,
-                                        )
-                                        .tooltip(tip("编辑"))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.open_edit_mcp_form(&entry_for_edit, window, cx);
-                                        }))
-                                        .child(icon(IconName::Pencil, 13.0)),
-                                    )
-                                    .child(
-                                        icon_action_trigger(
-                                            SharedString::from(format!("ext-mcp-del-{idx}")),
-                                            is_confirming,
-                                        )
-                                        .tooltip(tip("删除"))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.extensions.pending_delete =
-                                                Some(PendingDelete::Mcp(name_for_del.clone()));
-                                            cx.notify();
-                                        }))
-                                        .child(
-                                            icon(IconName::Trash, 13.0)
-                                                .text_color(c(if is_confirming {
-                                                    ACCENT_RED
-                                                } else {
-                                                    TEXT_SECONDARY
-                                                })),
-                                        ),
-                                    ),
-                            ),
-                    )
-                    .when(show_oauth_strip, |col| {
-                        col.child(
+                                }),
+                        ),
+                )
+            })
+            .when(is_confirming, |col| {
+                col.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(RADIUS_MD))
+                        .bg(c(ACCENT_RED_BG))
+                        .border_1()
+                        .border_color(c(ACCENT_RED_BORDER))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
                             div()
-                                .px_3()
-                                .py_2()
-                                .rounded(px(RADIUS_MD))
-                                .bg(c(ACCENT_AMBER_BG))
-                                .border_1()
-                                .border_color(c(ACCENT_AMBER_BORDER))
+                                .text_size(text_caption())
+                                .text_color(c(ACCENT_RED_TEXT))
+                                .child(format!("确认移除 MCP `{name_for_confirm}`？")),
+                        )
+                        .child(
+                            div()
                                 .flex()
                                 .items_center()
-                                .justify_between()
-                                .gap_2()
+                                .gap_1p5()
                                 .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_size(text_caption())
-                                        .text_color(c(ACCENT_AMBER))
-                                        .child(if is_oauth_in_flight {
-                                            "已在浏览器打开授权页，等待回调完成…"
-                                        } else {
-                                            "需要完成 OAuth 登录授权后才能加载该 MCP 工具（Agy 与 Codex 共用本次授权）"
-                                        }),
-                                )
-                                .child(
-                                    compact_primary_button(SharedString::from(format!(
-                                        "ext-mcp-oauth-cta-{idx}"
+                                    compact_button(SharedString::from(format!(
+                                        "ext-mcp-del-no-{idx}"
                                     )))
                                     .px_2p5()
-                                    .disabled(any_oauth_in_flight)
-                                    .label(if is_oauth_in_flight {
-                                        "授权中…"
-                                    } else {
-                                        "OAuth 登录"
-                                    })
+                                    .label("取消")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.extensions.pending_delete = None;
+                                        cx.notify();
+                                    })),
+                                )
+                                .child(
+                                    compact_danger_button(SharedString::from(format!(
+                                        "ext-mcp-del-yes-{idx}"
+                                    )))
+                                    .px_2p5()
+                                    .label("确认删除")
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.start_mcp_oauth_login(entry_for_oauth.clone(), cx);
+                                        this.confirm_delete_mcp(name_for_confirm.clone(), cx);
                                     })),
                                 ),
-                        )
-                    })
-                    .when_some(error_strip_msg, |col, err_msg| {
-                        col.child(
-                            div()
-                                .px_3()
-                                .py_2()
-                                .rounded(px(RADIUS_MD))
-                                .bg(c(ACCENT_RED_BG))
-                                .border_1()
-                                .border_color(c(ACCENT_RED_BORDER))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_size(text_caption())
-                                        .text_color(c(ACCENT_RED_TEXT))
-                                        .child(err_msg),
-                                )
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .child(
-                                            compact_button(SharedString::from(format!(
-                                                "ext-mcp-err-retry-{idx}"
-                                            )))
-                                            .px_2p5()
-                                            .label("重试")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.probe_single_http_mcp(
-                                                    entry_for_retry.clone(),
-                                                    cx,
-                                                );
-                                            })),
-                                        )
-                                        .child(
-                                            compact_button(SharedString::from(format!(
-                                                "ext-mcp-err-oauth-{idx}"
-                                            )))
-                                            .px_2p5()
-                                            .disabled(any_oauth_in_flight)
-                                            .label("OAuth 登录")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.start_mcp_oauth_login(
-                                                    entry_for_err_oauth.clone(),
-                                                    cx,
-                                                );
-                                            })),
-                                        ),
-                                ),
-                        )
-                    })
-                    .when(is_confirming, |col| {
-                        col.child(
-                            div()
-                                .px_3()
-                                .py_2()
-                                .rounded(px(RADIUS_MD))
-                                .bg(c(ACCENT_RED_BG))
-                                .border_1()
-                                .border_color(c(ACCENT_RED_BORDER))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_size(text_caption())
-                                        .text_color(c(ACCENT_RED_TEXT))
-                                        .child(format!("确认移除 MCP `{name_for_confirm}`？")),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .child(
-                                            compact_button(SharedString::from(format!(
-                                                "ext-mcp-del-no-{idx}"
-                                            )))
-                                            .px_2p5()
-                                            .label("取消")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.extensions.pending_delete = None;
-                                                cx.notify();
-                                            })),
-                                        )
-                                        .child(
-                                            compact_danger_button(SharedString::from(format!(
-                                                "ext-mcp-del-yes-{idx}"
-                                            )))
-                                            .px_2p5()
-                                            .label("确认删除")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.confirm_delete_mcp(
-                                                    name_for_confirm.clone(),
-                                                    cx,
-                                                );
-                                            })),
-                                        ),
-                                ),
-                        )
-                    }),
-            );
-        }
-        card
+                        ),
+                )
+            })
     }
 
     fn render_skills_list_card(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -2812,6 +2935,56 @@ impl AioApp {
                 ExtensionsSubTab::Skills => self.render_skills_list_card(cx).into_any_element(),
             })
             .into_any_element()
+    }
+}
+
+fn mcp_has_static_auth_header(transport: &McpTransport) -> bool {
+    match transport {
+        McpTransport::Http { headers, .. } => headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("authorization")),
+        McpTransport::Stdio { .. } => false,
+    }
+}
+
+fn compute_mcp_status_badge(
+    is_http: bool,
+    enabled: bool,
+    is_oauth_in_flight: bool,
+    probe_state: Option<&McpProbeUiState>,
+    has_saved_oauth: bool,
+) -> Option<(String, BadgeTone)> {
+    if !is_http || !enabled {
+        return None;
+    }
+    if is_oauth_in_flight {
+        return Some(("OAuth 授权中…".to_owned(), BadgeTone::Amber));
+    }
+    match probe_state {
+        Some(McpProbeUiState::Probing) => Some(("检测中…".to_owned(), BadgeTone::Neutral)),
+        Some(McpProbeUiState::UntrustedProject) => Some(("待信任项目".to_owned(), BadgeTone::Amber)),
+        Some(McpProbeUiState::Ready {
+            tool_count,
+            uses_oauth,
+        }) => {
+            let label = match (uses_oauth, tool_count) {
+                (true, Some(n)) => format!("已认证 · {n} 工具"),
+                (true, None) => "已认证".to_owned(),
+                (false, Some(n)) => format!("已就绪 · {n} 工具"),
+                (false, None) => "已就绪".to_owned(),
+            };
+            Some((label, BadgeTone::Green))
+        }
+        Some(McpProbeUiState::AuthRequired { has_saved_oauth }) => Some((
+            if *has_saved_oauth {
+                "认证已过期".to_owned()
+            } else {
+                "需 OAuth 认证".to_owned()
+            },
+            BadgeTone::Amber,
+        )),
+        Some(McpProbeUiState::Error(_)) => Some(("连接失败".to_owned(), BadgeTone::Red)),
+        None => has_saved_oauth.then(|| ("已 OAuth 认证".to_owned(), BadgeTone::Green)),
     }
 }
 
