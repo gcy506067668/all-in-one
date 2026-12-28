@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, params};
 
-const SCHEMA_VERSION: i32 = 8;
+const SCHEMA_VERSION: i32 = 9;
 
 /// Single-writer SQLite wrapper (WAL mode) shared across workspace crates.
 /// Each domain owns its tables; cross-domain access flows through public APIs.
@@ -229,11 +229,56 @@ fn configure_and_migrate(conn: &Connection) -> Result<()> {
         migrate_v7_to_v8(conn)?;
     }
 
+    if current < 9 {
+        migrate_v8_to_v9(conn)?;
+    }
+
     let final_version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     anyhow::ensure!(
         final_version == SCHEMA_VERSION,
         "unexpected SQLite schema version {final_version}, expected {SCHEMA_VERSION}"
     );
+    Ok(())
+}
+
+/// v9 migration:
+/// Adds `sort_order` to `projects` so users can manually reorder workspaces while preserving
+/// pinned-first grouping. Backfills existing rows in their previous visual order (`pinned DESC,
+/// updated_at DESC`) so upgrading never shuffles existing sidebar layouts.
+fn migrate_v8_to_v9(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    let has_sort_order = {
+        let mut stmt = tx.prepare("PRAGMA table_info(projects)")?;
+        let found = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .flatten()
+            .any(|c| c == "sort_order");
+        drop(stmt);
+        found
+    };
+    if !has_sort_order {
+        tx.execute(
+            "ALTER TABLE projects ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+        let existing_ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM projects
+                 ORDER BY pinned DESC, updated_at DESC, created_at DESC, id ASC",
+            )?;
+            let ids = stmt
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(stmt);
+            ids
+        };
+        let mut update = tx.prepare("UPDATE projects SET sort_order = ?1 WHERE id = ?2")?;
+        for (idx, id) in existing_ids.iter().enumerate() {
+            update.execute(params![idx as i64, id])?;
+        }
+    }
+    tx.pragma_update(None, "user_version", 9)?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -913,6 +958,52 @@ mod tests {
                 [],
             )
             .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn v9_projects_adds_sort_order_and_backfills_preserving_order() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        // Build a v8 schema snapshot (without `sort_order` on `projects`) to verify upgrade backfill.
+        conn.execute_batch(
+            "CREATE TABLE projects (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                root_path TEXT NOT NULL,
+                env_json TEXT NOT NULL,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            PRAGMA user_version = 8;
+            INSERT INTO projects (id, name, root_path, env_json, pinned, created_at, updated_at) VALUES
+                ('p_old', 'old', '/tmp/old', '{\"kind\":\"local\"}', 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+                ('p_new', 'new', '/tmp/new', '{\"kind\":\"local\"}', 0, '2026-01-02T00:00:00Z', '2026-01-03T00:00:00Z'),
+                ('p_pin', 'pin', '/tmp/pin', '{\"kind\":\"local\"}', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+        )?;
+
+        configure_and_migrate(&conn)?;
+        // Second run must be an idempotent no-op and preserve existing sort_order values.
+        conn.execute("UPDATE projects SET sort_order = 99 WHERE id = 'p_old'", [])?;
+        configure_and_migrate(&conn)?;
+
+        let ver: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        assert_eq!(ver, SCHEMA_VERSION);
+
+        let mut stmt = conn.prepare(
+            "SELECT id, sort_order FROM projects ORDER BY pinned DESC, sort_order ASC, id ASC",
+        )?;
+        let rows: Vec<(String, i64)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(
+            rows,
+            vec![
+                ("p_pin".to_string(), 0),
+                ("p_new".to_string(), 1),
+                ("p_old".to_string(), 99),
+            ]
         );
         Ok(())
     }

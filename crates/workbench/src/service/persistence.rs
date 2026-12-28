@@ -198,6 +198,7 @@ mod tests {
             root_path: "/tmp/demo".into(),
             env: aio_platform::ExecutionEnv::Local,
             pinned: false,
+            sort_order: 0,
             created_at: now.clone(),
             updated_at: now.clone(),
         };

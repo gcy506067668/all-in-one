@@ -1806,6 +1806,36 @@ impl AioApp {
         cx.notify();
     }
 
+    pub fn reorder_project(
+        &mut self,
+        from_project_id: String,
+        target_project_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        match self
+            .service
+            .reorder_project(&from_project_id, &target_project_id)
+        {
+            Ok(true) => cx.notify(),
+            Ok(false) => {}
+            Err(err) => {
+                self.banner_message = Some(format!("项目排序保存失败: {err}"));
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn move_project(&mut self, project_id: String, move_up: bool, cx: &mut Context<Self>) {
+        match self.service.move_project(&project_id, move_up) {
+            Ok(true) => cx.notify(),
+            Ok(false) => {}
+            Err(err) => {
+                self.banner_message = Some(format!("项目排序保存失败: {err}"));
+                cx.notify();
+            }
+        }
+    }
+
     pub fn toggle_pin_session(&mut self, session_id: String, cx: &mut Context<Self>) {
         let next = self
             .service

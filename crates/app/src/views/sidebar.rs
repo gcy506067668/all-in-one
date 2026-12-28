@@ -1,9 +1,9 @@
 use std::rc::Rc;
 
 use gpui::{
-    Anchor, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Point,
-    SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window, anchored, deferred, div,
-    prelude::FluentBuilder as _, px,
+    Anchor, AppContext as _, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    Pixels, Point, SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window, anchored,
+    deferred, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::Sizable as _;
 use gpui_component::button::{Button, ButtonVariants as _};
@@ -13,17 +13,64 @@ use gpui_component::tooltip::Tooltip;
 use super::workspace_sidebar::SidebarLayout;
 use crate::app_view::AioApp;
 use crate::theme::{
-    ACCENT_RED, BG_CARD, BG_CONTROL_HOVER, BG_HOVER, BG_INPUT, BORDER_STRONG, BORDER_SUBTLE,
-    IconName, RADIUS_MD, RADIUS_SM, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, agent_icon, c, icon,
-    status_color, tip,
+    ACCENT_BLUE, ACCENT_BLUE_BG, ACCENT_RED, BG_CARD, BG_CONTROL_HOVER, BG_FLOAT, BG_HOVER,
+    BG_INPUT, BORDER_STRONG, BORDER_SUBTLE, IconName, RADIUS_MD, RADIUS_SM, TEXT_MUTED,
+    TEXT_PRIMARY, TEXT_SECONDARY, agent_icon, c, icon, status_color, tip,
 };
 use crate::ui::{
     BadgeTone, badge, control_inset_shadow, count_pill, ghost_pill_trigger, menu_danger_row,
-    menu_divider, menu_item_row, menu_label, menu_panel, search_filter_input,
+    menu_divider, menu_item_row, menu_label, menu_panel, popover_shadow, search_filter_input,
     sidebar_selectable_row,
 };
 
 type DismissFn = Rc<dyn Fn(&mut Window, &mut gpui::App)>;
+
+/// Floating drag preview shown while reordering projects in the workspace sidebar.
+#[derive(Clone)]
+struct DraggedProject {
+    project_id: String,
+    name: String,
+    pinned: bool,
+    source_index: usize,
+}
+
+impl gpui::Render for DraggedProject {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .max_w(px(240.0))
+            .px_2p5()
+            .py_1()
+            .rounded(px(RADIUS_MD))
+            .bg(c(BG_FLOAT))
+            .border_1()
+            .border_color(c(ACCENT_BLUE))
+            .shadow(popover_shadow())
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .child(
+                icon(IconName::FolderGit2, 12.5)
+                    .flex_shrink_0()
+                    .text_color(c(TEXT_SECONDARY)),
+            )
+            .when(self.pinned, |d| {
+                d.child(
+                    icon(IconName::Pin, 10.5)
+                        .flex_shrink_0()
+                        .text_color(c(TEXT_MUTED)),
+                )
+            })
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(crate::theme::text_caption())
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(c(TEXT_PRIMARY))
+                    .child(self.name.clone()),
+            )
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum SidebarContextTarget {
@@ -31,6 +78,8 @@ pub enum SidebarContextTarget {
         project_id: String,
         root_path: String,
         is_pinned: bool,
+        can_move_up: bool,
+        can_move_down: bool,
     },
     Session {
         session_id: String,
@@ -86,6 +135,8 @@ impl AioApp {
         } else {
             projects
         };
+        let pinned_count = filtered_projects.iter().filter(|p| p.pinned).count();
+        let unpinned_count = filtered_projects.len().saturating_sub(pinned_count);
         let weak_app = cx.entity().downgrade();
 
         layout
@@ -190,15 +241,27 @@ impl AioApp {
                                 ),
                         )
                     })
-                    .children(filtered_projects.into_iter().map(|proj| {
+                    .children(filtered_projects.into_iter().enumerate().map(|(row_idx, proj)| {
                         let pid = proj.id.clone();
                         let pid_new = proj.id.clone();
                         let pid_menu = proj.id.clone();
                         let pid_ctx = proj.id.clone();
+                        let pid_drag = proj.id.clone();
+                        let pid_drag_over = proj.id.clone();
+                        let pid_drop = proj.id.clone();
+                        let proj_name_drag = proj.name.clone();
                         let proj_root_copy = proj.root_path.clone();
                         let proj_root_ctx = proj.root_path.clone();
                         let pid_empty_new = proj.id.clone();
                         let is_proj_pinned = proj.pinned;
+                        let (group_start, group_end) = if is_proj_pinned {
+                            (0, pinned_count)
+                        } else {
+                            (pinned_count, pinned_count + unpinned_count)
+                        };
+                        let can_drag = !is_filtering && (group_end - group_start) > 1;
+                        let can_move_up = !is_filtering && row_idx > group_start;
+                        let can_move_down = !is_filtering && row_idx + 1 < group_end;
                         let app_for_menu = weak_app.clone();
                         let app_for_sess = weak_app.clone();
                         let expanded = is_filtering || self.expanded_projects.contains(&proj.id);
@@ -241,6 +304,46 @@ impl AioApp {
                                     .items_center()
                                     .justify_between()
                                     .gap_1()
+                                    .when(can_drag, |row| {
+                                        row.on_drag(
+                                            DraggedProject {
+                                                project_id: pid_drag,
+                                                name: proj_name_drag,
+                                                pinned: is_proj_pinned,
+                                                source_index: row_idx,
+                                            },
+                                            |drag, _, _, cx| cx.new(|_| drag.clone()),
+                                        )
+                                        .drag_over::<DraggedProject>(move |style, drag, _, _| {
+                                            if drag.pinned == is_proj_pinned
+                                                && drag.project_id != pid_drag_over
+                                            {
+                                                let base = style
+                                                    .border_color(c(ACCENT_BLUE))
+                                                    .bg(c(ACCENT_BLUE_BG));
+                                                if drag.source_index > row_idx {
+                                                    base.border_t_2()
+                                                } else {
+                                                    base.border_b_2()
+                                                }
+                                            } else {
+                                                style
+                                            }
+                                        })
+                                        .on_drop(cx.listener(
+                                            move |this, drag: &DraggedProject, _, cx| {
+                                                if drag.pinned == is_proj_pinned
+                                                    && drag.project_id != pid_drop
+                                                {
+                                                    this.reorder_project(
+                                                        drag.project_id.clone(),
+                                                        pid_drop.clone(),
+                                                        cx,
+                                                    );
+                                                }
+                                            },
+                                        ))
+                                    })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.selected_project_id = Some(pid.clone());
                                         if !this.expanded_projects.remove(&pid) {
@@ -258,6 +361,8 @@ impl AioApp {
                                                     project_id: pid_ctx.clone(),
                                                     root_path: proj_root_ctx.clone(),
                                                     is_pinned: is_proj_pinned,
+                                                    can_move_up,
+                                                    can_move_down,
                                                 },
                                                 position: ev.position,
                                             });
@@ -399,6 +504,8 @@ impl AioApp {
                                                                 pid_menu.clone(),
                                                                 proj_root_copy.clone(),
                                                                 is_proj_pinned,
+                                                                can_move_up,
+                                                                can_move_down,
                                                                 app_for_menu.clone(),
                                                                 dismiss,
                                                             )
@@ -782,11 +889,15 @@ impl AioApp {
                 project_id,
                 root_path,
                 is_pinned,
+                can_move_up,
+                can_move_down,
             } => build_project_menu_panel(
                 "ctx-proj",
                 project_id,
                 root_path,
                 is_pinned,
+                can_move_up,
+                can_move_down,
                 weak_app,
                 dismiss,
             ),
@@ -842,17 +953,22 @@ impl AioApp {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_project_menu_panel(
     prefix: &'static str,
     pid: String,
     root_path: String,
     is_pinned: bool,
+    can_move_up: bool,
+    can_move_down: bool,
     weak_app: WeakEntity<AioApp>,
     dismiss: DismissFn,
 ) -> gpui::Div {
     let d1 = dismiss.clone();
     let d_code = dismiss.clone();
     let d_pin = dismiss.clone();
+    let d_up = dismiss.clone();
+    let d_down = dismiss.clone();
     let d2 = dismiss.clone();
     let d3 = dismiss.clone();
     let d4 = dismiss.clone();
@@ -860,6 +976,8 @@ fn build_project_menu_panel(
     let a1 = weak_app.clone();
     let a_code = weak_app.clone();
     let a_pin = weak_app.clone();
+    let a_up = weak_app.clone();
+    let a_down = weak_app.clone();
     let a2 = weak_app.clone();
     let a3 = weak_app.clone();
     let a4 = weak_app.clone();
@@ -867,6 +985,8 @@ fn build_project_menu_panel(
     let p1 = pid.clone();
     let p_code = pid.clone();
     let p_pin = pid.clone();
+    let p_up = pid.clone();
+    let p_down = pid.clone();
     let p2 = pid.clone();
     let p3 = pid.clone();
     let p4 = pid.clone();
@@ -915,6 +1035,34 @@ fn build_project_menu_panel(
                     if is_pinned { "取消置顶" } else { "置顶项目" },
                 )),
         )
+        .when(can_move_up, |panel| {
+            panel.child(
+                menu_item_row(SharedString::from(format!("{prefix}-up-{p_up}")), false)
+                    .on_click(move |_, window, cx| {
+                        d_up(window, cx);
+                        if let Some(app) = a_up.upgrade() {
+                            app.update(cx, |this, cx| {
+                                this.move_project(p_up.clone(), true, cx);
+                            });
+                        }
+                    })
+                    .child(menu_label(IconName::ArrowUp, TEXT_SECONDARY, "上移")),
+            )
+        })
+        .when(can_move_down, |panel| {
+            panel.child(
+                menu_item_row(SharedString::from(format!("{prefix}-down-{p_down}")), false)
+                    .on_click(move |_, window, cx| {
+                        d_down(window, cx);
+                        if let Some(app) = a_down.upgrade() {
+                            app.update(cx, |this, cx| {
+                                this.move_project(p_down.clone(), false, cx);
+                            });
+                        }
+                    })
+                    .child(menu_label(IconName::ArrowDown, TEXT_SECONDARY, "下移")),
+            )
+        })
         .child(
             menu_item_row(SharedString::from(format!("{prefix}-imp-{p2}")), false)
                 .on_click(move |_, window, cx| {

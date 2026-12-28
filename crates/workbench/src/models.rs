@@ -16,6 +16,8 @@ pub struct ProjectRecord {
     pub env: ExecutionEnv,
     #[serde(default)]
     pub pinned: bool,
+    #[serde(default)]
+    pub sort_order: i64,
     pub created_at: String,
     pub updated_at: String,
 }
