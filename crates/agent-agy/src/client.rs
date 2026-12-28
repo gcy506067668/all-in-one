@@ -61,7 +61,8 @@ impl AgyAcpClient {
         agy_bin: &str,
         cwd: &str,
     ) -> Result<(Arc<Self>, InitializeInfo, mpsc::UnboundedReceiver<AgentEvent>)> {
-        Self::connect_with_mcp(env, agy_bin, cwd, &[]).await
+        Self::connect_with_options(env, agy_bin, cwd, &[], &aio_platform::EnvOverlay::default())
+            .await
     }
 
     pub async fn connect_with_mcp(
@@ -70,7 +71,25 @@ impl AgyAcpClient {
         cwd: &str,
         mcp_servers: &[McpServerInjection],
     ) -> Result<(Arc<Self>, InitializeInfo, mpsc::UnboundedReceiver<AgentEvent>)> {
-        let (process, mut lines) = StdioProcess::spawn(env, agy_bin, &["acp", "--stdio"], cwd)?;
+        Self::connect_with_options(
+            env,
+            agy_bin,
+            cwd,
+            mcp_servers,
+            &aio_platform::EnvOverlay::default(),
+        )
+        .await
+    }
+
+    pub async fn connect_with_options(
+        env: &ExecutionEnv,
+        agy_bin: &str,
+        cwd: &str,
+        mcp_servers: &[McpServerInjection],
+        env_overlay: &aio_platform::EnvOverlay,
+    ) -> Result<(Arc<Self>, InitializeInfo, mpsc::UnboundedReceiver<AgentEvent>)> {
+        let (process, mut lines) =
+            StdioProcess::spawn_with_overlay(env, agy_bin, &["acp", "--stdio"], cwd, env_overlay)?;
         let (event_tx, event_rx) = mpsc::unbounded_channel::<AgentEvent>();
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let turn_saw_output = Arc::new(AtomicBool::new(false));

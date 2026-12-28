@@ -8,6 +8,8 @@ use aio_platform::ExecutionEnv;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
 
+use crate::agents::ResolvedAgentProxy;
+
 /// Maximum number of install log lines retained in memory for UI display.
 pub const MAX_INSTALL_LOG_LINES: usize = 80;
 
@@ -285,18 +287,52 @@ pub async fn quick_probe_agent(kind: AgentKind, env: &ExecutionEnv) -> AgentQuic
     }
 }
 
+/// Builds a Windows PowerShell snippet configuring `.NET WebRequest.DefaultWebProxy` so
+/// Windows PowerShell 5.1 (`irm` / `Invoke-WebRequest` inside downloaded `install.ps1`) honors
+/// the user's configured HTTP/HTTPS proxy or Direct override.
+pub fn powershell_proxy_prelude(proxy: &ResolvedAgentProxy) -> String {
+    match proxy {
+        ResolvedAgentProxy::System => String::new(),
+        ResolvedAgentProxy::Direct => {
+            "[System.Net.WebRequest]::DefaultWebProxy = [System.Net.GlobalProxySelection]::GetEmptyWebProxy(); ".to_owned()
+        }
+        ResolvedAgentProxy::Custom { url, .. } => {
+            let lower = url.to_ascii_lowercase();
+            // .NET Framework 4.x WebProxy supports http:// and https:// schemes.
+            if lower.starts_with("http://") || lower.starts_with("https://") {
+                let escaped = url.replace('\'', "''");
+                format!(
+                    "[System.Net.WebRequest]::DefaultWebProxy = New-Object System.Net.WebProxy('{escaped}'); "
+                )
+            } else {
+                String::new()
+            }
+        }
+    }
+}
+
 /// Executes the official installer for `kind` in `env`, streaming stdout/stderr lines over `tx`
 /// and verifying the installed binary path upon exit.
 pub async fn run_agent_install(
     kind: AgentKind,
     env: ExecutionEnv,
+    proxy: ResolvedAgentProxy,
     tx: mpsc::UnboundedSender<AgentInstallEvent>,
 ) {
-    let spec = install_spec_for(kind, &env);
+    let mut spec = install_spec_for(kind, &env);
     let _ = tx.send(AgentInstallEvent::Log(format!("$ {}", spec.display_command)));
+    if spec.program.eq_ignore_ascii_case("powershell.exe") {
+        let prelude = powershell_proxy_prelude(&proxy);
+        if !prelude.is_empty()
+            && let Some(cmd_arg) = spec.args.last_mut()
+        {
+            *cmd_arg = format!("{prelude}{cmd_arg}");
+        }
+    }
 
+    let overlay = proxy.to_env_overlay();
     let arg_refs: Vec<&str> = spec.args.iter().map(String::as_str).collect();
-    let mut handle = match env.spawn_piped(&spec.program, &arg_refs, None) {
+    let mut handle = match env.spawn_piped_with_env(&spec.program, &arg_refs, None, &overlay) {
         Ok(h) => h,
         Err(err) => {
             let _ = tx.send(AgentInstallEvent::Finished(AgentInstallOutcome::Failed {
@@ -416,6 +452,7 @@ pub async fn run_agent_login(
     kind: AgentKind,
     env: ExecutionEnv,
     resolved_binary: Option<String>,
+    proxy: ResolvedAgentProxy,
     tx: mpsc::UnboundedSender<AgentLoginEvent>,
 ) {
     let binary = match resolved_binary.filter(|s| !s.trim().is_empty()) {
@@ -432,7 +469,8 @@ pub async fn run_agent_login(
         },
     };
 
-    let mut handle = match env.spawn_piped(&binary, &["login"], None) {
+    let overlay = proxy.to_env_overlay();
+    let mut handle = match env.spawn_piped_with_env(&binary, &["login"], None, &overlay) {
         Ok(h) => h,
         Err(err) => {
             let _ = tx.send(AgentLoginEvent::Finished(Err(format!(
@@ -585,6 +623,30 @@ mod tests {
         assert_eq!(
             format_login_command(AgentKind::Agy, None, false),
             "agy login"
+        );
+    }
+
+    #[test]
+    fn powershell_proxy_prelude_covers_system_direct_http_and_socks() {
+        assert_eq!(powershell_proxy_prelude(&ResolvedAgentProxy::System), "");
+        assert!(
+            powershell_proxy_prelude(&ResolvedAgentProxy::Direct)
+                .contains("GetEmptyWebProxy()")
+        );
+        assert!(
+            powershell_proxy_prelude(&ResolvedAgentProxy::Custom {
+                url: "http://127.0.0.1:7897".into(),
+                no_proxy: String::new(),
+            })
+            .contains("New-Object System.Net.WebProxy('http://127.0.0.1:7897')")
+        );
+        // .NET WebProxy does not support socks5:// directly; curl/env vars handle SOCKS5.
+        assert_eq!(
+            powershell_proxy_prelude(&ResolvedAgentProxy::Custom {
+                url: "socks5://127.0.0.1:7897".into(),
+                no_proxy: String::new(),
+            }),
+            ""
         );
     }
 }

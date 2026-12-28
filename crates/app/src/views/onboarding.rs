@@ -232,10 +232,11 @@ impl AioApp {
         card.version = None;
 
         let runtime = self.service.runtime().clone();
+        let proxy = self.service.agent_resolved_proxy(kind, &env);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AgentInstallEvent>();
         let install_env = env.clone();
         let install_handle = runtime.spawn(async move {
-            run_agent_install(kind, install_env, tx).await;
+            run_agent_install(kind, install_env, proxy, tx).await;
         });
 
         let task = cx.spawn(async move |this, cx| {
@@ -358,10 +359,11 @@ impl AioApp {
         card.login_error = None;
 
         let runtime = self.service.runtime().clone();
+        let proxy = self.service.agent_resolved_proxy(kind, &env);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AgentLoginEvent>();
         let login_env = env.clone();
         let login_handle = runtime.spawn(async move {
-            run_agent_login(kind, login_env, resolved_binary, tx).await;
+            run_agent_login(kind, login_env, resolved_binary, proxy, tx).await;
         });
 
         let auto_open_wsl_url = env.is_wsl();
@@ -472,7 +474,8 @@ impl AioApp {
                     let mut report = aio_agent::AgentReport::default();
                     report.health.binary_path = Some(bin.clone());
                     report.health.installed = true;
-                    let target = Target::new(&env, &bin, &cwd);
+                    let target = Target::new(&env, &bin, &cwd)
+                        .with_env_overlay(service.agent_proxy_overlay(kind, &env));
                     let _ = tokio::time::timeout(
                         Duration::from_secs(30),
                         service.provider(kind).probe(target, &mut report),

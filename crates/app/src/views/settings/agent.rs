@@ -4,7 +4,8 @@ use aio_agent::{AgentKind, AgentReport, SelectOption};
 use aio_platform::ExecutionEnv;
 use aio_workbench::{
     AUTO_SUMMARIZE_TURN_THRESHOLD_MAX, AUTO_SUMMARIZE_TURN_THRESHOLD_MIN, AgentConfig,
-    AgentSettings, HandoffMode, clamp_handoff_threshold,
+    AgentProxyOverride, AgentProxyPolicy, AgentProxySettings, AgentSettings, HandoffMode,
+    ProxyMode, clamp_handoff_threshold,
 };
 use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
@@ -13,6 +14,7 @@ use gpui::{
 use gpui_component::{
     ActiveTheme as _, Sizable,
     button::{Button, ButtonVariants},
+    input::Input,
     menu::PopupMenuItem,
     switch::Switch,
 };
@@ -63,7 +65,7 @@ impl AioApp {
     pub(super) fn edit_agent(
         &mut self,
         kind: AgentKind,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let settings = self.service.agent_settings();
@@ -75,6 +77,12 @@ impl AioApp {
         self.editor.effort = config.effort.clone();
         self.editor.feedback = None;
         self.editor.path = config.path(&env).map(str::to_owned);
+        self.editor.agent_proxy_policy = config.proxy.policy;
+        let agent_proxy_url = config.proxy.url.clone();
+        self.editor
+            .agent_proxy_url_input
+            .update(cx, |st, cx| st.set_value(agent_proxy_url, window, cx));
+        self.sync_global_proxy_editor(&settings.proxy, &env, window, cx);
         // Reuse cached CLI binary path from the current environment report when available so
         // switching cards or re-entering Settings does not spawn redundant path lookups.
         let cached_binary = self
@@ -165,6 +173,130 @@ impl AioApp {
         cx.notify();
     }
 
+    fn sync_global_proxy_editor(
+        &mut self,
+        proxy: &AgentProxySettings,
+        env: &ExecutionEnv,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.editor.global_proxy_mode = proxy.mode;
+        self.editor.proxy_feedback = None;
+        let url = proxy.url.clone();
+        self.editor
+            .global_proxy_url_input
+            .update(cx, |st, cx| st.set_value(url, window, cx));
+        let wsl_url = match env {
+            ExecutionEnv::Wsl { distro } => proxy.wsl_urls.get(distro).cloned().unwrap_or_default(),
+            ExecutionEnv::Local => String::new(),
+        };
+        self.editor
+            .global_proxy_wsl_url_input
+            .update(cx, |st, cx| st.set_value(wsl_url, window, cx));
+        let no_proxy = proxy.no_proxy.clone();
+        self.editor
+            .global_proxy_no_proxy_input
+            .update(cx, |st, cx| st.set_value(no_proxy, window, cx));
+    }
+
+    fn save_global_proxy(&mut self, cx: &mut Context<Self>) {
+        let mut settings = self.service.agent_settings();
+        let env = self.editor.env();
+        let url = self
+            .editor
+            .global_proxy_url_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        let no_proxy = self
+            .editor
+            .global_proxy_no_proxy_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        settings.proxy.mode = self.editor.global_proxy_mode;
+        settings.proxy.url = url;
+        settings.proxy.no_proxy = no_proxy;
+        if let ExecutionEnv::Wsl { distro } = &env {
+            let wsl_url = self
+                .editor
+                .global_proxy_wsl_url_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_owned();
+            settings.proxy.set_wsl_url(distro, Some(wsl_url));
+        }
+
+        match self.service.save_agent_settings(settings) {
+            Ok(()) => {
+                self.editor.proxy_feedback = Some(Ok(()));
+                let scope_project = self.current_scope().1;
+                for enabled in self.service.agent_settings().enabled() {
+                    self.service
+                        .refresh_agent_for_env(enabled, env.clone(), true);
+                    self.service
+                        .refresh_agent(enabled, scope_project.clone(), true);
+                }
+                self.show_toast("已保存智能体网络代理配置", cx);
+            }
+            Err(err) => {
+                self.editor.proxy_feedback = Some(Err(err.to_string()));
+            }
+        }
+        cx.notify();
+    }
+
+    fn detect_system_proxy_into_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editor.proxy_detecting {
+            return;
+        }
+        self.editor.proxy_detecting = true;
+        self.editor.proxy_feedback = None;
+        let env = self.editor.env();
+        let runtime = self.service.runtime().clone();
+        let is_wsl = env.is_wsl();
+        let target_url_input = if is_wsl {
+            self.editor.global_proxy_wsl_url_input.clone()
+        } else {
+            self.editor.global_proxy_url_input.clone()
+        };
+        let fallback_url_input = self.editor.global_proxy_url_input.clone();
+        let handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let detected = runtime
+                .spawn(async move { env.detect_system_proxy().await })
+                .await
+                .ok()
+                .flatten();
+            let _ = this.update(cx, |app, cx| {
+                app.editor.proxy_detecting = false;
+                if let Some(url) = detected {
+                    app.editor.global_proxy_mode = ProxyMode::Custom;
+                    let url_for_input = url.clone();
+                    let _ = handle.update(cx, |_, window, cx| {
+                        let main_empty = fallback_url_input.read(cx).value().trim().is_empty();
+                        if !is_wsl || main_empty {
+                            fallback_url_input
+                                .update(cx, |st, cx| st.set_value(url_for_input.clone(), window, cx));
+                        } else {
+                            target_url_input
+                                .update(cx, |st, cx| st.set_value(url_for_input, window, cx));
+                        }
+                    });
+                    app.show_toast(format!("已读取系统代理：{url}（点击「保存代理」生效）"), cx);
+                } else {
+                    app.show_toast("未检测到系统代理配置，请手动填写代理地址", cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn save_parameters(&mut self, cx: &mut Context<Self>) {
         let mut settings = self.service.agent_settings();
         let kind = self.editor.kind;
@@ -172,12 +304,25 @@ impl AioApp {
             return;
         };
         let env = self.editor.env();
+        let agent_proxy_url = self
+            .editor
+            .agent_proxy_url_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        let new_proxy = AgentProxyOverride {
+            policy: self.editor.agent_proxy_policy,
+            url: agent_proxy_url,
+        };
         let path_changed = config.path(&env) != self.editor.path.as_deref();
+        let proxy_changed = config.proxy != new_proxy;
         config.set_path(&env, self.editor.path.clone());
         config.model = self.editor.model.clone();
         config.mode = self.editor.mode.clone();
         config.effort = self.editor.effort.clone();
-        self.save_settings(settings, path_changed.then_some(kind), cx);
+        config.proxy = new_proxy;
+        self.save_settings(settings, (path_changed || proxy_changed).then_some(kind), cx);
     }
 
     fn setting_choices(
@@ -619,6 +764,7 @@ impl AioApp {
                     .when_some(status_strip, |card, strip| card.child(strip))
                     .child(self.general_settings(config, &report, path_changed, cx)),
             )
+            .child(self.proxy_settings_card(&settings.proxy, &env, cx))
             .child(self.handoff_settings_card(
                 settings.handoff_mode,
                 settings.handoff_auto_turns,
@@ -877,6 +1023,229 @@ impl AioApp {
                     )
                 }),
         )
+    }
+
+    fn proxy_settings_card(
+        &self,
+        saved: &AgentProxySettings,
+        env: &ExecutionEnv,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let mode = self.editor.global_proxy_mode;
+        let draft_url = self
+            .editor
+            .global_proxy_url_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        let draft_no_proxy = self
+            .editor
+            .global_proxy_no_proxy_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        let wsl_distro = match env {
+            ExecutionEnv::Wsl { distro } => Some(distro.clone()),
+            ExecutionEnv::Local => None,
+        };
+        let draft_wsl_url = self
+            .editor
+            .global_proxy_wsl_url_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        let saved_wsl_url = wsl_distro
+            .as_deref()
+            .and_then(|d| saved.wsl_urls.get(d))
+            .map(|s| s.trim())
+            .unwrap_or("");
+        let dirty = mode != saved.mode
+            || draft_url != saved.url.trim()
+            || draft_no_proxy != saved.no_proxy.trim()
+            || (wsl_distro.is_some() && draft_wsl_url != saved_wsl_url);
+
+        let mode_switcher =
+            crate::ui::segmented_track().children(ProxyMode::ALL.into_iter().map(|opt| {
+                let selected = opt == mode;
+                crate::ui::segmented_item(
+                    SharedString::from(format!("settings-global-proxy-mode-{opt:?}")),
+                    selected,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.editor.global_proxy_mode = opt;
+                    this.editor.proxy_feedback = None;
+                    cx.notify();
+                }))
+                .child(opt.label_zh())
+            }));
+
+        let env_for_cancel = env.clone();
+        let saved_for_cancel = saved.clone();
+        let error_msg = self
+            .editor
+            .proxy_feedback
+            .as_ref()
+            .and_then(|r| r.as_ref().err())
+            .cloned();
+
+        surface_card()
+            .child(setting_row(
+                "全局网络代理",
+                Some(
+                    div()
+                        .text_size(text_micro())
+                        .text_color(c(TEXT_MUTED))
+                        .child("统一作用于所有智能体的对话、探测、安装与登录（可在上方单智能体中单独覆盖）")
+                        .into_any_element(),
+                ),
+                mode_switcher,
+            ))
+            .when(mode == ProxyMode::Custom, |card| {
+                card.child(row_divider())
+                    .child(setting_row(
+                        "代理地址",
+                        Some(
+                            div()
+                                .text_size(text_micro())
+                                .text_color(c(TEXT_MUTED))
+                                .child("支持 http://、https://、socks5://，同时注入 HTTP/HTTPS/ALL 代理变量")
+                                .into_any_element(),
+                        ),
+                        div()
+                            .w(px(340.))
+                            .max_w_full()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.editor.global_proxy_url_input).small()),
+                            )
+                            .child(
+                                compact_button("detect-system-proxy")
+                                    .px_2p5()
+                                    .label(if self.editor.proxy_detecting {
+                                        "读取中…"
+                                    } else {
+                                        "读取系统"
+                                    })
+                                    .loading(self.editor.proxy_detecting)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.detect_system_proxy_into_editor(window, cx);
+                                    })),
+                            ),
+                    ))
+                    .when_some(wsl_distro.clone(), |c_inner, distro| {
+                        c_inner.child(row_divider()).child(setting_row(
+                            "WSL 独立代理地址",
+                            Some(
+                                div()
+                                    .text_size(text_micro())
+                                    .text_color(c(TEXT_MUTED))
+                                    .child(format!(
+                                        "当前环境：{distro} · Mirrored 模式留空即可共用上方地址，NAT 模式可填宿主机 IP"
+                                    ))
+                                    .into_any_element(),
+                            ),
+                            div()
+                                .w(px(340.))
+                                .max_w_full()
+                                .child(Input::new(&self.editor.global_proxy_wsl_url_input).small()),
+                        ))
+                    })
+                    .child(row_divider())
+                    .child(setting_row(
+                        "免代理列表 (NO_PROXY)",
+                        Some(
+                            div()
+                                .text_size(text_micro())
+                                .text_color(c(TEXT_MUTED))
+                                .child("已自动排除 localhost / 127.0.0.1 / ::1，保障本地 MCP 通信不受影响")
+                                .into_any_element(),
+                        ),
+                        div()
+                            .w(px(340.))
+                            .max_w_full()
+                            .child(Input::new(&self.editor.global_proxy_no_proxy_input).small()),
+                    ))
+            })
+            .when_some(error_msg, |card, err| {
+                card.child(
+                    div()
+                        .px_4()
+                        .py_2()
+                        .bg(c(ACCENT_RED_BG))
+                        .border_t_1()
+                        .border_color(c(ACCENT_RED_BORDER))
+                        .text_size(text_caption())
+                        .text_color(c(ACCENT_RED_TEXT))
+                        .child(err),
+                )
+            })
+            .when(dirty || matches!(self.editor.proxy_feedback, Some(Ok(()))), |card| {
+                card.child(
+                    div()
+                        .px_4()
+                        .py_2p5()
+                        .rounded_b(px(RADIUS_LG - 1.0))
+                        .bg(c(BG_INPUT))
+                        .border_t_1()
+                        .border_color(c(BORDER_SUBTLE))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(text_caption())
+                                .text_color(c(if dirty {
+                                    ACCENT_AMBER
+                                } else {
+                                    ACCENT_GREEN
+                                }))
+                                .child(if dirty {
+                                    "有未保存的代理配置更改，保存后空闲会话将自动按新代理重连"
+                                } else {
+                                    "已保存代理配置"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .when(dirty, |d| {
+                                    d.child(
+                                        compact_button("cancel-global-proxy")
+                                            .px_3()
+                                            .label("撤销")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.sync_global_proxy_editor(
+                                                    &saved_for_cancel,
+                                                    &env_for_cancel,
+                                                    window,
+                                                    cx,
+                                                );
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        compact_primary_button("save-global-proxy")
+                                            .px_3()
+                                            .label("保存代理")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.save_global_proxy(cx);
+                                            })),
+                                    )
+                                }),
+                        ),
+                )
+            })
     }
 
     fn handoff_settings_card(
@@ -1166,13 +1535,39 @@ impl AioApp {
                     .unwrap_or_else(|| val.to_owned())
             })
             .unwrap_or_else(|| "跟随原生".into());
+        let agent_proxy_url = self
+            .editor
+            .agent_proxy_url_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        let proxy_dirty = self.editor.agent_proxy_policy != config.proxy.policy
+            || (self.editor.agent_proxy_policy == AgentProxyPolicy::Custom
+                && agent_proxy_url != config.proxy.url.trim());
         let dirty = path_changed
             || self.editor.model != config.model
             || self.editor.mode != config.mode
-            || self.editor.effort != config.effort;
+            || self.editor.effort != config.effort
+            || proxy_dirty;
         let full_access = self.editor.mode.as_deref().is_some_and(|mode| {
             Some(mode) == self.service.provider(kind).full_access_mode()
         });
+        let agent_proxy_switcher = crate::ui::segmented_track().children(
+            AgentProxyPolicy::ALL.into_iter().map(|policy| {
+                let selected = policy == self.editor.agent_proxy_policy;
+                crate::ui::segmented_item(
+                    SharedString::from(format!("settings-agent-proxy-{}-{policy:?}", kind.id())),
+                    selected,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.editor.agent_proxy_policy = policy;
+                    this.editor.feedback = None;
+                    cx.notify();
+                }))
+                .child(policy.label_zh())
+            }),
+        );
 
         div()
             .flex()
@@ -1218,6 +1613,27 @@ impl AioApp {
                     cx,
                 )),
             ))
+            .child(row_divider())
+            .child(setting_row(
+                "网络代理",
+                Some(
+                    div()
+                        .text_size(text_micro())
+                        .text_color(c(TEXT_MUTED))
+                        .child("默认继承下方全局代理配置，仅需差异化走法时单独覆盖")
+                        .into_any_element(),
+                ),
+                agent_proxy_switcher,
+            ))
+            .when(self.editor.agent_proxy_policy == AgentProxyPolicy::Custom, |d| {
+                d.child(row_divider()).child(setting_row(
+                    "独立代理地址",
+                    None,
+                    div()
+                        .w(px(280.))
+                        .child(Input::new(&self.editor.agent_proxy_url_input).small()),
+                ))
+            })
             .when(dirty || matches!(self.editor.feedback, Some(Ok(_))), |d| {
                 d.child(
                     div()

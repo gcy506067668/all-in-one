@@ -87,12 +87,24 @@ impl AgentProvider for Agy {
                 Err(_) => report.warnings.push(format!("{source} 无法解析")),
             }
         }
-        let (client, init, _) = AgyAcpClient::connect(target.env, target.binary, root).await?;
+        let (client, init, _) = AgyAcpClient::connect_with_options(
+            target.env,
+            target.binary,
+            root,
+            &[],
+            &target.env_overlay,
+        )
+        .await?;
         report.health.auth_methods = init.auth_methods;
         client.shutdown().await;
         let usage = target
             .env
-            .exec(target.binary, &["usage", "--json"], None)
+            .exec_with_env(
+                target.binary,
+                &["usage", "--json"],
+                None,
+                &target.env_overlay,
+            )
             .await?;
         let raw = usage.stdout.trim();
         let account = serde_json::from_str::<Value>(&raw[raw.find('{').unwrap_or(0)..]).ok();
@@ -124,24 +136,32 @@ impl AgentProvider for Agy {
     }
 
     async fn connect(&self, target: Target<'_>) -> Result<Connection> {
-        let (client, _, events) = AgyAcpClient::connect_with_mcp(
+        let (client, _, events) = AgyAcpClient::connect_with_options(
             target.env,
             target.binary,
             target.cwd,
             target.mcp_servers,
+            &target.env_overlay,
         )
         .await?;
         Ok(Connection { client, events })
     }
 
     async fn fetch_quota(&self, target: Target<'_>) -> Result<Option<QuotaSnapshot>> {
-        crate::discovery::fetch_quota(target.env, target.binary)
+        crate::discovery::fetch_quota_with_env(target.env, target.binary, &target.env_overlay)
             .await
             .map(Some)
     }
 
     async fn list_sessions(&self, target: Target<'_>) -> Result<Vec<NativeSessionSummary>> {
-        let (client, _, _) = AgyAcpClient::connect(target.env, target.binary, target.cwd).await?;
+        let (client, _, _) = AgyAcpClient::connect_with_options(
+            target.env,
+            target.binary,
+            target.cwd,
+            &[],
+            &target.env_overlay,
+        )
+        .await?;
         let sessions = client.list_sessions(target.cwd).await;
         client.shutdown().await;
         sessions
@@ -152,10 +172,11 @@ impl AgentProvider for Agy {
         ensure!(!id.is_empty(), "Agy 原生会话 ID 不能为空");
         let out = target
             .env
-            .exec(
+            .exec_with_env(
                 target.binary,
                 &["conversations", "clean", "--yes", id],
                 None,
+                &target.env_overlay,
             )
             .await?;
         if out.success() {

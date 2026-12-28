@@ -1,6 +1,8 @@
 pub mod agents;
 pub use agents::{
-    AgentConfig, AgentRegistry, AgentSettings, QUOTA_POLL_INTERVAL_SECS, QuotaState,
+    AgentConfig, AgentProxyOverride, AgentProxyPolicy, AgentProxySettings, AgentRegistry,
+    AgentSettings, ProxyMode, QUOTA_POLL_INTERVAL_SECS, QuotaState, ResolvedAgentProxy,
+    validate_proxy_url,
 };
 pub mod handoff;
 pub mod installer;

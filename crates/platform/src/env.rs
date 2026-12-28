@@ -26,6 +26,39 @@ pub struct CommandOutput {
     pub stderr: String,
 }
 
+/// Explicit environment variable overrides (set and/or unset) applied when spawning or
+/// executing a child process inside an [`ExecutionEnv`].
+///
+/// In WSL environments, overridden keys are appended to `WSLENV` (deduplicated) so they cross
+/// from the Windows host into the Linux guest; removed keys are propagated as empty strings
+/// across `WSLENV` so a guest environment cannot retain a stale inherited value.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EnvOverlay {
+    pub set: Vec<(String, String)>,
+    pub remove: Vec<String>,
+}
+
+impl EnvOverlay {
+    pub fn is_empty(&self) -> bool {
+        self.set.is_empty() && self.remove.is_empty()
+    }
+
+    pub fn with_var(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.set.push((key.into(), value.into()));
+        self
+    }
+
+    pub fn with_removed(mut self, key: impl Into<String>) -> Self {
+        self.remove.push(key.into());
+        self
+    }
+
+    pub fn extend(&mut self, other: &Self) {
+        self.remove.extend(other.remove.iter().cloned());
+        self.set.extend(other.set.iter().cloned());
+    }
+}
+
 impl CommandOutput {
     pub fn success(&self) -> bool {
         self.status_code == Some(0)
@@ -222,7 +255,19 @@ impl ExecutionEnv {
         args: &[&str],
         cwd: Option<&str>,
     ) -> Result<ProcessHandle> {
+        self.spawn_piped_with_env(program, args, cwd, &EnvOverlay::default())
+    }
+
+    /// Same as [`Self::spawn_piped`] with an explicit [`EnvOverlay`].
+    pub fn spawn_piped_with_env(
+        &self,
+        program: &str,
+        args: &[&str],
+        cwd: Option<&str>,
+        overlay: &EnvOverlay,
+    ) -> Result<ProcessHandle> {
         let mut cmd = self.build_command(program, args, cwd);
+        self.apply_env_overlay(&mut cmd, overlay);
         cmd.stdin(Stdio::null());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
@@ -245,7 +290,20 @@ impl ExecutionEnv {
         args: &[&str],
         cwd: Option<&str>,
     ) -> Result<CommandOutput> {
+        self.exec_with_env(program, args, cwd, &EnvOverlay::default())
+            .await
+    }
+
+    /// Same as [`Self::exec`] with an explicit [`EnvOverlay`].
+    pub async fn exec_with_env(
+        &self,
+        program: &str,
+        args: &[&str],
+        cwd: Option<&str>,
+        overlay: &EnvOverlay,
+    ) -> Result<CommandOutput> {
         let mut cmd = self.build_command(program, args, cwd);
+        self.apply_env_overlay(&mut cmd, overlay);
         cmd.kill_on_drop(true);
         cmd.stdin(Stdio::null());
         cmd.stdout(Stdio::piped());
@@ -265,7 +323,7 @@ impl ExecutionEnv {
 
     /// Spawns a long-lived child process with piped stdio (used for ACP JSON-RPC).
     pub fn spawn_stdio(&self, program: &str, args: &[&str], cwd: &str) -> Result<ProcessHandle> {
-        self.spawn_stdio_with_env(program, args, cwd, &[])
+        self.spawn_stdio_with_overlay(program, args, cwd, &EnvOverlay::default())
     }
 
     /// Spawns a long-lived child process with piped stdio and extra environment variables.
@@ -277,22 +335,23 @@ impl ExecutionEnv {
         cwd: &str,
         extra_env: &[(&str, &str)],
     ) -> Result<ProcessHandle> {
-        let mut cmd = self.build_command(program, args, Some(cwd));
-        if !extra_env.is_empty() {
-            for &(k, v) in extra_env {
-                cmd.env(k, v);
-            }
-            if self.is_wsl() {
-                let mut wslenv = std::env::var("WSLENV").unwrap_or_default();
-                for &(k, _) in extra_env {
-                    if !wslenv.is_empty() && !wslenv.ends_with(':') {
-                        wslenv.push(':');
-                    }
-                    wslenv.push_str(k);
-                }
-                cmd.env("WSLENV", wslenv);
-            }
+        let mut overlay = EnvOverlay::default();
+        for &(k, v) in extra_env {
+            overlay.set.push((k.to_owned(), v.to_owned()));
         }
+        self.spawn_stdio_with_overlay(program, args, cwd, &overlay)
+    }
+
+    /// Spawns a long-lived child process with piped stdio and an explicit [`EnvOverlay`].
+    pub fn spawn_stdio_with_overlay(
+        &self,
+        program: &str,
+        args: &[&str],
+        cwd: &str,
+        overlay: &EnvOverlay,
+    ) -> Result<ProcessHandle> {
+        let mut cmd = self.build_command(program, args, Some(cwd));
+        self.apply_env_overlay(&mut cmd, overlay);
         cmd.stdin(Stdio::piped());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
@@ -306,6 +365,89 @@ impl ExecutionEnv {
             child,
             env: self.clone(),
         })
+    }
+
+    fn apply_env_overlay(&self, cmd: &mut Command, overlay: &EnvOverlay) {
+        if overlay.is_empty() {
+            return;
+        }
+        if self.is_wsl() {
+            let mut keys: Vec<&str> = Vec::with_capacity(overlay.remove.len() + overlay.set.len());
+            for key in &overlay.remove {
+                cmd.env(key, "");
+                keys.push(key.as_str());
+            }
+            for (key, value) in &overlay.set {
+                cmd.env(key, value);
+                keys.push(key.as_str());
+            }
+            let existing = std::env::var("WSLENV").unwrap_or_default();
+            cmd.env("WSLENV", merge_wslenv(&existing, &keys));
+        } else {
+            for key in &overlay.remove {
+                cmd.env_remove(key);
+            }
+            for (key, value) in &overlay.set {
+                cmd.env(key, value);
+            }
+        }
+    }
+
+    /// Best-effort detection of an active system proxy URL (from standard environment variables,
+    /// plus Windows Internet Settings Registry on Windows Local, or guest login shell in WSL).
+    pub async fn detect_system_proxy(&self) -> Option<String> {
+        const VARS: [&str; 6] = [
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ];
+        match self {
+            Self::Local => {
+                for key in VARS {
+                    if let Ok(val) = std::env::var(key)
+                        && let Some(normalized) = normalize_detected_proxy_url(&val)
+                    {
+                        return Some(normalized);
+                    }
+                }
+                if cfg!(windows)
+                    && let Ok(out) = self
+                        .exec(
+                            "reg.exe",
+                            &[
+                                "query",
+                                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+                            ],
+                            None,
+                        )
+                        .await
+                    && out.success()
+                {
+                    return parse_windows_reg_proxy(&out.stdout);
+                }
+                None
+            }
+            Self::Wsl { .. } => {
+                let script = "for v in HTTPS_PROXY https_proxy HTTP_PROXY http_proxy ALL_PROXY all_proxy; do val=$(eval printf '%s' \"\\$$v\"); if [ -n \"$val\" ]; then printf '%s' \"$val\"; exit 0; fi; done";
+                if let Ok(out) = self.exec("sh", &["-lc", script], None).await
+                    && out.success()
+                    && let Some(normalized) = normalize_detected_proxy_url(&out.stdout)
+                {
+                    return Some(normalized);
+                }
+                for key in VARS {
+                    if let Ok(val) = std::env::var(key)
+                        && let Some(normalized) = normalize_detected_proxy_url(&val)
+                    {
+                        return Some(normalized);
+                    }
+                }
+                None
+            }
+        }
     }
 
     /// Reads up to `max_bytes` from a file inside the target environment for preview/image display.
@@ -421,6 +563,86 @@ impl ExecutionEnv {
         #[cfg(windows)]
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         cmd
+    }
+}
+
+fn merge_wslenv(existing: &str, keys: &[&str]) -> String {
+    let mut parts: Vec<String> = existing
+        .split(':')
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .collect();
+    for &key in keys {
+        if key.is_empty() {
+            continue;
+        }
+        let already = parts
+            .iter()
+            .any(|p| p.split('/').next().unwrap_or("") == key);
+        if !already {
+            parts.push(key.to_owned());
+        }
+    }
+    parts.join(":")
+}
+
+fn normalize_detected_proxy_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains(char::is_whitespace) {
+        return None;
+    }
+    if trimmed.contains("://") {
+        Some(trimmed.to_owned())
+    } else {
+        Some(format!("http://{trimmed}"))
+    }
+}
+
+fn parse_windows_reg_proxy(output: &str) -> Option<String> {
+    let mut enabled = false;
+    let mut server: Option<&str> = None;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        match parts[0] {
+            "ProxyEnable" => {
+                enabled = parts[2].eq_ignore_ascii_case("0x1") || parts[2] == "1";
+            }
+            "ProxyServer" => {
+                server = Some(parts[2]);
+            }
+            _ => {}
+        }
+    }
+    if !enabled {
+        return None;
+    }
+    let raw = server?;
+    // Windows ProxyServer may be `127.0.0.1:7897` or `http=127.0.0.1:7897;https=127.0.0.1:7897`.
+    if raw.contains('=') {
+        let mut fallback = None;
+        for entry in raw.split(';') {
+            if let Some((proto, addr)) = entry.split_once('=') {
+                let addr = addr.trim();
+                if addr.is_empty() {
+                    continue;
+                }
+                if proto.eq_ignore_ascii_case("https") {
+                    return normalize_detected_proxy_url(addr);
+                }
+                if proto.eq_ignore_ascii_case("http") {
+                    fallback = normalize_detected_proxy_url(addr);
+                } else if fallback.is_none() && proto.eq_ignore_ascii_case("socks") {
+                    fallback = Some(format!("socks5://{addr}"));
+                }
+            }
+        }
+        fallback
+    } else {
+        normalize_detected_proxy_url(raw)
     }
 }
 
@@ -920,5 +1142,44 @@ mod tests {
         );
         assert_eq!(macos_posix_login_shell(Some("/usr/local/bin/nu")), "/bin/zsh");
         assert_eq!(macos_posix_login_shell(None), "/bin/zsh");
+    }
+
+    #[test]
+    fn merge_wslenv_deduplicates_keys_preserving_flags() {
+        assert_eq!(
+            merge_wslenv("WT_SESSION:HTTP_PROXY/u", &["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"]),
+            "WT_SESSION:HTTP_PROXY/u:HTTPS_PROXY:NO_PROXY"
+        );
+        assert_eq!(
+            merge_wslenv("", &["HTTPS_PROXY", "HTTPS_PROXY"]),
+            "HTTPS_PROXY"
+        );
+    }
+
+    #[test]
+    fn parse_windows_reg_proxy_handles_enabled_disabled_and_protocol_map() {
+        let disabled = "\
+    ProxyEnable    REG_DWORD    0x0
+    ProxyServer    REG_SZ       127.0.0.1:7897
+";
+        assert_eq!(parse_windows_reg_proxy(disabled), None);
+
+        let unified = "\
+    ProxyEnable    REG_DWORD    0x1
+    ProxyServer    REG_SZ       127.0.0.1:7897
+";
+        assert_eq!(
+            parse_windows_reg_proxy(unified).as_deref(),
+            Some("http://127.0.0.1:7897")
+        );
+
+        let per_proto = "\
+    ProxyEnable    REG_DWORD    0x1
+    ProxyServer    REG_SZ       http=127.0.0.1:8080;https=127.0.0.1:7897
+";
+        assert_eq!(
+            parse_windows_reg_proxy(per_proto).as_deref(),
+            Some("http://127.0.0.1:7897")
+        );
     }
 }

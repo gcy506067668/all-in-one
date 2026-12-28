@@ -16,7 +16,7 @@ use std::sync::{Arc, RwLock};
 use crate::agents::{AgentRegistry, Agents};
 use aio_agent::{
     AgentClient, AgentEvent, AgentKind, ConfigKey, Connection, ImageAttachment,
-    NativeSessionSummary, PromptInput, RpcId, SessionConfigState, Target,
+    NativeSessionSummary, PromptInput, RpcId, SessionConfigState,
 };
 use aio_platform::worktree::{self, RepoKind};
 use aio_platform::{Database, ExecutionEnv, OsSecretStore};
@@ -1322,7 +1322,8 @@ impl WorkbenchService {
         let binary = self.binary(kind, &project.env).await?;
         tokio::time::timeout(
             std::time::Duration::from_secs(45),
-            self.provider(kind).list_sessions(Target::new(
+            self.provider(kind).list_sessions(self.agent_target(
+                kind,
                 &project.env,
                 &binary,
                 &project.root_path,
@@ -1452,7 +1453,8 @@ impl WorkbenchService {
         } else {
             Vec::new()
         };
-        let target = Target::new(&project.env, &binary, &record.cwd)
+        let target = self
+            .agent_target(kind, &project.env, &binary, &record.cwd)
             .with_mcp_servers(&injected_mcp);
         let Connection { client, mut events } = self.provider(kind).connect(target).await?;
         let config = client
@@ -2410,7 +2412,7 @@ impl WorkbenchService {
                 };
                 let delete_fut = self
                     .provider(kind)
-                    .delete_session(Target::new(&env, &binary, &snap.record.cwd), &native_id);
+                    .delete_session(self.agent_target(kind, &env, &binary, &snap.record.cwd), &native_id);
                 match tokio::time::timeout(std::time::Duration::from_secs(15), delete_fut).await {
                     Ok(Ok(())) => report.native_deleted += 1,
                     Ok(Err(err)) => {
@@ -3820,20 +3822,20 @@ mod tests {
             fn options(&self) -> SessionConfigState {
                 SessionConfigState::default()
             }
-            async fn probe(&self, _: Target<'_>, _: &mut aio_agent::AgentReport) -> Result<()> {
+            async fn probe(&self, _: aio_agent::Target<'_>, _: &mut aio_agent::AgentReport) -> Result<()> {
                 Ok(())
             }
-            async fn list_sessions(&self, _: Target<'_>) -> Result<Vec<NativeSessionSummary>> {
+            async fn list_sessions(&self, _: aio_agent::Target<'_>) -> Result<Vec<NativeSessionSummary>> {
                 Ok(Vec::new())
             }
-            async fn delete_session(&self, _: Target<'_>, session_id: &str) -> Result<()> {
+            async fn delete_session(&self, _: aio_agent::Target<'_>, session_id: &str) -> Result<()> {
                 if self.fail_id == Some(session_id) {
                     bail!("mock cli delete error");
                 }
                 self.deleted.lock().unwrap().push(session_id.to_owned());
                 Ok(())
             }
-            async fn connect(&self, _: Target<'_>) -> Result<Connection> {
+            async fn connect(&self, _: aio_agent::Target<'_>) -> Result<Connection> {
                 bail!("unused")
             }
         }

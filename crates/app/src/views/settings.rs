@@ -4,10 +4,13 @@ mod cli_picker;
 
 use aio_agent::AgentKind;
 use aio_platform::ExecutionEnv;
+use aio_workbench::{AgentProxyPolicy, ProxyMode};
 use gpui::{
-    Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px,
+    AppContext as _, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div,
+    prelude::FluentBuilder as _, px,
 };
+use gpui_component::input::{InputEvent, InputState};
 
 use super::workspace_sidebar::SidebarLayout;
 use crate::app_view::{AioApp, DomainTab, SettingsSection};
@@ -29,10 +32,47 @@ pub struct AgentEditor {
     mode: Option<String>,
     effort: Option<String>,
     feedback: Option<Result<(), String>>,
+    pub(super) agent_proxy_policy: AgentProxyPolicy,
+    pub(super) agent_proxy_url_input: Entity<InputState>,
+    pub(super) global_proxy_mode: ProxyMode,
+    pub(super) global_proxy_url_input: Entity<InputState>,
+    pub(super) global_proxy_wsl_url_input: Entity<InputState>,
+    pub(super) global_proxy_no_proxy_input: Entity<InputState>,
+    pub(super) proxy_feedback: Option<Result<(), String>>,
+    pub(super) proxy_detecting: bool,
+    _proxy_input_subs: Vec<Subscription>,
 }
 
 impl AgentEditor {
-    pub fn new(kind: AgentKind, _window: &mut Window, _cx: &mut Context<AioApp>) -> Self {
+    pub fn new(kind: AgentKind, window: &mut Window, cx: &mut Context<AioApp>) -> Self {
+        let agent_proxy_url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("例如 http://127.0.0.1:7897 或 socks5://127.0.0.1:7897")
+        });
+        let global_proxy_url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("例如 http://127.0.0.1:7897 或 socks5://127.0.0.1:7897")
+        });
+        let global_proxy_wsl_url_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("留空则共用上方地址（NAT 模式可填宿主机 IP）")
+        });
+        let global_proxy_no_proxy_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("可选，如 .corp.local,10.0.0.0/8")
+        });
+        let mut subs = Vec::with_capacity(4);
+        for input in [
+            &agent_proxy_url_input,
+            &global_proxy_url_input,
+            &global_proxy_wsl_url_input,
+            &global_proxy_no_proxy_input,
+        ] {
+            subs.push(cx.subscribe(input, |this, _, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.editor.proxy_feedback = None;
+                    cx.notify();
+                }
+            }));
+        }
         Self {
             kind,
             env: ExecutionEnv::Local,
@@ -44,6 +84,15 @@ impl AgentEditor {
             mode: None,
             effort: None,
             feedback: None,
+            agent_proxy_policy: AgentProxyPolicy::Inherit,
+            agent_proxy_url_input,
+            global_proxy_mode: ProxyMode::System,
+            global_proxy_url_input,
+            global_proxy_wsl_url_input,
+            global_proxy_no_proxy_input,
+            proxy_feedback: None,
+            proxy_detecting: false,
+            _proxy_input_subs: subs,
         }
     }
 

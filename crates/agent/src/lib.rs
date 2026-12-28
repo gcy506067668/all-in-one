@@ -5,7 +5,7 @@ pub mod stdio_rpc;
 pub mod types;
 pub use types::*;
 
-use aio_platform::ExecutionEnv;
+use aio_platform::{EnvOverlay, ExecutionEnv};
 pub use async_trait::async_trait;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -99,6 +99,7 @@ pub struct Target<'a> {
     pub binary: &'a str,
     pub cwd: &'a str,
     pub mcp_servers: &'a [McpServerInjection],
+    pub env_overlay: EnvOverlay,
 }
 
 impl<'a> Target<'a> {
@@ -108,11 +109,17 @@ impl<'a> Target<'a> {
             binary,
             cwd,
             mcp_servers: &[],
+            env_overlay: EnvOverlay::default(),
         }
     }
 
     pub fn with_mcp_servers(mut self, mcp_servers: &'a [McpServerInjection]) -> Self {
         self.mcp_servers = mcp_servers;
+        self
+    }
+
+    pub fn with_env_overlay(mut self, env_overlay: EnvOverlay) -> Self {
+        self.env_overlay = env_overlay;
         self
     }
 
