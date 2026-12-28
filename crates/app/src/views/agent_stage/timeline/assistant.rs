@@ -317,39 +317,95 @@ impl AioApp {
                 col.child(super::render_agent_speaker_header(kind).px_0())
             })
             .when(!markdown_body.trim().is_empty(), |d| {
-                let tv_state = self.cached_timeline_text_view(
-                    rctx,
-                    format!("md-{session_id}-{idx}"),
-                    true,
-                    markdown_body,
-                    || markdown_body.to_owned(),
-                    cx,
-                );
-                d.child(
-                    div()
+                let segments =
+                    crate::views::markdown::split_markdown_mermaid_segments(markdown_body);
+                if segments.len() == 1
+                    && let crate::views::markdown::MarkdownSegment::Prose(prose) = segments[0]
+                {
+                    let tv_state = self.cached_timeline_text_view(
+                        rctx,
+                        format!("md-{session_id}-{idx}"),
+                        true,
+                        prose,
+                        || prose.to_owned(),
+                        cx,
+                    );
+                    d.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .typo_body()
+                            .text_color(c(crate::theme::TEXT_PROSE))
+                            .child(
+                                apply_prose_text_view(TextView::new(&tv_state))
+                                    .selectable(true)
+                                    .on_link_click(move |href, _ev, window, cx| {
+                                        let target = href.to_string();
+                                        if target.starts_with("http://")
+                                            || target.starts_with("https://")
+                                        {
+                                            cx.open_url(&target);
+                                            return;
+                                        }
+                                        if let Some(app) = weak_app.upgrade() {
+                                            app.update(cx, |this, cx| {
+                                                this.open_preview(target, false, window, cx);
+                                            });
+                                        }
+                                    }),
+                            ),
+                    )
+                } else {
+                    let mut md_col = div()
                         .w_full()
                         .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_2p5()
                         .typo_body()
-                        .text_color(c(crate::theme::TEXT_PROSE))
-                        .child(
-                            apply_prose_text_view(TextView::new(&tv_state))
-                                .selectable(true)
-                                .on_link_click(move |href, _ev, window, cx| {
-                                    let target = href.to_string();
-                                    if target.starts_with("http://")
-                                        || target.starts_with("https://")
-                                    {
-                                        cx.open_url(&target);
-                                        return;
-                                    }
-                                    if let Some(app) = weak_app.upgrade() {
-                                        app.update(cx, |this, cx| {
-                                            this.open_preview(target, false, window, cx);
-                                        });
-                                    }
-                                }),
-                        ),
-                )
+                        .text_color(c(crate::theme::TEXT_PROSE));
+                    for (seg_idx, seg) in segments.into_iter().enumerate() {
+                        match seg {
+                            crate::views::markdown::MarkdownSegment::Prose(prose) => {
+                                let tv_state = self.cached_timeline_text_view(
+                                    rctx,
+                                    format!("md-{session_id}-{idx}-p{seg_idx}"),
+                                    true,
+                                    prose,
+                                    || prose.to_owned(),
+                                    cx,
+                                );
+                                let link_app = weak_app.clone();
+                                md_col = md_col.child(
+                                    apply_prose_text_view(TextView::new(&tv_state))
+                                        .selectable(true)
+                                        .on_link_click(move |href, _ev, window, cx| {
+                                            let target = href.to_string();
+                                            if target.starts_with("http://")
+                                                || target.starts_with("https://")
+                                            {
+                                                cx.open_url(&target);
+                                                return;
+                                            }
+                                            if let Some(app) = link_app.upgrade() {
+                                                app.update(cx, |this, cx| {
+                                                    this.open_preview(target, false, window, cx);
+                                                });
+                                            }
+                                        }),
+                                );
+                            }
+                            crate::views::markdown::MarkdownSegment::Mermaid(code) => {
+                                md_col = md_col.child(crate::views::mermaid::render_mermaid_card(
+                                    format!("md-{session_id}-{idx}-m{seg_idx}"),
+                                    code,
+                                    cx,
+                                ));
+                            }
+                        }
+                    }
+                    d.child(md_col)
+                }
             })
             .when_some(interactive_prompt, |d, prompt| {
                 d.child(self.render_interactive_choice_prompt(rctx, idx, prompt, cx))

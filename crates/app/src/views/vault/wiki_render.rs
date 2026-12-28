@@ -13,7 +13,6 @@ use gpui_component::Sizable as _;
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::Input;
 use gpui_component::popover::Popover;
-use gpui_component::text::TextView;
 
 use super::{VaultEvent, VaultView};
 use crate::theme::{
@@ -1088,13 +1087,27 @@ impl VaultView {
                         }
                     }
                 };
-                // RefCell borrow is dropped before calling `markdown_cache.get_or_update(..., cx)`.
-                let tv_state = self.markdown_cache.get_or_update(
-                    &format!("wiki-md-{rel_path}"),
+                // RefCell borrow is dropped before calling `render_markdown_with_mermaid_links`.
+                let weak_vault = cx.entity().downgrade();
+                let weak_vault_links = weak_vault.clone();
+                let md_key = format!("wiki-md-{rel_path}");
+                let md_body = crate::views::markdown::render_markdown_with_mermaid_links(
+                    &self.markdown_cache,
+                    &md_key,
                     &rendered_md,
+                    move |target, _window, cx| {
+                        if target.starts_with("http://") || target.starts_with("https://") {
+                            cx.open_url(&target);
+                            return;
+                        }
+                        if let Some(vault) = weak_vault_links.upgrade() {
+                            vault.update(cx, |this, cx| {
+                                this.open_wiki_href(&target, cx);
+                            });
+                        }
+                    },
                     cx,
                 );
-                let weak_vault = cx.entity().downgrade();
                 let has_meta_row = !doc.summary.updated_at.trim().is_empty()
                     || !doc.summary.tags.is_empty()
                     || !doc.sources.is_empty()
@@ -1204,24 +1217,7 @@ impl VaultView {
                             .text_size(crate::theme::text_body())
                             .line_height(crate::theme::lh_body())
                             .text_color(c(TEXT_PRIMARY))
-                            .child(
-                                crate::theme::apply_prose_text_view(TextView::new(&tv_state))
-                                    .selectable(true)
-                                    .on_link_click(move |href, _ev, _window, cx| {
-                                        let target = href.to_string();
-                                        if target.starts_with("http://")
-                                            || target.starts_with("https://")
-                                        {
-                                            cx.open_url(&target);
-                                            return;
-                                        }
-                                        if let Some(vault) = weak_vault.upgrade() {
-                                            vault.update(cx, |this, cx| {
-                                                this.open_wiki_href(&target, cx);
-                                            });
-                                        }
-                                    }),
-                            ),
+                            .child(md_body),
                     )
                     .when(
                         !doc.resolved_outgoing.is_empty() || !doc.backlinks.is_empty(),

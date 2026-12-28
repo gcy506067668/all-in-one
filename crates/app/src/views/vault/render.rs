@@ -13,7 +13,6 @@ use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
-use gpui_component::text::TextView;
 use std::collections::BTreeSet;
 
 use super::{VaultEvent, VaultView};
@@ -936,7 +935,8 @@ impl VaultView {
                         },
                     )
                     .when(!entry.notes.trim().is_empty(), |col| {
-                        let tv_state = self.markdown_cache.get_or_update(
+                        let notes_body = crate::views::markdown::render_markdown_with_mermaid(
+                            &self.markdown_cache,
                             &format!("sec-notes-{}", entry.id),
                             &entry.notes,
                             cx,
@@ -947,14 +947,7 @@ impl VaultView {
                                 .flex_col()
                                 .gap_2()
                                 .child(section_heading("备注"))
-                                .child(
-                                    surface_card().px_4().py_3().child(
-                                        crate::theme::apply_prose_text_view(TextView::new(
-                                            &tv_state,
-                                        ))
-                                        .selectable(true),
-                                    ),
-                                ),
+                                .child(surface_card().px_4().py_3().child(notes_body)),
                         )
                     }),
             )

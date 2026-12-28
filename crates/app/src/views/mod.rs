@@ -11,6 +11,7 @@ pub mod inspector;
 pub mod machine_popover;
 pub mod markdown;
 pub mod markdown_editor;
+pub mod mermaid;
 pub mod modals;
 pub mod onboarding;
 pub mod remote_settings;

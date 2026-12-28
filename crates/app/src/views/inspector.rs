@@ -4,7 +4,6 @@ use gpui::{
     StatefulInteractiveElement, Styled, div, img, prelude::FluentBuilder as _, px, relative,
 };
 use gpui_component::input::Editor;
-use gpui_component::text::TextView;
 
 use crate::app_view::{AioApp, InspectorTab};
 use crate::theme::{
@@ -468,9 +467,33 @@ impl AioApp {
                         render_diff_block(content).into_any_element()
                     } else {
                         let base_dir = parent_dir;
-                        let tv_state = self.preview_markdown_cache.get_or_update(
+                        let md_el = crate::views::markdown::render_markdown_with_mermaid_links(
+                            &self.preview_markdown_cache,
                             &format!("preview-md-{path}"),
                             content,
+                            move |target, window, cx| {
+                                if target.starts_with("http://") || target.starts_with("https://") {
+                                    cx.open_url(&target);
+                                    return;
+                                }
+                                let resolved = if target.starts_with('/')
+                                    || target.starts_with("file://")
+                                    || base_dir.is_empty()
+                                {
+                                    target
+                                } else {
+                                    format!(
+                                        "{}/{}",
+                                        base_dir.trim_end_matches('/'),
+                                        target.trim_start_matches("./")
+                                    )
+                                };
+                                if let Some(app) = weak_app.upgrade() {
+                                    app.update(cx, |this, cx| {
+                                        this.open_preview(resolved, false, window, cx);
+                                    });
+                                }
+                            },
                             cx,
                         );
                         div()
@@ -478,36 +501,7 @@ impl AioApp {
                             .text_size(crate::theme::text_body())
                             .line_height(crate::theme::lh_body())
                             .text_color(c(TEXT_PRIMARY))
-                            .child(
-                                crate::theme::apply_prose_text_view(TextView::new(&tv_state))
-                                    .selectable(true)
-                                    .on_link_click(move |href, _ev, window, cx| {
-                                        let target = href.to_string();
-                                        if target.starts_with("http://")
-                                            || target.starts_with("https://")
-                                        {
-                                            cx.open_url(&target);
-                                            return;
-                                        }
-                                        let resolved = if target.starts_with('/')
-                                            || target.starts_with("file://")
-                                            || base_dir.is_empty()
-                                        {
-                                            target
-                                        } else {
-                                            format!(
-                                                "{}/{}",
-                                                base_dir.trim_end_matches('/'),
-                                                target.trim_start_matches("./")
-                                            )
-                                        };
-                                        if let Some(app) = weak_app.upgrade() {
-                                            app.update(cx, |this, cx| {
-                                                this.open_preview(resolved, false, window, cx);
-                                            });
-                                        }
-                                    }),
-                            )
+                            .child(md_el)
                             .into_any_element()
                     }
                 }

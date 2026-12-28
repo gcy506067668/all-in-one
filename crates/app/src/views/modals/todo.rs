@@ -8,7 +8,6 @@ use gpui_component::{
     button::{Button, ButtonVariants as _},
     input::{Input, Textarea},
     popover::Popover,
-    text::TextView,
 };
 
 use super::{inline_error, modal_footer, modal_shell};
@@ -17,7 +16,7 @@ use crate::theme::{
     ACCENT_AMBER, ACCENT_BLUE, ACCENT_GREEN, ACCENT_RED, ACCENT_RED_BG, BG_ACTIVE, BG_CARD,
     BG_HOVER, BG_INPUT, BG_PANEL, BORDER_STRONG, BORDER_SUBTLE, CTA_BG, CTA_FG, IconName,
     ModalSize, RADIUS_LG, RADIUS_MD, RADIUS_SM, TEXT_MUTED, TEXT_PRIMARY, TEXT_PROSE,
-    TEXT_SECONDARY, TypographyExt as _, apply_prose_text_view, c, compact_button, icon,
+    TEXT_SECONDARY, TypographyExt as _, c, compact_button, icon,
     primary_button, text_caption, text_micro, text_ui, tip,
 };
 use crate::ui::{
@@ -406,9 +405,12 @@ impl AioApp {
         let preview_view = if editor_mode != MarkdownEditorMode::Edit {
             let draft_md = self.todo_drawer.editor_detail_input.read(cx).value();
             (!draft_md.trim().is_empty()).then(|| {
-                self.todo_drawer
-                    .detail_md_cache
-                    .get_or_update("todo-editor-preview", &draft_md, cx)
+                crate::views::markdown::render_markdown_with_mermaid(
+                    &self.todo_drawer.detail_md_cache,
+                    "todo-editor-preview",
+                    &draft_md,
+                    cx,
+                )
             })
         } else {
             None
@@ -600,16 +602,13 @@ impl AioApp {
                                         .px_5()
                                         .py_4()
                                         .child(match preview_view {
-                                            Some(tv_state) => div()
+                                            Some(md_el) => div()
                                                 .w_full()
                                                 .min_w_0()
                                                 .flex_shrink_0()
                                                 .typo_body()
                                                 .text_color(c(TEXT_PROSE))
-                                                .child(
-                                                    apply_prose_text_view(TextView::new(&tv_state))
-                                                        .selectable(true),
-                                                )
+                                                .child(md_el)
                                                 .into_any_element(),
                                             None => div()
                                                 .w_full()
@@ -775,7 +774,8 @@ impl AioApp {
         );
 
         let detail_view = (!item.detail.trim().is_empty()).then(|| {
-            self.todo_drawer.detail_md_cache.get_or_update(
+            crate::views::markdown::render_markdown_with_mermaid(
+                &self.todo_drawer.detail_md_cache,
                 &format!("todo-detail-{}", item.id),
                 &item.detail,
                 cx,
@@ -1021,16 +1021,13 @@ impl AioApp {
                             .flex_col()
                             .gap_4()
                             .child(match detail_view {
-                                Some(tv_state) => div()
+                                Some(md_el) => div()
                                     .w_full()
                                     .min_w_0()
                                     .flex_shrink_0()
                                     .typo_body()
                                     .text_color(c(TEXT_PROSE))
-                                    .child(
-                                        apply_prose_text_view(TextView::new(&tv_state))
-                                            .selectable(true),
-                                    )
+                                    .child(md_el)
                                     .into_any_element(),
                                 None => div()
                                     .w_full()
