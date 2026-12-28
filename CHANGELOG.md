@@ -5,6 +5,22 @@ All notable changes to **All-in-One (`aio`)** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.3] - 2026-12-29
+
+### Added
+- **项目级 MCP 自动注入**：打开会话时自动加载项目目录下的 MCP 配置（兼容 Agy、Codex 与 Git Worktree）；外部克隆仓库首次加载时会弹窗确认信任。
+- **HTTP MCP OAuth 登录与检测**：设置页支持一键打开浏览器完成 HTTP MCP 的 OAuth 授权，登录一次后 Agy 与 Codex 共用，支持自动刷新令牌、取消授权与实时连通性检测。
+- **凭据托管执行**：在对话中 `@主机`、`@数据库`、`@密钥库` 时不再将明文密码传给模型，改为本机直接执行 SSH 命令、数据库查询或通过环境变量运行脚本。
+- **项目自由排序**：侧边栏项目支持拖拽排序，也支持在菜单中上移、下移或移至顶部。
+
+### Changed
+- 移除项目置顶标记，所有项目按自定义顺序统一排列。
+
+### Fixed
+- 修复 Windows 到 WSL 环境下 `NO_PROXY` 环境变量大小写冲突导致内网域名仍走代理的问题，兼容 `*.domain` 通配符与 SOCKS5 代理。
+- 修复删除会话弹窗中选项说明文字超出边界的问题。
+- 修复部分场景下连接失败或配置切换时的进程残留与稳定性问题。
+
 ## [1.0.2] - 2026-12-28
 
 新增内置需求池（To-Do）与会话转沉淀工作流、设置页原生 MCP 与 Skills 双端管理、全局/单智能体网络代理配置、全场景原生 Mermaid 图表渲染，以及队列实时插话、微信图片回复、原生会话同步清理与多轮架构/并发/安全加固。
