@@ -1,13 +1,13 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use aio_agent::AgentKind;
-use aio_workbench::{QuotaState, SessionRecord};
-use chrono::{DateTime, Datelike as _, Duration, Local, NaiveDate};
+use aio_workbench::{DailyTokenUsageRecord, QuotaState};
+use chrono::{DateTime, Datelike as _, Duration, Local, NaiveDate, Weekday};
 use gpui::{
-    Bounds, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels,
-    SharedString, StatefulInteractiveElement, Styled, canvas, div, fill, point,
+    Bounds, Context, InteractiveElement, IntoElement, MouseButton, MouseMoveEvent, ParentElement,
+    Pixels, SharedString, StatefulInteractiveElement, Styled, canvas, div, fill, point,
     prelude::FluentBuilder as _, px, rgba, size,
 };
 
@@ -15,13 +15,15 @@ use super::{modal_footer, modal_shell};
 use crate::app_view::AioApp;
 use crate::charts::{RingGaugeConfig, linear_bar, ring_gauge};
 use crate::theme::{
-    ACCENT_AMBER, ACCENT_BLUE, ACCENT_GREEN, ACCENT_RED, BG_ACTIVE, BG_HOVER, BG_PANEL,
-    BORDER_SUBTLE, IconName, ModalSize, RADIUS_LG, RADIUS_MD, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_SECONDARY, action_button, agent_icon, c, format_pct, format_pct_int, format_tokens, icon,
-    is_light_theme, lh_title, text_caption, text_micro, text_title, text_ui, tip,
+    ACCENT_AMBER, ACCENT_BLUE, ACCENT_GREEN, ACCENT_RED, BG_ACTIVE, BG_FLOAT, BG_HOVER, BG_PANEL,
+    BORDER_FLOAT, BORDER_SUBTLE, IconName, ModalSize, RADIUS_LG, RADIUS_MD, TEXT_MUTED,
+    TEXT_PRIMARY, TEXT_SECONDARY, action_button, agent_icon, c, format_pct, format_pct_int,
+    format_tokens, icon, is_light_theme, lh_title, text_caption, text_micro, text_title, text_ui,
+    tip,
 };
 use crate::ui::{
-    BadgeTone, badge, icon_action_trigger, icon_badge_box, subtle_chip, surface_card,
+    BadgeTone, badge, icon_action_trigger, icon_badge_box, popover_shadow, subtle_chip,
+    surface_card,
 };
 use crate::views::agent_stage::TimelineSlot;
 use crate::views::agent_stage::composer::format_quota_time;
@@ -35,11 +37,16 @@ const HEATMAP_GAP_PX: f32 = 3.0;
 #[derive(Default)]
 pub struct UsageActivityCache {
     entry: RefCell<Option<(AgentKind, NaiveDate, Rc<TokenActivitySummary>)>>,
+    hovered_7d_idx: Cell<Option<usize>>,
+    hovered_heatmap_idx: Cell<Option<usize>>,
+    heatmap_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
 
 impl UsageActivityCache {
     pub fn invalidate(&self) {
         *self.entry.borrow_mut() = None;
+        self.hovered_7d_idx.set(None);
+        self.hovered_heatmap_idx.set(None);
     }
 
     fn get_or_compute(
@@ -56,6 +63,8 @@ impl UsageActivityCache {
         }
         let summary = Rc::new(compute());
         *self.entry.borrow_mut() = Some((kind, today, Rc::clone(&summary)));
+        self.hovered_7d_idx.set(None);
+        self.hovered_heatmap_idx.set(None);
         summary
     }
 }
@@ -74,10 +83,16 @@ impl AioApp {
         let now_local = Local::now();
         let today = now_local.date_naive();
 
-        // Collect real session activity strictly for the currently active Agent (memoized per open modal).
+        // Read per-day token usage ledger strictly for the currently active Agent (memoized per open modal).
         let activity = self.usage_activity_cache.get_or_compute(active_kind, today, || {
-            let all_sessions = self.service.list_sessions(None);
-            aggregate_token_activity(&all_sessions, active_kind, today)
+            let daily_records = self.service.list_daily_token_usage(Some(active_kind));
+            let total_sessions = self
+                .service
+                .list_sessions(None)
+                .into_iter()
+                .filter(|r| r.agent_kind == active_kind)
+                .count();
+            aggregate_token_activity(&daily_records, total_sessions, active_kind, today)
         });
 
         let active_report = self
@@ -206,18 +221,19 @@ impl AioApp {
                     .gap_3p5()
                     .child(
                         // Row 1: Active Agent Quota & 7-Day Activity card
-                        render_agent_overview_card(
+                        self.render_agent_overview_card(
                             active_kind,
                             active_report.health.tier_name.as_deref(),
                             &active_quota,
                             &activity,
                             now_local,
+                            cx,
                         ),
                     )
                     .when_some(snap.as_ref(), |col, s| {
                         col.child(render_current_session_strip(s))
                     })
-                    .child(render_activity_heatmap_card(&activity, today)),
+                    .child(self.render_activity_heatmap_card(&activity, today, cx)),
             )
     }
 
@@ -350,29 +366,44 @@ impl AioApp {
 
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct DailyUsageBucket {
+    tokens: u64,
+    input_tokens: u64,
+    output_tokens: u64,
+    turns: u64,
+}
+
+impl DailyUsageBucket {
+    fn add_record(&mut self, rec: &DailyTokenUsageRecord) {
+        let total = rec.total_tokens();
+        self.tokens = self.tokens.saturating_add(total);
+        self.input_tokens = self.input_tokens.saturating_add(rec.input_tokens);
+        self.output_tokens = self
+            .output_tokens
+            .saturating_add(rec.output_tokens.saturating_add(rec.thought_tokens));
+        self.turns = self.turns.saturating_add(rec.turns);
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 struct TokenActivitySummary {
     total_sessions: usize,
     total_today: u64,
     total_7d: u64,
-    /// Daily totals for `[today - 6, ..., today]` (oldest -> newest).
-    daily_7d: [u64; 7],
+    /// Daily usage buckets for `[today - 6, ..., today]` (oldest -> newest).
+    daily_7d: [DailyUsageBucket; 7],
     total_all: u64,
     heatmap_total: u64,
     active_days: usize,
     /// `HEATMAP_WEEKS * 7` cells starting from the Monday of `HEATMAP_WEEKS - 1` weeks ago.
     heatmap_start: NaiveDate,
-    heatmap_days: Vec<u64>,
-}
-
-fn session_total_tokens(rec: &SessionRecord) -> u64 {
-    rec.total_input_tokens
-        .saturating_add(rec.total_output_tokens)
-        .saturating_add(rec.total_thought_tokens)
+    heatmap_days: Vec<DailyUsageBucket>,
 }
 
 fn aggregate_token_activity(
-    sessions: &[SessionRecord],
+    daily_records: &[DailyTokenUsageRecord],
+    total_sessions: usize,
     agent_kind: AgentKind,
     today: NaiveDate,
 ) -> TokenActivitySummary {
@@ -382,46 +413,113 @@ fn aggregate_token_activity(
     let total_cells = HEATMAP_WEEKS * 7;
 
     let mut summary = TokenActivitySummary {
+        total_sessions,
         heatmap_start,
-        heatmap_days: vec![0; total_cells],
+        heatmap_days: vec![DailyUsageBucket::default(); total_cells],
         ..TokenActivitySummary::default()
     };
     let mut day_totals: HashMap<NaiveDate, u64> = HashMap::new();
 
-    for rec in sessions.iter().filter(|r| r.agent_kind == agent_kind) {
-        summary.total_sessions += 1;
-        let tokens = session_total_tokens(rec);
+    for rec in daily_records.iter().filter(|r| r.agent_kind == agent_kind) {
+        let tokens = rec.total_tokens();
         summary.total_all = summary.total_all.saturating_add(tokens);
 
-        let local_date = DateTime::parse_from_rfc3339(&rec.updated_at)
-            .or_else(|_| DateTime::parse_from_rfc3339(&rec.created_at))
-            .ok()
-            .map(|dt| dt.with_timezone(&Local).date_naive());
-
-        if let Some(day) = local_date {
-            if tokens > 0 {
-                *day_totals.entry(day).or_insert(0) += tokens;
-            }
-            let age_days = (today - day).num_days();
-            if age_days == 0 {
-                summary.total_today = summary.total_today.saturating_add(tokens);
-            }
-            if (0..7).contains(&age_days) {
-                let idx = (6 - age_days) as usize;
-                summary.daily_7d[idx] = summary.daily_7d[idx].saturating_add(tokens);
-                summary.total_7d = summary.total_7d.saturating_add(tokens);
-            }
-            let offset = (day - heatmap_start).num_days();
-            if offset >= 0 && (offset as usize) < total_cells {
-                summary.heatmap_days[offset as usize] =
-                    summary.heatmap_days[offset as usize].saturating_add(tokens);
-                summary.heatmap_total = summary.heatmap_total.saturating_add(tokens);
-            }
+        let Ok(day) = NaiveDate::parse_from_str(&rec.local_date, "%Y-%m-%d") else {
+            continue;
+        };
+        if tokens > 0 {
+            *day_totals.entry(day).or_insert(0) += tokens;
+        }
+        let age_days = (today - day).num_days();
+        if age_days == 0 {
+            summary.total_today = summary.total_today.saturating_add(tokens);
+        }
+        if (0..7).contains(&age_days) {
+            let idx = (6 - age_days) as usize;
+            summary.daily_7d[idx].add_record(rec);
+            summary.total_7d = summary.total_7d.saturating_add(tokens);
+        }
+        let offset = (day - heatmap_start).num_days();
+        if offset >= 0 && (offset as usize) < total_cells {
+            summary.heatmap_days[offset as usize].add_record(rec);
+            summary.heatmap_total = summary.heatmap_total.saturating_add(tokens);
         }
     }
 
     summary.active_days = day_totals.len();
     summary
+}
+
+fn weekday_zh(wd: Weekday) -> &'static str {
+    match wd {
+        Weekday::Mon => "周一",
+        Weekday::Tue => "周二",
+        Weekday::Wed => "周三",
+        Weekday::Thu => "周四",
+        Weekday::Fri => "周五",
+        Weekday::Sat => "周六",
+        Weekday::Sun => "周日",
+    }
+}
+
+fn format_day_relative_label(day: NaiveDate, today: NaiveDate) -> String {
+    match (today - day).num_days() {
+        0 => "今天".to_owned(),
+        1 => "昨天".to_owned(),
+        _ => format!("{}/{} · {}", day.month(), day.day(), weekday_zh(day.weekday())),
+    }
+}
+
+fn format_day_header(day: NaiveDate, today: NaiveDate) -> String {
+    let date_str = day.format("%Y-%m-%d");
+    match (today - day).num_days() {
+        0 => format!("{date_str} · 今天"),
+        1 => format!("{date_str} · 昨天 ({})", weekday_zh(day.weekday())),
+        _ => format!("{date_str} · {}", weekday_zh(day.weekday())),
+    }
+}
+
+fn format_day_usage_tooltip(day: NaiveDate, today: NaiveDate, bucket: &DailyUsageBucket) -> String {
+    let header = format_day_header(day, today);
+    if bucket.tokens == 0 && bucket.turns == 0 {
+        return format!("{header}\n无使用记录");
+    }
+    if bucket.tokens == 0 {
+        return format!("{header}\n0 token · {} 轮对话", bucket.turns);
+    }
+    if bucket.turns > 0 {
+        format!(
+            "{header}\n{} token · {} 轮对话\n输入 {} · 输出 {}",
+            format_tokens_cn(bucket.tokens),
+            bucket.turns,
+            format_tokens_cn(bucket.input_tokens),
+            format_tokens_cn(bucket.output_tokens),
+        )
+    } else {
+        format!(
+            "{header}\n{} token\n输入 {} · 输出 {}",
+            format_tokens_cn(bucket.tokens),
+            format_tokens_cn(bucket.input_tokens),
+            format_tokens_cn(bucket.output_tokens),
+        )
+    }
+}
+
+fn heatmap_hit_test(local_x: f32, local_y: f32, today_offset: i64) -> Option<usize> {
+    if local_x < 0.0 || local_y < 0.0 {
+        return None;
+    }
+    let pitch = HEATMAP_CELL_PX + HEATMAP_GAP_PX;
+    let col = (local_x / pitch).floor() as isize;
+    let row = (local_y / pitch).floor() as isize;
+    if !(0..HEATMAP_WEEKS as isize).contains(&col) || !(0..7).contains(&row) {
+        return None;
+    }
+    let idx = (col as usize) * 7 + (row as usize);
+    if (idx as i64) > today_offset {
+        return None;
+    }
+    Some(idx)
 }
 
 /// Concise Chinese token formatter aligned with Concertino (`22 万`, `1073 万`, `2.93 亿`).
@@ -615,12 +713,15 @@ fn render_quota_ring_gauge(
     )
 }
 
+impl AioApp {
 fn render_agent_overview_card(
+    &self,
     agent_kind: AgentKind,
     tier_name: Option<&str>,
     q_state: &QuotaState,
     stats: &TokenActivitySummary,
     now: DateTime<Local>,
+    cx: &mut Context<Self>,
 ) -> impl IntoElement + use<> {
     let base_accent = match agent_kind {
         AgentKind::Codex => ACCENT_BLUE,
@@ -628,9 +729,16 @@ fn render_agent_overview_card(
     };
     let ring_groups = select_agent_quota_groups(q_state, now);
     let ring_diameter = if ring_groups.len() > 1 { 56.0 } else { 64.0 };
-    let max_7d = stats.daily_7d.iter().copied().max().unwrap_or(0);
+    let max_7d = stats.daily_7d.iter().map(|b| b.tokens).max().unwrap_or(0);
     let empty_bar_bg = c(if is_light_theme() { BG_HOVER } else { BG_ACTIVE });
     let kind_slug = agent_kind.name();
+    let today = now.date_naive();
+    let hovered_7d = self.usage_activity_cache.hovered_7d_idx.get();
+    let active_7d_idx = hovered_7d.unwrap_or(6);
+    let active_7d_day = today - Duration::days((6 - active_7d_idx) as i64);
+    let active_7d_bucket = stats.daily_7d[active_7d_idx];
+    let headline_value = format_tokens_cn(active_7d_bucket.tokens);
+    let headline_label = format_day_relative_label(active_7d_day, today);
 
     surface_card()
         .w_full()
@@ -825,41 +933,87 @@ fn render_agent_overview_card(
                                         .line_height(lh_title())
                                         .font_weight(gpui::FontWeight::BOLD)
                                         .text_color(c(TEXT_PRIMARY))
-                                        .child(format_tokens_cn(stats.total_today)),
+                                        .child(headline_value),
                                 )
                                 .child(
                                     div()
                                         .text_size(text_micro())
-                                        .text_color(c(TEXT_MUTED))
-                                        .child("今天"),
+                                        .text_color(c(if hovered_7d.is_some() {
+                                            base_accent
+                                        } else {
+                                            TEXT_MUTED
+                                        }))
+                                        .child(headline_label),
                                 ),
                         )
                         .child(
                             div()
+                                .id("usage-7d-bars")
                                 .w_full()
                                 .h(px(32.0))
                                 .flex()
                                 .items_end()
                                 .gap(px(5.0))
-                                .children(stats.daily_7d.into_iter().enumerate().map(|(di, val)| {
+                                .children(stats.daily_7d.into_iter().enumerate().map(|(di, bucket)| {
+                                    let val = bucket.tokens;
                                     let bar_h = if max_7d > 0 && val > 0 {
                                         (val as f32 / max_7d as f32 * 28.0).max(5.0)
                                     } else {
                                         4.0
                                     };
+                                    let day = today - Duration::days((6 - di) as i64);
                                     let is_today = di == 6;
+                                    let is_hovered = hovered_7d == Some(di);
                                     let fill_col = if val == 0 {
-                                        empty_bar_bg
-                                    } else if is_today {
+                                        if is_hovered {
+                                            c(TEXT_MUTED).opacity(0.45)
+                                        } else {
+                                            empty_bar_bg
+                                        }
+                                    } else if is_hovered || (hovered_7d.is_none() && is_today) {
                                         c(base_accent)
+                                    } else if hovered_7d.is_some() {
+                                        c(base_accent).opacity(0.38)
                                     } else {
                                         c(base_accent).opacity(0.62)
                                     };
+                                    let bar_tip = SharedString::from(format_day_usage_tooltip(
+                                        day, today, &bucket,
+                                    ));
                                     div()
+                                        .id(SharedString::from(format!(
+                                            "usage-7d-bar-{kind_slug}-{di}"
+                                        )))
                                         .flex_1()
-                                        .h(px(bar_h))
-                                        .rounded(px(3.0))
-                                        .bg(fill_col)
+                                        .h_full()
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_end()
+                                        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                            let cur = this.usage_activity_cache.hovered_7d_idx.get();
+                                            if *hovered {
+                                                if cur != Some(di) {
+                                                    this.usage_activity_cache
+                                                        .hovered_7d_idx
+                                                        .set(Some(di));
+                                                    cx.notify();
+                                                }
+                                            } else if cur == Some(di) {
+                                                this.usage_activity_cache.hovered_7d_idx.set(None);
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .tooltip(move |window, cx| {
+                                            gpui_component::tooltip::Tooltip::new(bar_tip.clone())
+                                                .build(window, cx)
+                                        })
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .h(px(bar_h))
+                                                .rounded(px(3.0))
+                                                .bg(fill_col),
+                                        )
                                 })),
                         )
                         .child(
@@ -874,6 +1028,7 @@ fn render_agent_overview_card(
                         ),
                 ),
         )
+}
 }
 
 /// Compact horizontal strip preserving current session's live context window & token breakdown.
@@ -1023,16 +1178,25 @@ fn heatmap_level_colors() -> [gpui::Hsla; 5] {
     }
 }
 
+impl AioApp {
 fn render_activity_heatmap_card(
+    &self,
     activity: &TokenActivitySummary,
     today: NaiveDate,
+    cx: &mut Context<Self>,
 ) -> impl IntoElement {
     let palette = heatmap_level_colors();
-    let max_day = activity.heatmap_days.iter().copied().max().unwrap_or(0);
+    let max_day = activity
+        .heatmap_days
+        .iter()
+        .map(|b| b.tokens)
+        .max()
+        .unwrap_or(0);
     let levels: Vec<u8> = activity
         .heatmap_days
         .iter()
-        .map(|&v| {
+        .map(|b| {
+            let v = b.tokens;
             if v == 0 || max_day == 0 {
                 0
             } else {
@@ -1072,11 +1236,16 @@ fn render_activity_heatmap_card(
         }
     }
 
+    let hovered_idx = self.usage_activity_cache.hovered_heatmap_idx.get();
+    let bounds_cell = Rc::clone(&self.usage_activity_cache.heatmap_bounds);
+    let bounds_for_move = Rc::clone(&self.usage_activity_cache.heatmap_bounds);
     let levels_for_paint = levels;
     let today_offset = (today - activity.heatmap_start).num_days();
+    let hover_ring_color = c(TEXT_PRIMARY);
     let heatmap_canvas = canvas(
         |_, _, _| {},
         move |bounds: Bounds<Pixels>, _, window, _| {
+            bounds_cell.set(Some(bounds));
             let origin_x = f32::from(bounds.origin.x);
             let origin_y = f32::from(bounds.origin.y);
             for w in 0..HEATMAP_WEEKS {
@@ -1088,22 +1257,111 @@ fn render_activity_heatmap_card(
                     let lvl = levels_for_paint.get(idx).copied().unwrap_or(0) as usize;
                     let x = origin_x + w as f32 * pitch;
                     let y = origin_y + r as f32 * pitch;
-                    window.paint_quad(
-                        fill(
-                            Bounds::new(
-                                point(px(x), px(y)),
-                                size(px(HEATMAP_CELL_PX), px(HEATMAP_CELL_PX)),
-                            ),
-                            palette[lvl],
-                        )
-                        .corner_radii(px(2.5)),
+                    let cell_bounds = Bounds::new(
+                        point(px(x), px(y)),
+                        size(px(HEATMAP_CELL_PX), px(HEATMAP_CELL_PX)),
                     );
+                    if hovered_idx == Some(idx) {
+                        window.paint_quad(
+                            gpui::quad(
+                                cell_bounds,
+                                px(2.5),
+                                palette[lvl],
+                                px(1.5),
+                                hover_ring_color,
+                                gpui::BorderStyle::Solid,
+                            ),
+                        );
+                    } else {
+                        window.paint_quad(fill(cell_bounds, palette[lvl]).corner_radii(px(2.5)));
+                    }
                 }
             }
         },
     )
     .w(px(grid_w))
     .h(px(grid_h));
+
+    let hover_popover = hovered_idx.and_then(|idx| {
+        let bucket = activity.heatmap_days.get(idx)?;
+        let day = activity.heatmap_start + Duration::days(idx as i64);
+        let col = (idx / 7) as f32;
+        let row = (idx % 7) as f32;
+        let cell_center_x = col * pitch + HEATMAP_CELL_PX * 0.5;
+        let cell_y = row * pitch;
+        let card_w = 216.0f32;
+        let left_x = (cell_center_x - card_w * 0.5).clamp(0.0, (grid_w - card_w).max(0.0));
+        let has_tokens = bucket.tokens > 0;
+        let card_h = if has_tokens { 66.0 } else { 46.0 };
+        let top_y = cell_y - card_h - 8.0;
+
+        Some(
+            div()
+                .absolute()
+                .left(px(left_x))
+                .top(px(top_y))
+                .w(px(card_w))
+                .px_2p5()
+                .py_2()
+                .rounded(px(RADIUS_MD))
+                .bg(c(BG_FLOAT))
+                .border_1()
+                .border_color(c(BORDER_FLOAT))
+                .shadow(popover_shadow())
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_size(text_micro())
+                        .text_color(c(TEXT_MUTED))
+                        .child(format_day_header(day, today)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_baseline()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_size(text_caption())
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(c(if has_tokens {
+                                    TEXT_PRIMARY
+                                } else {
+                                    TEXT_MUTED
+                                }))
+                                .child(if has_tokens {
+                                    format!("{} token", format_tokens_cn(bucket.tokens))
+                                } else if bucket.turns > 0 {
+                                    "0 token".to_owned()
+                                } else {
+                                    "无使用记录".to_owned()
+                                }),
+                        )
+                        .when(bucket.turns > 0, |r| {
+                            r.child(
+                                div()
+                                    .text_size(text_micro())
+                                    .text_color(c(TEXT_MUTED))
+                                    .child(format!("· {} 轮对话", bucket.turns)),
+                            )
+                        }),
+                )
+                .when(has_tokens, |col| {
+                    col.child(
+                        div()
+                            .text_size(text_micro())
+                            .text_color(c(TEXT_SECONDARY))
+                            .child(format!(
+                                "输入 {} · 输出 {}",
+                                format_tokens_cn(bucket.input_tokens),
+                                format_tokens_cn(bucket.output_tokens),
+                            )),
+                    )
+                }),
+        )
+    });
 
     let kpi = |label: &'static str, value: String| {
         div()
@@ -1211,14 +1469,48 @@ fn render_activity_heatmap_card(
                 ),
         )
         .child(
-            // 51-week rounded-square contribution heatmap + month axis
+            // 51-week rounded-square contribution heatmap + hover popover + month axis
             div()
                 .w_full()
                 .flex()
                 .flex_col()
                 .items_center()
                 .gap_1p5()
-                .child(heatmap_canvas)
+                .child(
+                    div()
+                        .id("usage-heatmap-grid")
+                        .relative()
+                        .w(px(grid_w))
+                        .h(px(grid_h))
+                        .cursor_pointer()
+                        .on_mouse_move(cx.listener(
+                            move |this, ev: &MouseMoveEvent, _, cx| {
+                                let next = bounds_for_move.get().and_then(|b| {
+                                    let lx = f32::from(ev.position.x - b.origin.x);
+                                    let ly = f32::from(ev.position.y - b.origin.y);
+                                    heatmap_hit_test(lx, ly, today_offset)
+                                });
+                                if this.usage_activity_cache.hovered_heatmap_idx.get() != next {
+                                    this.usage_activity_cache.hovered_heatmap_idx.set(next);
+                                    cx.notify();
+                                }
+                            },
+                        ))
+                        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                            if !*hovered
+                                && this
+                                    .usage_activity_cache
+                                    .hovered_heatmap_idx
+                                    .get()
+                                    .is_some()
+                            {
+                                this.usage_activity_cache.hovered_heatmap_idx.set(None);
+                                cx.notify();
+                            }
+                        }))
+                        .child(heatmap_canvas)
+                        .when_some(hover_popover, |wrap, card| wrap.child(card)),
+                )
                 .child(
                     div()
                         .relative()
@@ -1236,6 +1528,7 @@ fn render_activity_heatmap_card(
                         })),
                 ),
         )
+}
 }
 
 /// Converts raw RFC3339 reset timestamps (`2026-12-30T13:48:39Z`) into human-readable local
@@ -1330,52 +1623,68 @@ mod tests {
     fn token_activity_aggregates_per_agent_7d_and_heatmap_buckets() {
         let now = Local.with_ymd_and_hms(2026, 12, 24, 12, 0, 0).unwrap();
         let today = now.date_naive();
-        let mk = |id: &str, kind: AgentKind, days_ago: i64, in_t: u64, out_t: u64| SessionRecord {
-            id: id.into(),
-            project_id: "p1".into(),
-            agent_kind: kind,
-            native_session_id: None,
-            title: id.into(),
-            cwd: "/tmp".into(),
-            worktree_branch: None,
-            status: aio_workbench::SessionStatus::Idle,
-            model_id: None,
-            thought_level: None,
-            mode_id: None,
-            context_used: 0,
-            context_size: 0,
-            total_input_tokens: in_t,
-            total_output_tokens: out_t,
-            total_thought_tokens: 0,
-            total_cached_tokens: 0,
-            last_error: None,
-            pinned: false,
-            archived: false,
-            title_locked: false,
-            created_at: (now - Duration::days(days_ago)).to_rfc3339(),
-            updated_at: (now - Duration::days(days_ago)).to_rfc3339(),
+        let mk = |kind: AgentKind, days_ago: i64, in_t: u64, out_t: u64, turns: u64| {
+            DailyTokenUsageRecord {
+                local_date: (today - Duration::days(days_ago))
+                    .format("%Y-%m-%d")
+                    .to_string(),
+                agent_kind: kind,
+                input_tokens: in_t,
+                output_tokens: out_t,
+                thought_tokens: 0,
+                cached_tokens: 0,
+                turns,
+            }
         };
-        let sessions = vec![
-            mk("s1", AgentKind::Codex, 0, 120_000, 100_000),
-            mk("s2", AgentKind::Codex, 3, 50_000, 10_000),
-            mk("s3", AgentKind::Agy, 0, 100_000, 60_000),
-            mk("s4", AgentKind::Agy, 14, 40_000, 10_000),
+        let records = vec![
+            mk(AgentKind::Codex, 0, 120_000, 100_000, 3),
+            mk(AgentKind::Codex, 3, 50_000, 10_000, 2),
+            mk(AgentKind::Agy, 0, 100_000, 60_000, 4),
+            mk(AgentKind::Agy, 14, 40_000, 10_000, 1),
         ];
-        let codex = aggregate_token_activity(&sessions, AgentKind::Codex, today);
+        let codex = aggregate_token_activity(&records, 2, AgentKind::Codex, today);
         assert_eq!(codex.total_sessions, 2);
         assert_eq!(codex.total_today, 220_000);
         assert_eq!(codex.total_7d, 280_000);
-        assert_eq!(codex.daily_7d[6], 220_000);
-        assert_eq!(codex.daily_7d[3], 60_000);
+        assert_eq!(codex.daily_7d[6].tokens, 220_000);
+        assert_eq!(codex.daily_7d[6].input_tokens, 120_000);
+        assert_eq!(codex.daily_7d[6].output_tokens, 100_000);
+        assert_eq!(codex.daily_7d[6].turns, 3);
+        assert_eq!(codex.daily_7d[3].tokens, 60_000);
         assert_eq!(codex.total_all, 280_000);
         assert_eq!(codex.active_days, 2);
 
-        let agy = aggregate_token_activity(&sessions, AgentKind::Agy, today);
+        let agy = aggregate_token_activity(&records, 2, AgentKind::Agy, today);
         assert_eq!(agy.total_sessions, 2);
         assert_eq!(agy.total_today, 160_000);
         assert_eq!(agy.total_7d, 160_000);
         assert_eq!(agy.total_all, 210_000);
         assert_eq!(agy.active_days, 2);
+
+        let tip_today = format_day_usage_tooltip(today, today, &codex.daily_7d[6]);
+        assert!(tip_today.contains("今天"));
+        assert!(tip_today.contains("22 万 token"));
+        assert!(tip_today.contains("3 轮对话"));
+
+        let tip_empty = format_day_usage_tooltip(
+            today - Duration::days(2),
+            today,
+            &DailyUsageBucket::default(),
+        );
+        assert!(tip_empty.contains("无使用记录"));
+
+        let today_off = (today - codex.heatmap_start).num_days();
+        assert_eq!(heatmap_hit_test(2.0, 2.0, today_off), Some(0));
+        assert_eq!(heatmap_hit_test(-1.0, 2.0, today_off), None);
+        // Future cell after today should not hit-test.
+        assert_eq!(
+            heatmap_hit_test(
+                (HEATMAP_WEEKS - 1) as f32 * (HEATMAP_CELL_PX + HEATMAP_GAP_PX) + 2.0,
+                6.0 * (HEATMAP_CELL_PX + HEATMAP_GAP_PX) + 2.0,
+                today_off,
+            ),
+            None
+        );
     }
 }
 

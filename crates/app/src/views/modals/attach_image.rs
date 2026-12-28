@@ -11,12 +11,27 @@ use crate::theme::{
     ACCENT_BLUE, BG_CARD, BG_HOVER, BG_PANEL, BORDER_SUBTLE, IconName, ModalSize, RADIUS_MD,
     TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, action_button, c, icon, text_caption,
 };
-use crate::ui::{path_picker_nav_capsule, subtle_chip, surface_card};
+use crate::ui::{path_picker_nav_capsule, subtle_chip, surface_card, windows_drive_strip};
 
 impl AioApp {
     pub(super) fn render_attach_image_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let dir = self.image_browse_dir.clone();
         let entries = self.image_browse_entries.clone();
+        let weak_app = cx.entity().downgrade();
+        let drive_strip = windows_drive_strip(
+            "img-browse",
+            &self.image_browse_drives,
+            &dir,
+            move |drive, _window, cx| {
+                if let Some(app) = weak_app.upgrade() {
+                    app.update(cx, |this, cx| {
+                        this.image_browse_dir = drive;
+                        this.refresh_image_browse_entries(cx);
+                        cx.notify();
+                    });
+                }
+            },
+        );
 
         modal_shell(ModalSize::Lg.width_px())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -72,6 +87,7 @@ impl AioApp {
                                 None,
                             )),
                     )
+                    .when_some(drive_strip, |col, strip| col.child(strip))
                     .child(
                         surface_card().child(
                             div()

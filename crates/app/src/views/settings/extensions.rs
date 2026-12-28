@@ -1,0 +1,2313 @@
+//! Settings → MCP 与 Skills management page.
+//!
+//! Reads and writes native Agy (`mcp_config.json`, `skills/<slug>/SKILL.md`) and Codex
+//! (`config.toml`, `skills/<slug>/SKILL.md`) configurations across Local & WSL environments
+//! and Global / Project scopes, with one-click dual-Agent synchronization.
+
+use aio_agent::AgentKind;
+use aio_platform::ExecutionEnv;
+use aio_workbench::{
+    ExtensionScope, ExtensionsSnapshot, McpServerDraft, McpServerEntry, McpTransport, SkillDraft,
+    SkillEntry, delete_mcp_server, delete_skill, format_args_text, format_env_lines,
+    format_header_lines, load_extensions_snapshot, parse_args_text, parse_env_lines,
+    parse_header_lines, parse_mcp_json_snippet, save_mcp_server, save_skill,
+};
+use gpui::{
+    AnyElement, AppContext as _, Context, Entity, FontWeight, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    prelude::FluentBuilder as _, px,
+};
+use gpui_component::{
+    Disableable as _, Sizable,
+    button::{Button, ButtonVariants as _},
+    input::{InputState, Textarea, TextareaState},
+    menu::{DropdownMenu as _, PopupMenuItem},
+    switch::Switch,
+};
+
+use super::{row_divider, setting_row};
+use crate::app_view::{ActiveModal, AioApp};
+use crate::theme::{
+    ACCENT_AMBER, ACCENT_BLUE, ACCENT_BLUE_BG, ACCENT_BLUE_BORDER, ACCENT_RED, ACCENT_RED_BG,
+    ACCENT_RED_BORDER, ACCENT_RED_TEXT, BG_INPUT, BG_PANEL, BORDER_STRONG, BORDER_SUBTLE,
+    IconName, ModalSize, RADIUS_MD, TEXT_MUTED, TEXT_PRIMARY, TEXT_PROSE, TEXT_SECONDARY,
+    TypographyExt as _, c, compact_button, compact_danger_button, compact_primary_button, icon,
+    primary_button, text_caption, text_micro, text_title, text_ui, tip,
+};
+use crate::ui::{
+    BadgeTone, badge, control_inset_shadow, icon_action_trigger, segmented_item, segmented_track,
+    subtle_chip, surface_card,
+};
+use crate::views::markdown::{MarkdownTextViewCache, render_markdown_with_mermaid};
+use crate::views::modals::{form_input, modal_footer, modal_shell};
+
+const EXTENSION_MODAL_HEIGHT: f32 = 620.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExtensionsSubTab {
+    #[default]
+    Mcp,
+    Skills,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum McpTransportKind {
+    #[default]
+    Stdio,
+    Http,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ActiveExtensionEditor {
+    McpForm {
+        original_name: Option<String>,
+        transport: McpTransportKind,
+        enabled: bool,
+        targets: Vec<AgentKind>,
+    },
+    McpJsonImport {
+        targets: Vec<AgentKind>,
+    },
+    SkillForm {
+        original_slug: Option<String>,
+        targets: Vec<AgentKind>,
+        preview_mode: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PendingDelete {
+    Mcp(String),
+    Skill(String),
+}
+
+pub struct ExtensionsEditorState {
+    env: ExecutionEnv,
+    scope: ExtensionScope,
+    tab: ExtensionsSubTab,
+    snapshot: ExtensionsSnapshot,
+    loading: bool,
+    load_seq: u64,
+    saving: bool,
+    save_seq: u64,
+    error: Option<String>,
+    editor: Option<ActiveExtensionEditor>,
+    pending_delete: Option<PendingDelete>,
+
+    // MCP form inputs
+    mcp_name_input: Entity<InputState>,
+    mcp_command_input: Entity<InputState>,
+    mcp_args_input: Entity<InputState>,
+    mcp_env_input: Entity<TextareaState>,
+    mcp_url_input: Entity<InputState>,
+    mcp_headers_input: Entity<TextareaState>,
+    mcp_json_input: Entity<TextareaState>,
+
+    // Skill form inputs
+    skill_slug_input: Entity<InputState>,
+    skill_name_input: Entity<InputState>,
+    skill_desc_input: Entity<InputState>,
+    skill_body_input: Entity<TextareaState>,
+    skill_preview_cache: MarkdownTextViewCache,
+}
+
+impl ExtensionsEditorState {
+    pub fn new(window: &mut Window, cx: &mut Context<AioApp>) -> Self {
+        Self {
+            env: ExecutionEnv::Local,
+            scope: ExtensionScope::Global,
+            tab: ExtensionsSubTab::Mcp,
+            snapshot: ExtensionsSnapshot::default(),
+            loading: false,
+            load_seq: 0,
+            saving: false,
+            save_seq: 0,
+            error: None,
+            editor: None,
+            pending_delete: None,
+            mcp_name_input: cx.new(|cx| InputState::new(window, cx).placeholder("例如 github")),
+            mcp_command_input: cx.new(|cx| InputState::new(window, cx).placeholder("例如 npx / uvx")),
+            mcp_args_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("例如 -y @modelcontextprotocol/server-github")
+            }),
+            mcp_env_input: cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .rows(3)
+                    .placeholder("每行一条 KEY=VALUE（可选）")
+            }),
+            mcp_url_input: cx.new(|cx| {
+                InputState::new(window, cx).placeholder("https://example.com/mcp")
+            }),
+            mcp_headers_input: cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .rows(3)
+                    .placeholder("每行一条 Key: Value（可选）")
+            }),
+            mcp_json_input: cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .rows(14)
+                    .placeholder(
+                        "{\n  \"mcpServers\": {\n    \"fs\": { \"command\": \"npx\", \"args\": [\"-y\", \"@modelcontextprotocol/server-filesystem\", \"/work\"] }\n  }\n}",
+                    )
+            }),
+            skill_slug_input: cx
+                .new(|cx| InputState::new(window, cx).placeholder("例如 release-check")),
+            skill_name_input: cx
+                .new(|cx| InputState::new(window, cx).placeholder("例如 release-check")),
+            skill_desc_input: cx.new(|cx| {
+                InputState::new(window, cx).placeholder("描述何时触发该技能，供智能体按需加载")
+            }),
+            skill_body_input: cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .rows(10)
+                    .placeholder("# 技能说明\n\n写明执行步骤、约束与验收方式…")
+            }),
+            skill_preview_cache: MarkdownTextViewCache::default(),
+        }
+    }
+
+    pub fn close_editor(&mut self) {
+        self.editor = None;
+        self.error = None;
+    }
+
+    pub fn is_skill_preview_active(&self) -> bool {
+        matches!(
+            self.editor,
+            Some(ActiveExtensionEditor::SkillForm {
+                preview_mode: true,
+                ..
+            })
+        )
+    }
+}
+
+fn default_agent_targets(app: &AioApp) -> Vec<AgentKind> {
+    let enabled: Vec<AgentKind> = app.service.agent_settings().enabled().collect();
+    if enabled.is_empty() {
+        AgentKind::ALL.to_vec()
+    } else {
+        enabled
+    }
+}
+
+fn toggle_target(targets: &mut Vec<AgentKind>, kind: AgentKind) {
+    if let Some(pos) = targets.iter().position(|k| *k == kind) {
+        if targets.len() > 1 {
+            targets.remove(pos);
+        }
+    } else {
+        targets.push(kind);
+    }
+}
+
+impl AioApp {
+    pub(super) fn open_extensions_settings(&mut self, cx: &mut Context<Self>) {
+        let env = self.current_project_env();
+        let env_changed = self.extensions.env != env;
+        self.extensions.env = env.clone();
+        let mut scope_changed = false;
+        if let ExtensionScope::Project { project_id, .. } = &self.extensions.scope {
+            let still_matches = self
+                .service
+                .get_project(project_id)
+                .is_some_and(|p| p.env == env);
+            if !still_matches {
+                self.extensions.scope = ExtensionScope::Global;
+                scope_changed = true;
+            }
+        }
+        if env_changed || scope_changed {
+            self.extensions.snapshot = ExtensionsSnapshot::default();
+        }
+        self.extensions.error = None;
+        self.extensions.pending_delete = None;
+        self.refresh_extensions_snapshot(cx);
+    }
+
+    fn select_extensions_env(&mut self, env: ExecutionEnv, cx: &mut Context<Self>) {
+        if self.extensions.env == env {
+            return;
+        }
+        self.extensions.env = env;
+        self.extensions.scope = ExtensionScope::Global;
+        self.extensions.snapshot = ExtensionsSnapshot::default();
+        self.extensions.editor = None;
+        self.extensions.pending_delete = None;
+        self.extensions.error = None;
+        self.refresh_extensions_snapshot(cx);
+    }
+
+    fn select_extensions_scope(&mut self, scope: ExtensionScope, cx: &mut Context<Self>) {
+        if self.extensions.scope == scope {
+            return;
+        }
+        self.extensions.scope = scope;
+        self.extensions.snapshot = ExtensionsSnapshot::default();
+        self.extensions.editor = None;
+        self.extensions.pending_delete = None;
+        self.extensions.error = None;
+        self.refresh_extensions_snapshot(cx);
+    }
+
+    fn refresh_extensions_snapshot(&mut self, cx: &mut Context<Self>) {
+        self.extensions.load_seq = self.extensions.load_seq.wrapping_add(1);
+        let seq = self.extensions.load_seq;
+        self.extensions.loading = true;
+        let env = self.extensions.env.clone();
+        let scope = self.extensions.scope.clone();
+        let runtime = self.service.runtime().clone();
+        cx.spawn(async move |this, cx| {
+            let result = runtime
+                .spawn(async move { load_extensions_snapshot(&env, &scope).await })
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|r| r);
+            let _ = this.update(cx, |app, cx| {
+                if app.extensions.load_seq != seq {
+                    return;
+                }
+                app.extensions.loading = false;
+                match result {
+                    Ok(snap) => {
+                        app.extensions.snapshot = snap;
+                    }
+                    Err(err) => {
+                        app.extensions.error = Some(format!("读取配置失败：{err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn open_new_mcp_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.extensions.tab = ExtensionsSubTab::Mcp;
+        self.extensions.error = None;
+        self.extensions.pending_delete = None;
+        let targets = default_agent_targets(self);
+        self.extensions.editor = Some(ActiveExtensionEditor::McpForm {
+            original_name: None,
+            transport: McpTransportKind::Stdio,
+            enabled: true,
+            targets,
+        });
+        for input in [
+            &self.extensions.mcp_name_input,
+            &self.extensions.mcp_command_input,
+            &self.extensions.mcp_args_input,
+            &self.extensions.mcp_url_input,
+        ] {
+            input.update(cx, |st, cx| st.set_value("", window, cx));
+        }
+        for textarea in [
+            &self.extensions.mcp_env_input,
+            &self.extensions.mcp_headers_input,
+            &self.extensions.mcp_json_input,
+        ] {
+            textarea.update(cx, |st, cx| st.set_value("", window, cx));
+        }
+        self.extensions
+            .mcp_name_input
+            .update(cx, |st, cx| st.focus(window, cx));
+        self.active_modal = Some(ActiveModal::ExtensionEditor);
+        cx.notify();
+    }
+
+    fn open_edit_mcp_form(
+        &mut self,
+        entry: &McpServerEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.extensions.tab = ExtensionsSubTab::Mcp;
+        self.extensions.error = None;
+        self.extensions.pending_delete = None;
+        let transport_kind = match &entry.transport {
+            McpTransport::Stdio { command, args, env } => {
+                let cmd = command.clone();
+                let args_str = format_args_text(args);
+                let env_str = format_env_lines(env);
+                self.extensions
+                    .mcp_command_input
+                    .update(cx, |st, cx| st.set_value(cmd, window, cx));
+                self.extensions
+                    .mcp_args_input
+                    .update(cx, |st, cx| st.set_value(args_str, window, cx));
+                self.extensions
+                    .mcp_env_input
+                    .update(cx, |st, cx| st.set_value(env_str, window, cx));
+                self.extensions
+                    .mcp_url_input
+                    .update(cx, |st, cx| st.set_value("", window, cx));
+                self.extensions
+                    .mcp_headers_input
+                    .update(cx, |st, cx| st.set_value("", window, cx));
+                McpTransportKind::Stdio
+            }
+            McpTransport::Http { url, headers } => {
+                let url_str = url.clone();
+                let hdr_str = format_header_lines(headers);
+                self.extensions
+                    .mcp_url_input
+                    .update(cx, |st, cx| st.set_value(url_str, window, cx));
+                self.extensions
+                    .mcp_headers_input
+                    .update(cx, |st, cx| st.set_value(hdr_str, window, cx));
+                self.extensions
+                    .mcp_command_input
+                    .update(cx, |st, cx| st.set_value("", window, cx));
+                self.extensions
+                    .mcp_args_input
+                    .update(cx, |st, cx| st.set_value("", window, cx));
+                self.extensions
+                    .mcp_env_input
+                    .update(cx, |st, cx| st.set_value("", window, cx));
+                McpTransportKind::Http
+            }
+        };
+        let name = entry.name.clone();
+        self.extensions
+            .mcp_name_input
+            .update(cx, |st, cx| st.set_value(name, window, cx));
+        self.extensions.editor = Some(ActiveExtensionEditor::McpForm {
+            original_name: Some(entry.name.clone()),
+            transport: transport_kind,
+            enabled: entry.enabled,
+            targets: if entry.agents.is_empty() {
+                default_agent_targets(self)
+            } else {
+                entry.agents.clone()
+            },
+        });
+        self.active_modal = Some(ActiveModal::ExtensionEditor);
+        cx.notify();
+    }
+
+    fn switch_new_mcp_mode(&mut self, to_json: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let targets = match self.extensions.editor.as_ref() {
+            Some(ActiveExtensionEditor::McpForm {
+                original_name: None,
+                targets,
+                ..
+            })
+            | Some(ActiveExtensionEditor::McpJsonImport { targets }) => targets.clone(),
+            _ => return,
+        };
+        self.extensions.error = None;
+        if to_json {
+            self.extensions.editor = Some(ActiveExtensionEditor::McpJsonImport { targets });
+            self.extensions
+                .mcp_json_input
+                .update(cx, |st, cx| st.focus(window, cx));
+        } else {
+            self.extensions.editor = Some(ActiveExtensionEditor::McpForm {
+                original_name: None,
+                transport: McpTransportKind::Stdio,
+                enabled: true,
+                targets,
+            });
+            self.extensions
+                .mcp_name_input
+                .update(cx, |st, cx| st.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    fn submit_mcp_form(&mut self, cx: &mut Context<Self>) {
+        let Some(ActiveExtensionEditor::McpForm {
+            original_name,
+            transport,
+            enabled,
+            targets,
+        }) = self.extensions.editor.clone()
+        else {
+            return;
+        };
+        if self.extensions.saving {
+            return;
+        }
+        let name = self
+            .extensions
+            .mcp_name_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        let transport_val = match transport {
+            McpTransportKind::Stdio => {
+                let command = self
+                    .extensions
+                    .mcp_command_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_owned();
+                let args = parse_args_text(&self.extensions.mcp_args_input.read(cx).value());
+                let env = match parse_env_lines(&self.extensions.mcp_env_input.read(cx).value()) {
+                    Ok(map) => map,
+                    Err(err) => {
+                        self.extensions.error = Some(err.to_string());
+                        cx.notify();
+                        return;
+                    }
+                };
+                McpTransport::Stdio { command, args, env }
+            }
+            McpTransportKind::Http => {
+                let url = self
+                    .extensions
+                    .mcp_url_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_owned();
+                let headers =
+                    match parse_header_lines(&self.extensions.mcp_headers_input.read(cx).value()) {
+                        Ok(map) => map,
+                        Err(err) => {
+                            self.extensions.error = Some(err.to_string());
+                            cx.notify();
+                            return;
+                        }
+                    };
+                McpTransport::Http { url, headers }
+            }
+        };
+
+        let draft = McpServerDraft {
+            original_name,
+            name: name.clone(),
+            transport: transport_val,
+            enabled,
+            targets,
+        };
+        self.extensions.saving = true;
+        self.extensions.save_seq = self.extensions.save_seq.wrapping_add(1);
+        let save_seq = self.extensions.save_seq;
+        self.extensions.error = None;
+        let env = self.extensions.env.clone();
+        let scope = self.extensions.scope.clone();
+        let env_for_post = env.clone();
+        let scope_for_post = scope.clone();
+        let runtime = self.service.runtime().clone();
+        cx.spawn(async move |this, cx| {
+            let res = runtime
+                .spawn(async move { save_mcp_server(&env, &scope, draft).await })
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|r| r);
+            let _ = this.update(cx, |app, cx| {
+                if app.extensions.save_seq == save_seq {
+                    app.extensions.saving = false;
+                }
+                let same_context =
+                    app.extensions.env == env_for_post && app.extensions.scope == scope_for_post;
+                match res {
+                    Ok(()) => {
+                        if matches!(app.active_modal, Some(ActiveModal::ExtensionEditor))
+                            && app.extensions.save_seq == save_seq
+                        {
+                            app.close_modal(cx);
+                        }
+                        if same_context {
+                            app.refresh_extensions_snapshot(cx);
+                        }
+                        app.refresh_agent_health_after_extension_change(
+                            &env_for_post,
+                            &scope_for_post,
+                        );
+                        app.show_toast(format!("已保存 MCP：{name}"), cx);
+                    }
+                    Err(err) => {
+                        if same_context && app.extensions.save_seq == save_seq {
+                            app.extensions.error = Some(err.to_string());
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn submit_mcp_json_import(&mut self, cx: &mut Context<Self>) {
+        let Some(ActiveExtensionEditor::McpJsonImport { targets }) = self.extensions.editor.clone()
+        else {
+            return;
+        };
+        if self.extensions.saving {
+            return;
+        }
+        let raw = self.extensions.mcp_json_input.read(cx).value().to_string();
+        let drafts = match parse_mcp_json_snippet(&raw, targets) {
+            Ok(d) => d,
+            Err(err) => {
+                self.extensions.error = Some(err.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let count = drafts.len();
+        self.extensions.saving = true;
+        self.extensions.save_seq = self.extensions.save_seq.wrapping_add(1);
+        let save_seq = self.extensions.save_seq;
+        self.extensions.error = None;
+        let env = self.extensions.env.clone();
+        let scope = self.extensions.scope.clone();
+        let env_for_post = env.clone();
+        let scope_for_post = scope.clone();
+        let runtime = self.service.runtime().clone();
+        cx.spawn(async move |this, cx| {
+            let res = runtime
+                .spawn(async move {
+                    let mut saved = 0usize;
+                    for draft in drafts {
+                        if let Err(err) = save_mcp_server(&env, &scope, draft).await {
+                            return (saved, Err(err));
+                        }
+                        saved += 1;
+                    }
+                    (saved, Ok::<(), anyhow::Error>(()))
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.extensions.save_seq == save_seq {
+                    app.extensions.saving = false;
+                }
+                let same_context =
+                    app.extensions.env == env_for_post && app.extensions.scope == scope_for_post;
+                match res {
+                    Ok((_saved, Ok(()))) => {
+                        if matches!(app.active_modal, Some(ActiveModal::ExtensionEditor))
+                            && app.extensions.save_seq == save_seq
+                        {
+                            app.close_modal(cx);
+                        }
+                        if same_context {
+                            app.refresh_extensions_snapshot(cx);
+                        }
+                        app.refresh_agent_health_after_extension_change(
+                            &env_for_post,
+                            &scope_for_post,
+                        );
+                        app.show_toast(format!("已导入 {count} 个 MCP 服务"), cx);
+                    }
+                    Ok((saved, Err(err))) => {
+                        if saved > 0 {
+                            if same_context {
+                                app.refresh_extensions_snapshot(cx);
+                            }
+                            app.refresh_agent_health_after_extension_change(
+                                &env_for_post,
+                                &scope_for_post,
+                            );
+                        }
+                        if same_context && app.extensions.save_seq == save_seq {
+                            app.extensions.error = Some(err.to_string());
+                        }
+                    }
+                    Err(err) => {
+                        if same_context && app.extensions.save_seq == save_seq {
+                            app.extensions.error = Some(err.to_string());
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn toggle_mcp_entry(&mut self, entry: McpServerEntry, enabled: bool, cx: &mut Context<Self>) {
+        if self.extensions.saving || self.extensions.loading {
+            return;
+        }
+        let draft = McpServerDraft {
+            original_name: Some(entry.name.clone()),
+            name: entry.name.clone(),
+            transport: entry.transport,
+            enabled,
+            targets: if entry.agents.is_empty() {
+                default_agent_targets(self)
+            } else {
+                entry.agents
+            },
+        };
+        self.extensions.saving = true;
+        self.extensions.save_seq = self.extensions.save_seq.wrapping_add(1);
+        let save_seq = self.extensions.save_seq;
+        let env = self.extensions.env.clone();
+        let scope = self.extensions.scope.clone();
+        let env_for_post = env.clone();
+        let scope_for_post = scope.clone();
+        let runtime = self.service.runtime().clone();
+        let label = entry.name;
+        cx.spawn(async move |this, cx| {
+            let res = runtime
+                .spawn(async move { save_mcp_server(&env, &scope, draft).await })
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|r| r);
+            let _ = this.update(cx, |app, cx| {
+                if app.extensions.save_seq == save_seq {
+                    app.extensions.saving = false;
+                }
+                let same_context =
+                    app.extensions.env == env_for_post && app.extensions.scope == scope_for_post;
+                match res {
+                    Ok(()) => {
+                        if same_context {
+                            app.refresh_extensions_snapshot(cx);
+                        }
+                        app.refresh_agent_health_after_extension_change(
+                            &env_for_post,
+                            &scope_for_post,
+                        );
+                        app.show_toast(
+                            format!("{} MCP：{label}", if enabled { "已启用" } else { "已停用" }),
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        if same_context {
+                            app.extensions.error = Some(err.to_string());
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn confirm_delete_mcp(&mut self, name: String, cx: &mut Context<Self>) {
+        if self.extensions.saving || self.extensions.loading {
+            return;
+        }
+        self.extensions.pending_delete = None;
+        self.extensions.saving = true;
+        self.extensions.save_seq = self.extensions.save_seq.wrapping_add(1);
+        let save_seq = self.extensions.save_seq;
+        let env = self.extensions.env.clone();
+        let scope = self.extensions.scope.clone();
+        let env_for_post = env.clone();
+        let scope_for_post = scope.clone();
+        let runtime = self.service.runtime().clone();
+        let label = name.clone();
+        cx.spawn(async move |this, cx| {
+            let res = runtime
+                .spawn(async move { delete_mcp_server(&env, &scope, name).await })
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|r| r);
+            let _ = this.update(cx, |app, cx| {
+                if app.extensions.save_seq == save_seq {
+                    app.extensions.saving = false;
+                }
+                let same_context =
+                    app.extensions.env == env_for_post && app.extensions.scope == scope_for_post;
+                match res {
+                    Ok(()) => {
+                        if same_context {
+                            app.refresh_extensions_snapshot(cx);
+                        }
+                        app.refresh_agent_health_after_extension_change(
+                            &env_for_post,
+                            &scope_for_post,
+                        );
+                        app.show_toast(format!("已删除 MCP：{label}"), cx);
+                    }
+                    Err(err) => {
+                        if same_context {
+                            app.extensions.error = Some(err.to_string());
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn open_new_skill_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.extensions.tab = ExtensionsSubTab::Skills;
+        self.extensions.error = None;
+        self.extensions.pending_delete = None;
+        self.extensions.editor = Some(ActiveExtensionEditor::SkillForm {
+            original_slug: None,
+            targets: default_agent_targets(self),
+            preview_mode: false,
+        });
+        for input in [
+            &self.extensions.skill_slug_input,
+            &self.extensions.skill_name_input,
+            &self.extensions.skill_desc_input,
+        ] {
+            input.update(cx, |st, cx| st.set_value("", window, cx));
+        }
+        self.extensions
+            .skill_body_input
+            .update(cx, |st, cx| st.set_value("", window, cx));
+        self.extensions
+            .skill_slug_input
+            .update(cx, |st, cx| st.focus(window, cx));
+        self.active_modal = Some(ActiveModal::ExtensionEditor);
+        cx.notify();
+    }
+
+    fn open_edit_skill_form(
+        &mut self,
+        entry: &SkillEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.extensions.tab = ExtensionsSubTab::Skills;
+        self.extensions.error = None;
+        self.extensions.pending_delete = None;
+        let slug = entry.slug.clone();
+        let name = entry.name.clone();
+        let desc = entry.description.clone();
+        let body = entry.body.clone();
+        self.extensions
+            .skill_slug_input
+            .update(cx, |st, cx| st.set_value(slug, window, cx));
+        self.extensions
+            .skill_name_input
+            .update(cx, |st, cx| st.set_value(name, window, cx));
+        self.extensions
+            .skill_desc_input
+            .update(cx, |st, cx| st.set_value(desc, window, cx));
+        self.extensions
+            .skill_body_input
+            .update(cx, |st, cx| st.set_value(body, window, cx));
+        self.extensions.editor = Some(ActiveExtensionEditor::SkillForm {
+            original_slug: Some(entry.slug.clone()),
+            targets: if entry.agents.is_empty() {
+                default_agent_targets(self)
+            } else {
+                entry.agents.clone()
+            },
+            preview_mode: false,
+        });
+        self.active_modal = Some(ActiveModal::ExtensionEditor);
+        cx.notify();
+    }
+
+    fn submit_skill_form(&mut self, cx: &mut Context<Self>) {
+        let Some(ActiveExtensionEditor::SkillForm {
+            original_slug,
+            targets,
+            ..
+        }) = self.extensions.editor.clone()
+        else {
+            return;
+        };
+        if self.extensions.saving {
+            return;
+        }
+        let slug = self
+            .extensions
+            .skill_slug_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        let name_raw = self
+            .extensions
+            .skill_name_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        let name = if name_raw.is_empty() {
+            slug.clone()
+        } else {
+            name_raw
+        };
+        let description = self
+            .extensions
+            .skill_desc_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        let body = self.extensions.skill_body_input.read(cx).value().to_string();
+
+        let draft = SkillDraft {
+            original_slug,
+            slug: slug.clone(),
+            name,
+            description,
+            body,
+            targets,
+        };
+        self.extensions.saving = true;
+        self.extensions.save_seq = self.extensions.save_seq.wrapping_add(1);
+        let save_seq = self.extensions.save_seq;
+        self.extensions.error = None;
+        let env = self.extensions.env.clone();
+        let scope = self.extensions.scope.clone();
+        let env_for_post = env.clone();
+        let scope_for_post = scope.clone();
+        let runtime = self.service.runtime().clone();
+        cx.spawn(async move |this, cx| {
+            let res = runtime
+                .spawn(async move { save_skill(&env, &scope, draft).await })
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|r| r);
+            let _ = this.update(cx, |app, cx| {
+                if app.extensions.save_seq == save_seq {
+                    app.extensions.saving = false;
+                }
+                let same_context =
+                    app.extensions.env == env_for_post && app.extensions.scope == scope_for_post;
+                match res {
+                    Ok(()) => {
+                        if matches!(app.active_modal, Some(ActiveModal::ExtensionEditor))
+                            && app.extensions.save_seq == save_seq
+                        {
+                            app.close_modal(cx);
+                        }
+                        if same_context {
+                            app.refresh_extensions_snapshot(cx);
+                        }
+                        app.refresh_agent_health_after_extension_change(
+                            &env_for_post,
+                            &scope_for_post,
+                        );
+                        app.show_toast(format!("已保存 Skill：{slug}"), cx);
+                    }
+                    Err(err) => {
+                        if same_context && app.extensions.save_seq == save_seq {
+                            app.extensions.error = Some(err.to_string());
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn confirm_delete_skill(&mut self, slug: String, cx: &mut Context<Self>) {
+        if self.extensions.saving || self.extensions.loading {
+            return;
+        }
+        self.extensions.pending_delete = None;
+        self.extensions.saving = true;
+        self.extensions.save_seq = self.extensions.save_seq.wrapping_add(1);
+        let save_seq = self.extensions.save_seq;
+        let env = self.extensions.env.clone();
+        let scope = self.extensions.scope.clone();
+        let env_for_post = env.clone();
+        let scope_for_post = scope.clone();
+        let runtime = self.service.runtime().clone();
+        let label = slug.clone();
+        cx.spawn(async move |this, cx| {
+            let res = runtime
+                .spawn(async move { delete_skill(&env, &scope, slug).await })
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|r| r);
+            let _ = this.update(cx, |app, cx| {
+                if app.extensions.save_seq == save_seq {
+                    app.extensions.saving = false;
+                }
+                let same_context =
+                    app.extensions.env == env_for_post && app.extensions.scope == scope_for_post;
+                match res {
+                    Ok(()) => {
+                        if same_context {
+                            app.refresh_extensions_snapshot(cx);
+                        }
+                        app.refresh_agent_health_after_extension_change(
+                            &env_for_post,
+                            &scope_for_post,
+                        );
+                        app.show_toast(format!("已删除 Skill：{label}"), cx);
+                    }
+                    Err(err) => {
+                        if same_context {
+                            app.extensions.error = Some(err.to_string());
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn refresh_agent_health_after_extension_change(
+        &self,
+        env: &ExecutionEnv,
+        scope: &ExtensionScope,
+    ) {
+        let scope_project = match scope {
+            ExtensionScope::Global => self.current_scope().1,
+            ExtensionScope::Project { project_id, .. } => Some(project_id.clone()),
+        };
+        for kind in self.service.agent_settings().enabled() {
+            self.service.refresh_agent_for_env(kind, env.clone(), true);
+            self.service.refresh_agent(kind, scope_project.clone(), true);
+        }
+    }
+
+    fn render_agent_target_toggles(
+        &self,
+        id_prefix: &'static str,
+        targets: &[AgentKind],
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let mut row = div().flex().items_center().gap_2();
+        for kind in AgentKind::ALL {
+            let selected = targets.contains(&kind);
+            row = row.child(
+                div()
+                    .id(SharedString::from(format!("{id_prefix}-target-{}", kind.id())))
+                    .h(px(28.0))
+                    .px_2p5()
+                    .rounded(px(RADIUS_MD))
+                    .border_1()
+                    .border_color(c(if selected {
+                        ACCENT_BLUE_BORDER
+                    } else {
+                        BORDER_SUBTLE
+                    }))
+                    .bg(c(if selected { ACCENT_BLUE_BG } else { BG_INPUT }))
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(c(BORDER_STRONG)))
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_size(text_caption())
+                    .text_color(c(if selected {
+                        ACCENT_BLUE
+                    } else {
+                        TEXT_SECONDARY
+                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        match this.extensions.editor.as_mut() {
+                            Some(ActiveExtensionEditor::McpForm { targets, .. })
+                            | Some(ActiveExtensionEditor::McpJsonImport { targets })
+                            | Some(ActiveExtensionEditor::SkillForm { targets, .. }) => {
+                                toggle_target(targets, kind);
+                            }
+                            None => {}
+                        }
+                        cx.notify();
+                    }))
+                    .when(selected, |d| {
+                        d.child(icon(IconName::Check, 11.5).text_color(c(ACCENT_BLUE)))
+                    })
+                    .child(kind.name()),
+            );
+        }
+        row
+    }
+
+    fn render_scope_dropdown(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let env = self.extensions.env.clone();
+        let current_scope = self.extensions.scope.clone();
+        let projects: Vec<(String, String, String)> = self
+            .service
+            .list_projects()
+            .into_iter()
+            .filter(|p| p.env == env)
+            .map(|p| (p.id, p.name, p.root_path))
+            .collect();
+
+        let label = current_scope.label();
+        let weak = cx.entity().downgrade();
+
+        Button::new("extensions-scope-picker")
+            .xsmall()
+            .ghost()
+            .h(px(28.0))
+            .px_2p5()
+            .rounded(px(RADIUS_MD))
+            .bg(c(BG_INPUT))
+            .border_1()
+            .border_color(c(BORDER_SUBTLE))
+            .shadow(control_inset_shadow())
+            .child(
+                div()
+                    .max_w(px(180.0))
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_size(text_caption())
+                    .text_color(c(TEXT_PRIMARY))
+                    .child(
+                        icon(
+                            if matches!(current_scope, ExtensionScope::Global) {
+                                IconName::Globe
+                            } else {
+                                IconName::Folder
+                            },
+                            12.5,
+                        )
+                        .text_color(c(TEXT_SECONDARY)),
+                    )
+                    .child(div().truncate().child(label))
+                    .child(icon(IconName::ChevronDown, 12.0).text_color(c(TEXT_MUTED))),
+            )
+            .dropdown_menu(move |mut menu, _window, _cx| {
+                let weak_global = weak.clone();
+                let is_global = matches!(current_scope, ExtensionScope::Global);
+                menu = menu.item(
+                    PopupMenuItem::new("全局配置")
+                        .checked(is_global)
+                        .on_click(move |_, _, cx| {
+                            if let Some(app) = weak_global.upgrade() {
+                                app.update(cx, |this, cx| {
+                                    this.select_extensions_scope(ExtensionScope::Global, cx);
+                                });
+                            }
+                        }),
+                );
+                if !projects.is_empty() {
+                    menu = menu.separator();
+                    for (pid, pname, root_path) in &projects {
+                        let checked = matches!(
+                            &current_scope,
+                            ExtensionScope::Project { project_id, .. } if project_id == pid
+                        );
+                        let scope_val = ExtensionScope::Project {
+                            project_id: pid.clone(),
+                            project_name: pname.clone(),
+                            root_path: root_path.clone(),
+                        };
+                        let weak_proj = weak.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(format!("项目 · {pname}"))
+                                .checked(checked)
+                                .on_click(move |_, _, cx| {
+                                    if let Some(app) = weak_proj.upgrade() {
+                                        let s = scope_val.clone();
+                                        app.update(cx, |this, cx| {
+                                            this.select_extensions_scope(s, cx);
+                                        });
+                                    }
+                                }),
+                        );
+                    }
+                }
+                menu
+            })
+    }
+
+    fn render_extension_modal_footer(
+        &self,
+        cancel_id: &'static str,
+        submit_id: &'static str,
+        submit_label: &'static str,
+        saving: bool,
+        on_submit: impl Fn(&mut Self, &gpui::ClickEvent, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        modal_footer()
+            .h(px(52.0))
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .text_size(text_micro())
+                    .text_color(c(TEXT_MUTED))
+                    .child("Esc 关闭"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        compact_button(cancel_id)
+                            .h(px(30.0))
+                            .px_4()
+                            .label("取消")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.close_modal(cx);
+                            })),
+                    )
+                    .child(
+                        primary_button(submit_id)
+                            .h(px(30.0))
+                            .px_4()
+                            .label(submit_label)
+                            .loading(saving)
+                            .on_click(cx.listener(on_submit)),
+                    ),
+            )
+    }
+
+    pub(crate) fn render_extension_editor_modal(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(editor) = self.extensions.editor.as_ref() else {
+            return div().into_any_element();
+        };
+        let saving = self.extensions.saving;
+        let error_msg = self.extensions.error.clone();
+        let scope_subtitle = format!(
+            "{} · {}",
+            self.extensions.env.label(),
+            self.extensions.scope.label()
+        );
+
+        let error_banner = error_msg.map(|err| {
+            div()
+                .px_3p5()
+                .py_2()
+                .rounded(px(RADIUS_MD))
+                .bg(c(ACCENT_RED_BG))
+                .border_1()
+                .border_color(c(ACCENT_RED_BORDER))
+                .text_size(text_caption())
+                .text_color(c(ACCENT_RED_TEXT))
+                .child(err)
+        });
+
+        let render_mcp_add_mode_tabs = |is_json: bool, cx: &mut Context<Self>| {
+            div()
+                .flex_shrink_0()
+                .px_5()
+                .pt_4()
+                .flex()
+                .items_center()
+                .child(
+                    segmented_track()
+                        .child(
+                            segmented_item("ext-mcp-mode-form", !is_json)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.switch_new_mcp_mode(false, window, cx);
+                                }))
+                                .child("表单配置"),
+                        )
+                        .child(
+                            segmented_item("ext-mcp-mode-json", is_json)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.switch_new_mcp_mode(true, window, cx);
+                                }))
+                                .child("JSON 导入"),
+                        ),
+                )
+        };
+
+        match editor {
+            ActiveExtensionEditor::McpForm {
+                original_name,
+                transport,
+                enabled,
+                targets,
+            } => {
+                let is_edit = original_name.is_some();
+                let current_transport = *transport;
+                let current_enabled = *enabled;
+                let title = if let Some(old) = original_name {
+                    format!("编辑 MCP · {old}")
+                } else {
+                    "添加 MCP 服务".to_owned()
+                };
+                let transport_switcher = segmented_track()
+                    .child(
+                        segmented_item(
+                            "ext-mcp-t-stdio",
+                            current_transport == McpTransportKind::Stdio,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(ActiveExtensionEditor::McpForm { transport, .. }) =
+                                this.extensions.editor.as_mut()
+                            {
+                                *transport = McpTransportKind::Stdio;
+                                cx.notify();
+                            }
+                        }))
+                        .child("stdio"),
+                    )
+                    .child(
+                        segmented_item(
+                            "ext-mcp-t-http",
+                            current_transport == McpTransportKind::Http,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(ActiveExtensionEditor::McpForm { transport, .. }) =
+                                this.extensions.editor.as_mut()
+                            {
+                                *transport = McpTransportKind::Http;
+                                cx.notify();
+                            }
+                        }))
+                        .child("Streamable HTTP"),
+                    );
+
+                let enabled_switch = Switch::new("ext-mcp-enabled-switch")
+                    .small()
+                    .checked(current_enabled)
+                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                        if let Some(ActiveExtensionEditor::McpForm { enabled, .. }) =
+                            this.extensions.editor.as_mut()
+                        {
+                            *enabled = *checked;
+                            cx.notify();
+                        }
+                    }));
+
+                modal_shell(ModalSize::Md.width_px())
+                    .h(px(EXTENSION_MODAL_HEIGHT))
+                    .max_h_full()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(self.render_modal_header(
+                        title,
+                        Some(scope_subtitle),
+                        "ext-modal-close-mcp",
+                        cx,
+                    ))
+                    .when(!is_edit, |shell| {
+                        shell.child(render_mcp_add_mode_tabs(false, cx))
+                    })
+                    .child(
+                        div()
+                            .id("ext-mcp-modal-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .px_5()
+                            .pt(px(if is_edit { 20.0 } else { 12.0 }))
+                            .pb_5()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .when_some(error_banner, |col, b| col.child(b))
+                            .child(
+                                surface_card()
+                                    .child(setting_row(
+                                        "名称",
+                                        None,
+                                        div().w(px(280.)).max_w_full().child(form_input(
+                                            &self.extensions.mcp_name_input,
+                                            false,
+                                        )),
+                                    ))
+                                    .child(row_divider())
+                                    .child(setting_row(
+                                        "生效智能体",
+                                        None,
+                                        self.render_agent_target_toggles("mcp-form", targets, cx),
+                                    ))
+                                    .child(row_divider())
+                                    .child(setting_row("传输方式", None, transport_switcher))
+                                    .when(current_transport == McpTransportKind::Stdio, |card| {
+                                        card.child(row_divider())
+                                            .child(setting_row(
+                                                "启动命令",
+                                                None,
+                                                div().w(px(280.)).max_w_full().child(form_input(
+                                                    &self.extensions.mcp_command_input,
+                                                    false,
+                                                )),
+                                            ))
+                                            .child(row_divider())
+                                            .child(setting_row(
+                                                "参数",
+                                                None,
+                                                div().w(px(280.)).max_w_full().child(form_input(
+                                                    &self.extensions.mcp_args_input,
+                                                    false,
+                                                )),
+                                            ))
+                                            .child(row_divider())
+                                            .child(
+                                                div()
+                                                    .px_4()
+                                                    .py_3()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        div()
+                                                            .text_size(text_caption())
+                                                            .text_color(c(TEXT_SECONDARY))
+                                                            .child("环境变量（每行 KEY=VALUE，可选）"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .rounded(px(RADIUS_MD))
+                                                            .bg(c(BG_INPUT))
+                                                            .border_1()
+                                                            .border_color(c(BORDER_SUBTLE))
+                                                            .px_2p5()
+                                                            .py_1p5()
+                                                            .child(
+                                                                Textarea::new(
+                                                                    &self.extensions.mcp_env_input,
+                                                                )
+                                                                .appearance(false)
+                                                                .bordered(false)
+                                                                .text_size(text_caption()),
+                                                            ),
+                                                    ),
+                                            )
+                                    })
+                                    .when(current_transport == McpTransportKind::Http, |card| {
+                                        card.child(row_divider())
+                                            .child(setting_row(
+                                                "服务地址",
+                                                None,
+                                                div().w(px(280.)).max_w_full().child(form_input(
+                                                    &self.extensions.mcp_url_input,
+                                                    false,
+                                                )),
+                                            ))
+                                            .child(row_divider())
+                                            .child(
+                                                div()
+                                                    .px_4()
+                                                    .py_3()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        div()
+                                                            .text_size(text_caption())
+                                                            .text_color(c(TEXT_SECONDARY))
+                                                            .child("请求头（每行 Key: Value，可选）"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .rounded(px(RADIUS_MD))
+                                                            .bg(c(BG_INPUT))
+                                                            .border_1()
+                                                            .border_color(c(BORDER_SUBTLE))
+                                                            .px_2p5()
+                                                            .py_1p5()
+                                                            .child(
+                                                                Textarea::new(
+                                                                    &self
+                                                                        .extensions
+                                                                        .mcp_headers_input,
+                                                                )
+                                                                .appearance(false)
+                                                                .bordered(false)
+                                                                .text_size(text_caption()),
+                                                            ),
+                                                    ),
+                                            )
+                                    })
+                                    .child(row_divider())
+                                    .child(setting_row("启用", None, enabled_switch)),
+                            ),
+                    )
+                    .child(self.render_extension_modal_footer(
+                        "ext-mcp-cancel",
+                        "ext-mcp-save",
+                        if is_edit { "保存更改" } else { "添加服务" },
+                        saving,
+                        |this, _, _, cx| this.submit_mcp_form(cx),
+                        cx,
+                    ))
+                    .into_any_element()
+            }
+            ActiveExtensionEditor::McpJsonImport { targets } => {
+                modal_shell(ModalSize::Md.width_px())
+                    .h(px(EXTENSION_MODAL_HEIGHT))
+                    .max_h_full()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(self.render_modal_header(
+                        "添加 MCP 服务",
+                        Some(scope_subtitle),
+                        "ext-modal-close-json",
+                        cx,
+                    ))
+                    .child(render_mcp_add_mode_tabs(true, cx))
+                    .child(
+                        div()
+                            .id("ext-mcp-json-modal-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .px_5()
+                            .pt_3()
+                            .pb_5()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .when_some(error_banner, |col, b| col.child(b))
+                            .child(
+                                surface_card()
+                                    .child(setting_row(
+                                        "导入目标",
+                                        None,
+                                        self.render_agent_target_toggles("mcp-import", targets, cx),
+                                    ))
+                                    .child(row_divider())
+                                    .child(
+                                        div()
+                                            .px_4()
+                                            .py_3()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .text_size(text_caption())
+                                                    .text_color(c(TEXT_SECONDARY))
+                                                    .child("粘贴 mcpServers JSON 片段"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .rounded(px(RADIUS_MD))
+                                                    .bg(c(BG_INPUT))
+                                                    .border_1()
+                                                    .border_color(c(BORDER_SUBTLE))
+                                                    .px_2p5()
+                                                    .py_2()
+                                                    .font_family("JetBrains Mono")
+                                                    .child(
+                                                        Textarea::new(
+                                                            &self.extensions.mcp_json_input,
+                                                        )
+                                                        .appearance(false)
+                                                        .bordered(false)
+                                                        .text_size(text_caption()),
+                                                    ),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .child(self.render_extension_modal_footer(
+                        "ext-mcp-import-cancel",
+                        "ext-mcp-import-submit",
+                        "解析并导入",
+                        saving,
+                        |this, _, _, cx| this.submit_mcp_json_import(cx),
+                        cx,
+                    ))
+                    .into_any_element()
+            }
+            ActiveExtensionEditor::SkillForm {
+                original_slug,
+                targets,
+                preview_mode,
+            } => {
+                let is_edit = original_slug.is_some();
+                let is_preview = *preview_mode;
+                let title = if let Some(old) = original_slug {
+                    format!("编辑 Skill · {old}")
+                } else {
+                    "新建 Skill".to_owned()
+                };
+                let body_preview = if is_preview {
+                    let body_md = self.extensions.skill_body_input.read(cx).value().to_string();
+                    Some(render_markdown_with_mermaid(
+                        &self.extensions.skill_preview_cache,
+                        "ext-skill-preview",
+                        &body_md,
+                        cx,
+                    ))
+                } else {
+                    None
+                };
+
+                modal_shell(ModalSize::Lg.width_px())
+                    .h(px(EXTENSION_MODAL_HEIGHT))
+                    .max_h_full()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(self.render_modal_header(
+                        title,
+                        Some(scope_subtitle),
+                        "ext-modal-close-skill",
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .id("ext-skill-modal-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .p_5()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .when_some(error_banner, |col, b| col.child(b))
+                            .child(
+                                surface_card()
+                                    .child(setting_row(
+                                        "目录标识",
+                                        None,
+                                        div().w(px(280.)).max_w_full().child(form_input(
+                                            &self.extensions.skill_slug_input,
+                                            false,
+                                        )),
+                                    ))
+                                    .child(row_divider())
+                                    .child(setting_row(
+                                        "显示名称",
+                                        None,
+                                        div().w(px(280.)).max_w_full().child(form_input(
+                                            &self.extensions.skill_name_input,
+                                            false,
+                                        )),
+                                    ))
+                                    .child(row_divider())
+                                    .child(setting_row(
+                                        "生效智能体",
+                                        None,
+                                        self.render_agent_target_toggles("skill-form", targets, cx),
+                                    ))
+                                    .child(row_divider())
+                                    .child(setting_row(
+                                        "触发描述",
+                                        None,
+                                        div().w(px(360.)).max_w_full().child(form_input(
+                                            &self.extensions.skill_desc_input,
+                                            false,
+                                        )),
+                                    ))
+                                    .child(row_divider())
+                                    .child(
+                                        div()
+                                            .px_4()
+                                            .py_3()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .child(
+                                                        div()
+                                                            .text_size(text_caption())
+                                                            .text_color(c(TEXT_SECONDARY))
+                                                            .child("技能指令（SKILL.md 正文）"),
+                                                    )
+                                                    .child(
+                                                        segmented_track()
+                                                            .child(
+                                                                segmented_item(
+                                                                    "ext-skill-mode-edit",
+                                                                    !is_preview,
+                                                                )
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        if let Some(
+                                                                            ActiveExtensionEditor::SkillForm {
+                                                                                preview_mode,
+                                                                                ..
+                                                                            },
+                                                                        ) = this
+                                                                            .extensions
+                                                                            .editor
+                                                                            .as_mut()
+                                                                        {
+                                                                            *preview_mode = false;
+                                                                            cx.notify();
+                                                                        }
+                                                                    },
+                                                                ))
+                                                                .child("编辑"),
+                                                            )
+                                                            .child(
+                                                                segmented_item(
+                                                                    "ext-skill-mode-preview",
+                                                                    is_preview,
+                                                                )
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        if let Some(
+                                                                            ActiveExtensionEditor::SkillForm {
+                                                                                preview_mode,
+                                                                                ..
+                                                                            },
+                                                                        ) = this
+                                                                            .extensions
+                                                                            .editor
+                                                                            .as_mut()
+                                                                        {
+                                                                            *preview_mode = true;
+                                                                            cx.notify();
+                                                                        }
+                                                                    },
+                                                                ))
+                                                                .child("预览"),
+                                                            ),
+                                                    ),
+                                            )
+                                            .child(if let Some(preview_el) = body_preview {
+                                                div()
+                                                    .min_h(px(180.0))
+                                                    .max_h(px(300.0))
+                                                    .id("ext-skill-preview-scroll")
+                                                    .overflow_y_scroll()
+                                                    .rounded(px(RADIUS_MD))
+                                                    .bg(c(BG_PANEL))
+                                                    .border_1()
+                                                    .border_color(c(BORDER_SUBTLE))
+                                                    .px_4()
+                                                    .py_3()
+                                                    .typo_body()
+                                                    .text_color(c(TEXT_PROSE))
+                                                    .child(preview_el)
+                                                    .into_any_element()
+                                            } else {
+                                                div()
+                                                    .rounded(px(RADIUS_MD))
+                                                    .bg(c(BG_INPUT))
+                                                    .border_1()
+                                                    .border_color(c(BORDER_SUBTLE))
+                                                    .px_3()
+                                                    .py_2()
+                                                    .child(
+                                                        Textarea::new(
+                                                            &self.extensions.skill_body_input,
+                                                        )
+                                                        .appearance(false)
+                                                        .bordered(false)
+                                                        .text_size(text_caption()),
+                                                    )
+                                                    .into_any_element()
+                                            }),
+                                    ),
+                            ),
+                    )
+                    .child(self.render_extension_modal_footer(
+                        "ext-skill-cancel",
+                        "ext-skill-save",
+                        if is_edit { "保存 Skill" } else { "创建 Skill" },
+                        saving,
+                        |this, _, _, cx| this.submit_skill_form(cx),
+                        cx,
+                    ))
+                    .into_any_element()
+            }
+        }
+    }
+
+    fn render_mcp_list_card(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let servers = self.extensions.snapshot.mcp_servers.clone();
+        let loading = self.extensions.loading;
+        let pending_del = self.extensions.pending_delete.clone();
+
+        if servers.is_empty() {
+            return surface_card()
+                .px_5()
+                .py_8()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_2p5()
+                .child(icon(IconName::Server, 22.0).text_color(c(TEXT_MUTED)))
+                .child(
+                    div()
+                        .text_size(text_ui())
+                        .text_color(c(TEXT_SECONDARY))
+                        .child(if loading {
+                            "正在读取 MCP 配置…"
+                        } else {
+                            "当前作用域暂无 MCP 服务"
+                        }),
+                )
+                .when(!loading, |d| {
+                    d.child(
+                        div()
+                            .pt_1()
+                            .child(
+                                compact_primary_button("ext-mcp-empty-add")
+                                    .px_3()
+                                    .label("添加 MCP")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_new_mcp_form(window, cx);
+                                    })),
+                            ),
+                    )
+                });
+        }
+
+        let mut card = surface_card();
+        for (idx, entry) in servers.into_iter().enumerate() {
+            if idx > 0 {
+                card = card.child(row_divider());
+            }
+            let name = entry.name.clone();
+            let summary = entry.transport.safe_summary();
+            let transport_badge = entry.transport.kind_label();
+            let is_confirming =
+                pending_del.as_ref() == Some(&PendingDelete::Mcp(entry.name.clone()));
+            let entry_for_toggle = entry.clone();
+            let entry_for_edit = entry.clone();
+            let name_for_del = entry.name.clone();
+            let name_for_confirm = entry.name.clone();
+
+            card = card.child(
+                div()
+                    .px_4()
+                    .py_3()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .flex_wrap()
+                                            .child(
+                                                div()
+                                                    .text_size(text_ui())
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(c(if entry.enabled {
+                                                        TEXT_PRIMARY
+                                                    } else {
+                                                        TEXT_MUTED
+                                                    }))
+                                                    .child(name),
+                                            )
+                                            .child(badge(transport_badge, BadgeTone::Neutral))
+                                            .children(entry.agents.iter().map(|&k| {
+                                                badge(
+                                                    k.name(),
+                                                    if k == AgentKind::Agy {
+                                                        BadgeTone::Blue
+                                                    } else {
+                                                        BadgeTone::Green
+                                                    },
+                                                )
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .font_family("JetBrains Mono")
+                                            .text_size(text_micro())
+                                            .text_color(c(TEXT_MUTED))
+                                            .child(summary),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        Switch::new(SharedString::from(format!(
+                                            "ext-mcp-sw-{}",
+                                            entry_for_toggle.name
+                                        )))
+                                        .small()
+                                        .checked(entry.enabled)
+                                        .disabled(self.extensions.saving || self.extensions.loading)
+                                        .on_change(cx.listener(move |this, on: &bool, _, cx| {
+                                            this.toggle_mcp_entry(
+                                                entry_for_toggle.clone(),
+                                                *on,
+                                                cx,
+                                            );
+                                        })),
+                                    )
+                                    .child(
+                                        icon_action_trigger(
+                                            SharedString::from(format!("ext-mcp-edit-{idx}")),
+                                            false,
+                                        )
+                                        .tooltip(tip("编辑"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.open_edit_mcp_form(&entry_for_edit, window, cx);
+                                        }))
+                                        .child(icon(IconName::Pencil, 13.0)),
+                                    )
+                                    .child(
+                                        icon_action_trigger(
+                                            SharedString::from(format!("ext-mcp-del-{idx}")),
+                                            is_confirming,
+                                        )
+                                        .tooltip(tip("删除"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.extensions.pending_delete =
+                                                Some(PendingDelete::Mcp(name_for_del.clone()));
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            icon(IconName::Trash, 13.0)
+                                                .text_color(c(if is_confirming {
+                                                    ACCENT_RED
+                                                } else {
+                                                    TEXT_SECONDARY
+                                                })),
+                                        ),
+                                    ),
+                            ),
+                    )
+                    .when(is_confirming, |col| {
+                        col.child(
+                            div()
+                                .px_3()
+                                .py_2()
+                                .rounded(px(RADIUS_MD))
+                                .bg(c(ACCENT_RED_BG))
+                                .border_1()
+                                .border_color(c(ACCENT_RED_BORDER))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_size(text_caption())
+                                        .text_color(c(ACCENT_RED_TEXT))
+                                        .child(format!("确认移除 MCP `{name_for_confirm}`？")),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            compact_button(SharedString::from(format!(
+                                                "ext-mcp-del-no-{idx}"
+                                            )))
+                                            .px_2p5()
+                                            .label("取消")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.extensions.pending_delete = None;
+                                                cx.notify();
+                                            })),
+                                        )
+                                        .child(
+                                            compact_danger_button(SharedString::from(format!(
+                                                "ext-mcp-del-yes-{idx}"
+                                            )))
+                                            .px_2p5()
+                                            .label("确认删除")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.confirm_delete_mcp(
+                                                    name_for_confirm.clone(),
+                                                    cx,
+                                                );
+                                            })),
+                                        ),
+                                ),
+                        )
+                    }),
+            );
+        }
+        card
+    }
+
+    fn render_skills_list_card(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let skills = self.extensions.snapshot.skills.clone();
+        let loading = self.extensions.loading;
+        let pending_del = self.extensions.pending_delete.clone();
+
+        if skills.is_empty() {
+            return surface_card()
+                .px_5()
+                .py_8()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_2p5()
+                .child(icon(IconName::Sparkles, 22.0).text_color(c(TEXT_MUTED)))
+                .child(
+                    div()
+                        .text_size(text_ui())
+                        .text_color(c(TEXT_SECONDARY))
+                        .child(if loading {
+                            "正在扫描 Skills 目录…"
+                        } else {
+                            "当前作用域暂无自定义 Skill"
+                        }),
+                )
+                .when(!loading, |d| {
+                    d.child(
+                        compact_primary_button("ext-skill-empty-add")
+                            .px_3()
+                            .label("新建 Skill")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_new_skill_form(window, cx);
+                            })),
+                    )
+                });
+        }
+
+        let mut card = surface_card();
+        for (idx, entry) in skills.into_iter().enumerate() {
+            if idx > 0 {
+                card = card.child(row_divider());
+            }
+            let is_confirming =
+                pending_del.as_ref() == Some(&PendingDelete::Skill(entry.slug.clone()));
+            let entry_for_edit = entry.clone();
+            let slug_for_del = entry.slug.clone();
+            let slug_for_confirm = entry.slug.clone();
+            let desc = if entry.description.trim().is_empty() {
+                "无触发描述".to_owned()
+            } else {
+                entry.description.clone()
+            };
+
+            card = card.child(
+                div()
+                    .px_4()
+                    .py_3()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .flex_wrap()
+                                            .child(
+                                                div()
+                                                    .text_size(text_ui())
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(c(TEXT_PRIMARY))
+                                                    .child(entry.name.clone()),
+                                            )
+                                            .when(entry.slug != entry.name, |row| {
+                                                row.child(
+                                                    subtle_chip()
+                                                        .h(px(20.0))
+                                                        .px_1p5()
+                                                        .font_family("JetBrains Mono")
+                                                        .text_size(text_micro())
+                                                        .child(entry.slug.clone()),
+                                                )
+                                            })
+                                            .children(entry.agents.iter().map(|&k| {
+                                                badge(
+                                                    k.name(),
+                                                    if k == AgentKind::Agy {
+                                                        BadgeTone::Blue
+                                                    } else {
+                                                        BadgeTone::Green
+                                                    },
+                                                )
+                                            }))
+                                            .when(entry.extra_files > 0, |row| {
+                                                row.child(badge(
+                                                    format!("+{} 文件", entry.extra_files),
+                                                    BadgeTone::Neutral,
+                                                ))
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(text_caption())
+                                            .text_color(c(TEXT_MUTED))
+                                            .child(desc),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        icon_action_trigger(
+                                            SharedString::from(format!("ext-skill-edit-{idx}")),
+                                            false,
+                                        )
+                                        .tooltip(tip("编辑"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.open_edit_skill_form(&entry_for_edit, window, cx);
+                                        }))
+                                        .child(icon(IconName::Pencil, 13.0)),
+                                    )
+                                    .child(
+                                        icon_action_trigger(
+                                            SharedString::from(format!("ext-skill-del-{idx}")),
+                                            is_confirming,
+                                        )
+                                        .tooltip(tip("删除"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.extensions.pending_delete =
+                                                Some(PendingDelete::Skill(slug_for_del.clone()));
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            icon(IconName::Trash, 13.0)
+                                                .text_color(c(if is_confirming {
+                                                    ACCENT_RED
+                                                } else {
+                                                    TEXT_SECONDARY
+                                                })),
+                                        ),
+                                    ),
+                            ),
+                    )
+                    .when(is_confirming, |col| {
+                        col.child(
+                            div()
+                                .px_3()
+                                .py_2()
+                                .rounded(px(RADIUS_MD))
+                                .bg(c(ACCENT_RED_BG))
+                                .border_1()
+                                .border_color(c(ACCENT_RED_BORDER))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_size(text_caption())
+                                        .text_color(c(ACCENT_RED_TEXT))
+                                        .child(format!(
+                                            "确认删除 Skill `{slug_for_confirm}` 及其目录？"
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            compact_button(SharedString::from(format!(
+                                                "ext-skill-del-no-{idx}"
+                                            )))
+                                            .px_2p5()
+                                            .label("取消")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.extensions.pending_delete = None;
+                                                cx.notify();
+                                            })),
+                                        )
+                                        .child(
+                                            compact_danger_button(SharedString::from(format!(
+                                                "ext-skill-del-yes-{idx}"
+                                            )))
+                                            .px_2p5()
+                                            .label("确认删除")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.confirm_delete_skill(
+                                                    slug_for_confirm.clone(),
+                                                    cx,
+                                                );
+                                            })),
+                                        ),
+                                ),
+                        )
+                    }),
+            );
+        }
+        card
+    }
+
+    pub(super) fn render_extensions_settings_page(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let env = self.extensions.env.clone();
+        let tab = self.extensions.tab;
+        let mcp_count = self.extensions.snapshot.mcp_servers.len();
+        let skill_count = self.extensions.snapshot.skills.len();
+
+        let mut env_options: Vec<(ExecutionEnv, String)> =
+            vec![(ExecutionEnv::Local, ExecutionEnv::current_local_label())];
+        for distro in &self.wsl_distros {
+            env_options.push((
+                ExecutionEnv::Wsl {
+                    distro: distro.clone(),
+                },
+                format!("WSL: {distro}"),
+            ));
+        }
+        if !env_options.iter().any(|(e, _)| e == &env) {
+            env_options.push((env.clone(), env.label()));
+        }
+
+        let sub_tabs = segmented_track()
+            .child(
+                segmented_item("ext-tab-mcp", tab == ExtensionsSubTab::Mcp)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.extensions.tab = ExtensionsSubTab::Mcp;
+                        this.extensions.editor = None;
+                        this.extensions.pending_delete = None;
+                        this.extensions.error = None;
+                        cx.notify();
+                    }))
+                    .child(format!("MCP 服务 ({mcp_count})")),
+            )
+            .child(
+                segmented_item("ext-tab-skills", tab == ExtensionsSubTab::Skills)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.extensions.tab = ExtensionsSubTab::Skills;
+                        this.extensions.editor = None;
+                        this.extensions.pending_delete = None;
+                        this.extensions.error = None;
+                        cx.notify();
+                    }))
+                    .child(format!("Skills ({skill_count})")),
+            );
+
+        let error_msg = self
+            .extensions
+            .editor
+            .is_none()
+            .then(|| self.extensions.error.clone())
+            .flatten();
+        let warnings = self.extensions.snapshot.warnings.clone();
+
+        div()
+            .w_full()
+            .max_w(px(780.))
+            .mx_auto()
+            .px_6()
+            .py_6()
+            .flex()
+            .flex_col()
+            .gap_5()
+            // Page header
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .child(
+                        div()
+                            .text_size(text_title())
+                            .line_height(crate::theme::lh_title())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c(TEXT_PRIMARY))
+                            .child("MCP 与 Skills"),
+                    )
+                    .when(env_options.len() > 1, |d| {
+                        d.child(segmented_track().children(env_options.into_iter().map(
+                            |(opt_env, opt_label)| {
+                                let active = opt_env == env;
+                                segmented_item(
+                                    SharedString::from(format!(
+                                        "ext-env-{}",
+                                        opt_env.label()
+                                    )),
+                                    active,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.select_extensions_env(opt_env.clone(), cx);
+                                }))
+                                .child(opt_label)
+                            },
+                        )))
+                    }),
+            )
+            // Toolbar: sub-tabs + scope picker + actions
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .flex_wrap()
+                    .child(sub_tabs)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(self.render_scope_dropdown(cx))
+                            .when(tab == ExtensionsSubTab::Mcp, |bar| {
+                                bar.child(
+                                    compact_primary_button("ext-mcp-add")
+                                        .px_3()
+                                        .label("添加 MCP")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_new_mcp_form(window, cx);
+                                        })),
+                                )
+                            })
+                            .when(tab == ExtensionsSubTab::Skills, |bar| {
+                                bar.child(
+                                    compact_primary_button("ext-skill-add")
+                                        .px_3()
+                                        .label("新建 Skill")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_new_skill_form(window, cx);
+                                        })),
+                                )
+                            }),
+                    ),
+            )
+            .when_some(error_msg, |col, err| {
+                col.child(
+                    div()
+                        .px_3p5()
+                        .py_2()
+                        .rounded(px(RADIUS_MD))
+                        .bg(c(ACCENT_RED_BG))
+                        .border_1()
+                        .border_color(c(ACCENT_RED_BORDER))
+                        .text_size(text_caption())
+                        .text_color(c(ACCENT_RED_TEXT))
+                        .child(err),
+                )
+            })
+            .when(!warnings.is_empty(), |col| {
+                col.child(
+                    div()
+                        .px_3p5()
+                        .py_2()
+                        .rounded(px(RADIUS_MD))
+                        .bg(c(BG_INPUT))
+                        .border_1()
+                        .border_color(c(BORDER_SUBTLE))
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .children(warnings.into_iter().map(|w| {
+                            div()
+                                .text_size(text_micro())
+                                .text_color(c(ACCENT_AMBER))
+                                .child(w)
+                        })),
+                )
+            })
+            .child(match tab {
+                ExtensionsSubTab::Mcp => self.render_mcp_list_card(cx).into_any_element(),
+                ExtensionsSubTab::Skills => self.render_skills_list_card(cx).into_any_element(),
+            })
+            .into_any_element()
+    }
+}

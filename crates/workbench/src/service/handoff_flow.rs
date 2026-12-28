@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use aio_agent::{AgentEvent, AgentKind, Connection, PromptInput, SessionConfigState, Target};
+use aio_agent::{AgentEvent, AgentKind, Connection, PromptInput, SessionConfigState};
 use anyhow::{Context, Result, anyhow, bail};
 
 use super::{SwitchAgentOutcome, WorkbenchService, select_reject_option};
@@ -468,7 +468,7 @@ impl WorkbenchService {
 
         let Connection { client, mut events } = self
             .provider(kind)
-            .connect(Target::new(&project.env, &binary, &cwd))
+            .connect(self.agent_target(kind, &project.env, &binary, &cwd))
             .await?;
 
         let run_result: Result<String> = tokio::time::timeout(

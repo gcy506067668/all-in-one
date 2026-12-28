@@ -13,7 +13,6 @@ use gpui_base::input::{GutterColumn, InputHitArea};
 use gpui_component::button::ButtonVariants as _;
 use gpui_component::input::Editor;
 use gpui_component::menu::ContextMenuExt as _;
-use gpui_component::text::TextView;
 
 use super::editor_chrome::{
     build_code_area_context_menu, build_tab_context_menu, build_tree_row_context_menu,
@@ -1886,38 +1885,36 @@ impl CodeWorkbenchView {
                             .text_size(crate::theme::text_body())
                             .line_height(crate::theme::lh_body())
                             .text_color(c(TEXT_PRIMARY))
-                            .child({
-                                let tv_state =
-                                    self.markdown_cache
-                                        .get_or_update(md_id.as_ref(), content, cx);
-                                crate::theme::apply_prose_text_view(TextView::new(&tv_state))
-                                    .selectable(true)
-                                    .on_link_click(move |href, _ev, window, cx| {
-                                        let target = href.to_string();
-                                        if target.starts_with("http://")
-                                            || target.starts_with("https://")
-                                        {
-                                            cx.open_url(&target);
-                                        } else if let Some(dir) = &base_dir {
-                                            let clean = target.split('#').next().unwrap_or(&target);
-                                            if !clean.is_empty() {
-                                                let candidate = dir.join(clean);
-                                                if candidate.is_file() {
-                                                    let _ = view.update(cx, |this, cx| {
-                                                        this.open_file(
-                                                            candidate,
-                                                            pane,
-                                                            None,
-                                                            true,
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    });
-                                                }
+                            .child(crate::views::markdown::render_markdown_with_mermaid_links(
+                                &self.markdown_cache,
+                                md_id.as_ref(),
+                                content,
+                                move |target, window, cx| {
+                                    if target.starts_with("http://")
+                                        || target.starts_with("https://")
+                                    {
+                                        cx.open_url(&target);
+                                    } else if let Some(dir) = &base_dir {
+                                        let clean = target.split('#').next().unwrap_or(&target);
+                                        if !clean.is_empty() {
+                                            let candidate = dir.join(clean);
+                                            if candidate.is_file() {
+                                                let _ = view.update(cx, |this, cx| {
+                                                    this.open_file(
+                                                        candidate,
+                                                        pane,
+                                                        None,
+                                                        true,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
                                             }
                                         }
-                                    })
-                            }),
+                                    }
+                                },
+                                cx,
+                            )),
                     ),
             )
             // Reuse the exact same floating "✨ 引用到会话 ▾" bubble as Code Editor & Terminal.

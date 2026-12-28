@@ -8,6 +8,8 @@ use aio_platform::ExecutionEnv;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
 
+use crate::agents::ResolvedAgentProxy;
+
 /// Maximum number of install log lines retained in memory for UI display.
 pub const MAX_INSTALL_LOG_LINES: usize = 80;
 
@@ -148,7 +150,8 @@ pub fn install_spec_for_platform(kind: AgentKind, is_windows_local: bool) -> Age
 }
 
 /// Builds a shell-safe interactive login command for `kind`, preferring the resolved absolute
-/// binary path so login works immediately even before a fresh shell reloads `PATH`.
+/// binary path so login works immediately even before a fresh shell reloads `PATH`, and applying
+/// any explicit Direct/Custom proxy override so interactive terminal login honors Agent settings.
 pub fn format_login_command(
     kind: AgentKind,
     resolved_binary: Option<&str>,
@@ -169,6 +172,44 @@ pub fn format_login_command(
         format!("{bin} login")
     } else {
         format!("'{}' login", bin.replace('\'', "'\\''"))
+    }
+}
+
+/// Wraps [`format_login_command`] with a non-secret-logging or scoped proxy environment override
+/// for interactive terminal sessions where `EnvOverlay` cannot be injected at PTY spawn time.
+pub fn format_login_command_with_proxy(
+    kind: AgentKind,
+    resolved_binary: Option<&str>,
+    is_windows_local: bool,
+    proxy: &ResolvedAgentProxy,
+) -> String {
+    let base = format_login_command(kind, resolved_binary, is_windows_local);
+    let overlay = proxy.to_env_overlay();
+    if overlay.is_empty() {
+        return base;
+    }
+    if is_windows_local {
+        let mut prefix = String::new();
+        for key in &overlay.remove {
+            prefix.push_str(&format!("Remove-Item Env:{key} -ErrorAction SilentlyContinue; "));
+        }
+        for (key, val) in &overlay.set {
+            let escaped = val.replace('\'', "''");
+            prefix.push_str(&format!("$env:{key}='{escaped}'; "));
+        }
+        format!("{prefix}{base}")
+    } else {
+        let mut prefix = String::new();
+        if !overlay.remove.is_empty() {
+            prefix.push_str("unset ");
+            prefix.push_str(&overlay.remove.join(" "));
+            prefix.push_str("; ");
+        }
+        for (key, val) in &overlay.set {
+            let escaped = val.replace('\'', "'\\''");
+            prefix.push_str(&format!("export {key}='{escaped}'; "));
+        }
+        format!("{prefix}{base}")
     }
 }
 
@@ -285,18 +326,86 @@ pub async fn quick_probe_agent(kind: AgentKind, env: &ExecutionEnv) -> AgentQuic
     }
 }
 
+/// Builds a Windows PowerShell snippet configuring `.NET WebRequest.DefaultWebProxy` so
+/// Windows PowerShell 5.1 (`irm` / `Invoke-WebRequest` inside downloaded `install.ps1`) honors
+/// the user's configured HTTP/HTTPS proxy or Direct override.
+///
+/// Reads `$env:HTTPS_PROXY` injected by [`aio_platform::EnvOverlay`] rather than interpolating
+/// credentials onto the PowerShell command line, and configures `NetworkCredential` when the URI
+/// carries `user:pass@` userinfo.
+pub fn powershell_proxy_prelude(proxy: &ResolvedAgentProxy) -> String {
+    match proxy {
+        ResolvedAgentProxy::System => String::new(),
+        ResolvedAgentProxy::Direct => {
+            "[System.Net.WebRequest]::DefaultWebProxy = [System.Net.GlobalProxySelection]::GetEmptyWebProxy(); ".to_owned()
+        }
+        ResolvedAgentProxy::Custom { url, .. } => {
+            let lower = url.to_ascii_lowercase();
+            // .NET Framework 4.x WebProxy supports http:// and https:// schemes.
+            if lower.starts_with("http://") || lower.starts_with("https://") {
+                "if ($env:HTTPS_PROXY) { $__u = [System.Uri]$env:HTTPS_PROXY; $__p = New-Object System.Net.WebProxy($__u.GetLeftPart([System.UriPartial]::Authority)); if ($__u.UserInfo) { $__ui = $__u.UserInfo.Split(':', 2); $__p.Credentials = New-Object System.Net.NetworkCredential([System.Uri]::UnescapeDataString($__ui[0]), $(if ($__ui.Length -gt 1) { [System.Uri]::UnescapeDataString($__ui[1]) } else { '' })); }; [System.Net.WebRequest]::DefaultWebProxy = $__p; }; ".to_owned()
+            } else {
+                String::new()
+            }
+        }
+    }
+}
+
+/// Builds a POSIX shell snippet executed inside `bash -lc` AFTER login profiles are sourced, so
+/// `~/.profile` / `~/.bash_profile` cannot clobber AIO's `Direct` or `Custom` proxy override.
+/// Reads `__AIO_INSTALL_PROXY` / `__AIO_INSTALL_NO_PROXY` from the process environment (zero
+/// credentials on the command line).
+pub fn posix_proxy_prelude(proxy: &ResolvedAgentProxy) -> String {
+    match proxy {
+        ResolvedAgentProxy::System => String::new(),
+        ResolvedAgentProxy::Direct => {
+            "unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy; ".to_owned()
+        }
+        ResolvedAgentProxy::Custom { .. } => {
+            "if [ -n \"$__AIO_INSTALL_PROXY\" ]; then export HTTP_PROXY=\"$__AIO_INSTALL_PROXY\" HTTPS_PROXY=\"$__AIO_INSTALL_PROXY\" ALL_PROXY=\"$__AIO_INSTALL_PROXY\" http_proxy=\"$__AIO_INSTALL_PROXY\" https_proxy=\"$__AIO_INSTALL_PROXY\" all_proxy=\"$__AIO_INSTALL_PROXY\" NO_PROXY=\"$__AIO_INSTALL_NO_PROXY\" no_proxy=\"$__AIO_INSTALL_NO_PROXY\"; fi; ".to_owned()
+        }
+    }
+}
+
 /// Executes the official installer for `kind` in `env`, streaming stdout/stderr lines over `tx`
 /// and verifying the installed binary path upon exit.
 pub async fn run_agent_install(
     kind: AgentKind,
     env: ExecutionEnv,
+    proxy: ResolvedAgentProxy,
     tx: mpsc::UnboundedSender<AgentInstallEvent>,
 ) {
-    let spec = install_spec_for(kind, &env);
+    let mut spec = install_spec_for(kind, &env);
     let _ = tx.send(AgentInstallEvent::Log(format!("$ {}", spec.display_command)));
+    let mut overlay = proxy.to_env_overlay();
+    if spec.program.eq_ignore_ascii_case("powershell.exe") {
+        let prelude = powershell_proxy_prelude(&proxy);
+        if !prelude.is_empty()
+            && let Some(cmd_arg) = spec.args.last_mut()
+        {
+            *cmd_arg = format!("{prelude}{cmd_arg}");
+        }
+    } else if spec.program == "bash" {
+        let prelude = posix_proxy_prelude(&proxy);
+        if !prelude.is_empty()
+            && let Some(cmd_arg) = spec.args.last_mut()
+        {
+            if let ResolvedAgentProxy::Custom { url, .. } = &proxy {
+                overlay
+                    .set
+                    .push(("__AIO_INSTALL_PROXY".to_owned(), url.clone()));
+                if let Some((_, no_proxy)) = overlay.set.iter().find(|(k, _)| k == "NO_PROXY") {
+                    overlay
+                        .set
+                        .push(("__AIO_INSTALL_NO_PROXY".to_owned(), no_proxy.clone()));
+                }
+            }
+            *cmd_arg = format!("{prelude}{cmd_arg}");
+        }
+    }
 
     let arg_refs: Vec<&str> = spec.args.iter().map(String::as_str).collect();
-    let mut handle = match env.spawn_piped(&spec.program, &arg_refs, None) {
+    let mut handle = match env.spawn_piped_with_env(&spec.program, &arg_refs, None, &overlay) {
         Ok(h) => h,
         Err(err) => {
             let _ = tx.send(AgentInstallEvent::Finished(AgentInstallOutcome::Failed {
@@ -416,6 +525,7 @@ pub async fn run_agent_login(
     kind: AgentKind,
     env: ExecutionEnv,
     resolved_binary: Option<String>,
+    proxy: ResolvedAgentProxy,
     tx: mpsc::UnboundedSender<AgentLoginEvent>,
 ) {
     let binary = match resolved_binary.filter(|s| !s.trim().is_empty()) {
@@ -432,7 +542,8 @@ pub async fn run_agent_login(
         },
     };
 
-    let mut handle = match env.spawn_piped(&binary, &["login"], None) {
+    let overlay = proxy.to_env_overlay();
+    let mut handle = match env.spawn_piped_with_env(&binary, &["login"], None, &overlay) {
         Ok(h) => h,
         Err(err) => {
             let _ = tx.send(AgentLoginEvent::Finished(Err(format!(
@@ -585,6 +696,39 @@ mod tests {
         assert_eq!(
             format_login_command(AgentKind::Agy, None, false),
             "agy login"
+        );
+    }
+
+    #[test]
+    fn powershell_proxy_prelude_covers_system_direct_http_and_socks() {
+        assert_eq!(powershell_proxy_prelude(&ResolvedAgentProxy::System), "");
+        assert!(
+            powershell_proxy_prelude(&ResolvedAgentProxy::Direct)
+                .contains("GetEmptyWebProxy()")
+        );
+        let custom_ps = powershell_proxy_prelude(&ResolvedAgentProxy::Custom {
+            url: "http://alice:s3cr3t@127.0.0.1:7897".into(),
+            no_proxy: String::new(),
+        });
+        assert!(custom_ps.contains("$env:HTTPS_PROXY"));
+        assert!(custom_ps.contains("NetworkCredential"));
+        assert!(!custom_ps.contains("s3cr3t"));
+        assert!(!custom_ps.contains("alice"));
+        // .NET WebProxy does not support socks5:// directly; curl/env vars handle SOCKS5.
+        assert_eq!(
+            powershell_proxy_prelude(&ResolvedAgentProxy::Custom {
+                url: "socks5://127.0.0.1:7897".into(),
+                no_proxy: String::new(),
+            }),
+            ""
+        );
+        assert!(posix_proxy_prelude(&ResolvedAgentProxy::Direct).contains("unset HTTP_PROXY"));
+        assert!(
+            posix_proxy_prelude(&ResolvedAgentProxy::Custom {
+                url: "http://alice:s3cr3t@127.0.0.1:7897".into(),
+                no_proxy: String::new(),
+            })
+            .contains("$__AIO_INSTALL_PROXY")
         );
     }
 }

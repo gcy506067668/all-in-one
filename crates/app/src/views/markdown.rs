@@ -11,8 +11,11 @@ use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash as _, Hasher as _};
 
-use gpui::{AppContext as _, Context, Entity};
-use gpui_component::text::TextViewState;
+use gpui::{
+    AnyElement, App, AppContext as _, Context, Entity, IntoElement, ParentElement, Styled, Window,
+    div,
+};
+use gpui_component::text::{TextView, TextViewState};
 
 struct CachedMarkdownTextView {
     raw_len: usize,
@@ -73,6 +76,172 @@ fn hash_str(s: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
     s.hash(&mut hasher);
     hasher.finish()
+}
+
+/// A contiguous slice of a Markdown document split around closed fenced `mermaid` blocks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MarkdownSegment<'a> {
+    Prose(&'a str),
+    Mermaid(&'a str),
+}
+
+/// Splits Markdown into alternating prose slices and closed ```` ```mermaid ```` (or `~~~mermaid`)
+/// diagram blocks. Unclosed mermaid fences (e.g. while an AI reply is still streaming) remain in
+/// `Prose` so they render cleanly as streaming code until the closing fence arrives.
+pub fn split_markdown_mermaid_segments(input: &str) -> Vec<MarkdownSegment<'_>> {
+    if !contains_ascii_case_insensitive(input, "mermaid") {
+        return vec![MarkdownSegment::Prose(input)];
+    }
+
+    let mut segments: Vec<MarkdownSegment<'_>> = Vec::new();
+    let mut prose_start: usize = 0;
+    let mut offset: usize = 0;
+    let mut active_fence: Option<(u8, usize, bool, usize, usize)> = None;
+    // (fence_ch, fence_len, is_mermaid, fence_open_start, body_start)
+
+    for chunk in input.split_inclusive('\n') {
+        let line = chunk.strip_suffix('\n').unwrap_or(chunk);
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let line_start = offset;
+        offset += chunk.len();
+
+        if let Some((fence_ch, fence_len, is_mermaid, fence_open_start, body_start)) = active_fence
+        {
+            if is_closing_fence(line, fence_ch, fence_len) {
+                if is_mermaid {
+                    let preceding = &input[prose_start..fence_open_start];
+                    if !preceding.trim().is_empty() {
+                        segments.push(MarkdownSegment::Prose(preceding));
+                    }
+                    let body = &input[body_start..line_start];
+                    segments.push(MarkdownSegment::Mermaid(body));
+                    prose_start = offset;
+                }
+                active_fence = None;
+            }
+            continue;
+        }
+
+        if let Some((fence_ch, fence_len)) = parse_opening_fence(line) {
+            let trimmed = trim_up_to_three_spaces(line);
+            let info = trimmed[fence_len..].trim();
+            let lang = info.split_whitespace().next().unwrap_or("");
+            let is_mermaid = lang.eq_ignore_ascii_case("mermaid");
+            active_fence = Some((fence_ch, fence_len, is_mermaid, line_start, offset));
+        }
+    }
+
+    if prose_start < input.len() {
+        let tail = &input[prose_start..];
+        if segments.is_empty() || !tail.trim().is_empty() {
+            segments.push(MarkdownSegment::Prose(tail));
+        }
+    }
+
+    if segments.is_empty() {
+        segments.push(MarkdownSegment::Prose(input));
+    }
+    segments
+}
+
+fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+/// Renders Markdown using `MarkdownTextViewCache`, upgrading fenced `mermaid` blocks into
+/// interactive native diagram cards while preserving `TextView` caching for surrounding prose.
+pub fn render_markdown_with_mermaid<V: 'static>(
+    cache: &MarkdownTextViewCache,
+    key: &str,
+    raw_markdown: &str,
+    cx: &mut Context<V>,
+) -> AnyElement {
+    let segments = split_markdown_mermaid_segments(raw_markdown);
+    if segments.len() == 1
+        && let MarkdownSegment::Prose(prose) = segments[0]
+    {
+        let tv_state = cache.get_or_update(key, prose, cx);
+        return crate::theme::apply_prose_text_view(TextView::new(&tv_state))
+            .selectable(true)
+            .into_any_element();
+    }
+
+    let mut container = div().w_full().min_w_0().flex().flex_col().gap_3();
+    for (seg_idx, seg) in segments.into_iter().enumerate() {
+        match seg {
+            MarkdownSegment::Prose(prose) => {
+                let tv_state = cache.get_or_update(&format!("{key}-p{seg_idx}"), prose, cx);
+                container = container.child(
+                    crate::theme::apply_prose_text_view(TextView::new(&tv_state)).selectable(true),
+                );
+            }
+            MarkdownSegment::Mermaid(code) => {
+                container = container.child(crate::views::mermaid::render_mermaid_card(
+                    format!("{key}-m{seg_idx}"),
+                    code,
+                    cx,
+                ));
+            }
+        }
+    }
+    container.into_any_element()
+}
+
+/// Same as [`render_markdown_with_mermaid`], attaching a shared link-click handler to every
+/// prose `TextView` segment.
+pub fn render_markdown_with_mermaid_links<V, F>(
+    cache: &MarkdownTextViewCache,
+    key: &str,
+    raw_markdown: &str,
+    on_link_click: F,
+    cx: &mut Context<V>,
+) -> AnyElement
+where
+    V: 'static,
+    F: Fn(String, &mut Window, &mut App) + Clone + Send + Sync + 'static,
+{
+    let segments = split_markdown_mermaid_segments(raw_markdown);
+    if segments.len() == 1
+        && let MarkdownSegment::Prose(prose) = segments[0]
+    {
+        let tv_state = cache.get_or_update(key, prose, cx);
+        return crate::theme::apply_prose_text_view(TextView::new(&tv_state))
+            .selectable(true)
+            .on_link_click(move |href, _ev, window, cx| {
+                on_link_click(href.to_string(), window, cx);
+            })
+            .into_any_element();
+    }
+
+    let mut container = div().w_full().min_w_0().flex().flex_col().gap_3();
+    for (seg_idx, seg) in segments.into_iter().enumerate() {
+        match seg {
+            MarkdownSegment::Prose(prose) => {
+                let tv_state = cache.get_or_update(&format!("{key}-p{seg_idx}"), prose, cx);
+                let handler = on_link_click.clone();
+                container = container.child(
+                    crate::theme::apply_prose_text_view(TextView::new(&tv_state))
+                        .selectable(true)
+                        .on_link_click(move |href, _ev, window, cx| {
+                            handler(href.to_string(), window, cx);
+                        }),
+                );
+            }
+            MarkdownSegment::Mermaid(code) => {
+                container = container.child(crate::views::mermaid::render_mermaid_card(
+                    format!("{key}-m{seg_idx}"),
+                    code,
+                    cx,
+                ));
+            }
+        }
+    }
+    container.into_any_element()
 }
 
 /// Rewrites `**...**` pairs that would fail CommonMark's flanking delimiter rules into
@@ -303,7 +472,35 @@ fn is_md_punctuation(c: char) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_cjk_markdown_emphasis;
+    use super::{
+        MarkdownSegment, normalize_cjk_markdown_emphasis, split_markdown_mermaid_segments,
+    };
+
+    #[test]
+    fn splits_closed_mermaid_blocks_and_preserves_unclosed_streaming_fence() {
+        let src = "### 路线图\n\n```mermaid\nflowchart LR\n  A --> B\n```\n\n总结段落\n";
+        let segs = split_markdown_mermaid_segments(src);
+        assert_eq!(
+            segs,
+            vec![
+                MarkdownSegment::Prose("### 路线图\n\n"),
+                MarkdownSegment::Mermaid("flowchart LR\n  A --> B\n"),
+                MarkdownSegment::Prose("\n总结段落\n"),
+            ]
+        );
+
+        let streaming = "生成中：\n```mermaid\nflowchart LR\n  A --> B";
+        assert_eq!(
+            split_markdown_mermaid_segments(streaming),
+            vec![MarkdownSegment::Prose(streaming)]
+        );
+
+        let other_code = "```rust\nfn mermaid() {}\n```\n";
+        assert_eq!(
+            split_markdown_mermaid_segments(other_code),
+            vec![MarkdownSegment::Prose(other_code)]
+        );
+    }
 
     #[test]
     fn rewrites_cjk_strong_with_inner_fullwidth_parens_and_inline_code() {

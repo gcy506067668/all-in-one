@@ -5,7 +5,10 @@ use anyhow::Result;
 use rusqlite::params;
 use std::collections::BTreeSet;
 
-use crate::models::{ProjectRecord, SessionRecord, SessionStatus, TimelineItem, UiPrefs};
+use crate::models::{
+    DailyTokenUsageRecord, ProjectRecord, SessionRecord, SessionStatus, TimelineItem, UiPrefs,
+};
+use crate::todo::{TodoItem, TodoPriority, TodoStatus};
 use crate::vault::VaultEntry;
 
 const SETTINGS_KEY: &str = "workbench.agents";
@@ -47,8 +50,8 @@ impl WorkbenchRepo {
     pub fn list_projects(&self) -> Result<Vec<ProjectRecord>> {
         self.db.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, name, root_path, env_json, created_at, updated_at
-                 FROM projects ORDER BY updated_at DESC",
+                "SELECT id, name, root_path, env_json, pinned, created_at, updated_at
+                 FROM projects ORDER BY pinned DESC, updated_at DESC",
             )?;
             let rows = stmt.query_map([], |row| {
                 let env_json: String = row.get(3)?;
@@ -64,8 +67,9 @@ impl WorkbenchRepo {
                     name: row.get(1)?,
                     root_path: row.get(2)?,
                     env,
-                    created_at: row.get(4)?,
-                    updated_at: row.get(5)?,
+                    pinned: row.get::<_, i64>(4)? != 0,
+                    created_at: row.get(5)?,
+                    updated_at: row.get(6)?,
                 })
             })?;
             let mut out = Vec::new();
@@ -80,18 +84,20 @@ impl WorkbenchRepo {
         let env_json = serde_json::to_string(&project.env)?;
         self.db.with_conn(|conn| {
             conn.execute(
-                "INSERT INTO projects (id, name, root_path, env_json, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                "INSERT INTO projects (id, name, root_path, env_json, pinned, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                  ON CONFLICT(id) DO UPDATE SET
                    name = excluded.name,
                    root_path = excluded.root_path,
                    env_json = excluded.env_json,
+                   pinned = excluded.pinned,
                    updated_at = excluded.updated_at",
                 params![
                     project.id,
                     project.name,
                     project.root_path,
                     env_json,
+                    i64::from(project.pinned),
                     project.created_at,
                     project.updated_at
                 ],
@@ -543,6 +549,219 @@ impl WorkbenchRepo {
         let json = serde_json::to_string(entries)?;
         self.db.set_kv(VAULT_ENTRIES_KEY, &json)
     }
+
+    pub fn list_todos(&self) -> Result<Vec<TodoItem>> {
+        self.db.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, project_id, title, detail, status, priority, tags_json,
+                        source_session_id, linked_session_id, related_files_json,
+                        created_at, updated_at
+                 FROM todo_items
+                 ORDER BY updated_at DESC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                let status_str: String = row.get(4)?;
+                let priority_str: String = row.get(5)?;
+                let tags_json: String = row.get(6)?;
+                let files_json: String = row.get(9)?;
+                let status = TodoStatus::parse_strict(&status_str).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        4,
+                        rusqlite::types::Type::Text,
+                        Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())),
+                    )
+                })?;
+                let priority = TodoPriority::parse_strict(&priority_str).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        5,
+                        rusqlite::types::Type::Text,
+                        Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())),
+                    )
+                })?;
+                Ok(TodoItem {
+                    id: row.get(0)?,
+                    project_id: row.get(1)?,
+                    title: row.get(2)?,
+                    detail: row.get(3)?,
+                    status,
+                    priority,
+                    tags: serde_json::from_str(&tags_json).unwrap_or_default(),
+                    source_session_id: row.get(7)?,
+                    linked_session_id: row.get(8)?,
+                    related_files: serde_json::from_str(&files_json).unwrap_or_default(),
+                    created_at: row.get(10)?,
+                    updated_at: row.get(11)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for item in rows {
+                out.push(item?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn upsert_todo(&self, item: &TodoItem) -> Result<()> {
+        let tags_json = serde_json::to_string(&item.tags)?;
+        let files_json = serde_json::to_string(&item.related_files)?;
+        self.db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO todo_items (
+                    id, project_id, title, detail, status, priority, tags_json,
+                    source_session_id, linked_session_id, related_files_json,
+                    created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 ON CONFLICT(id) DO UPDATE SET
+                    project_id = excluded.project_id,
+                    title = excluded.title,
+                    detail = excluded.detail,
+                    status = excluded.status,
+                    priority = excluded.priority,
+                    tags_json = excluded.tags_json,
+                    source_session_id = excluded.source_session_id,
+                    linked_session_id = excluded.linked_session_id,
+                    related_files_json = excluded.related_files_json,
+                    updated_at = excluded.updated_at",
+                params![
+                    item.id,
+                    item.project_id,
+                    item.title,
+                    item.detail,
+                    item.status.as_str(),
+                    item.priority.as_str(),
+                    tags_json,
+                    item.source_session_id,
+                    item.linked_session_id,
+                    files_json,
+                    item.created_at,
+                    item.updated_at,
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn delete_todo(&self, id: &str) -> Result<bool> {
+        self.db.with_conn(|conn| {
+            let affected = conn.execute("DELETE FROM todo_items WHERE id = ?1", params![id])?;
+            Ok(affected > 0)
+        })
+    }
+
+    pub fn record_daily_token_usage(
+        &self,
+        local_date: &str,
+        agent_kind: AgentKind,
+        usage: &aio_agent::TurnUsage,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            local_date.len() == 10
+                && chrono::NaiveDate::parse_from_str(local_date, "%Y-%m-%d").is_ok(),
+            "local_date 必须为有效的 YYYY-MM-DD 日期"
+        );
+        if usage.input_tokens == 0
+            && usage.output_tokens == 0
+            && usage.thought_tokens == 0
+            && usage.cached_read_tokens == 0
+        {
+            return Ok(());
+        }
+        let clamp_i64 = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
+        let now = chrono::Utc::now().to_rfc3339();
+        self.db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO token_usage_daily (
+                    local_date, agent_kind, input_tokens, output_tokens, thought_tokens,
+                    cached_tokens, turns, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7)
+                 ON CONFLICT(local_date, agent_kind) DO UPDATE SET
+                    input_tokens = CASE
+                        WHEN input_tokens > 9223372036854775807 - excluded.input_tokens
+                        THEN 9223372036854775807
+                        ELSE input_tokens + excluded.input_tokens
+                    END,
+                    output_tokens = CASE
+                        WHEN output_tokens > 9223372036854775807 - excluded.output_tokens
+                        THEN 9223372036854775807
+                        ELSE output_tokens + excluded.output_tokens
+                    END,
+                    thought_tokens = CASE
+                        WHEN thought_tokens > 9223372036854775807 - excluded.thought_tokens
+                        THEN 9223372036854775807
+                        ELSE thought_tokens + excluded.thought_tokens
+                    END,
+                    cached_tokens = CASE
+                        WHEN cached_tokens > 9223372036854775807 - excluded.cached_tokens
+                        THEN 9223372036854775807
+                        ELSE cached_tokens + excluded.cached_tokens
+                    END,
+                    turns = CASE
+                        WHEN turns >= 9223372036854775807 THEN 9223372036854775807
+                        ELSE turns + 1
+                    END,
+                    updated_at = excluded.updated_at",
+                params![
+                    local_date,
+                    agent_kind.id(),
+                    clamp_i64(usage.input_tokens),
+                    clamp_i64(usage.output_tokens),
+                    clamp_i64(usage.thought_tokens),
+                    clamp_i64(usage.cached_read_tokens),
+                    now,
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn list_daily_token_usage(
+        &self,
+        agent_kind: Option<AgentKind>,
+    ) -> Result<Vec<DailyTokenUsageRecord>> {
+        self.db.with_conn(|conn| {
+            let mut out = Vec::new();
+            let mut push_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<()> {
+                let kind_str: String = row.get(1)?;
+                if let Some(kind) = AgentKind::from_id(&kind_str) {
+                    out.push(DailyTokenUsageRecord {
+                        local_date: row.get(0)?,
+                        agent_kind: kind,
+                        input_tokens: row.get::<_, i64>(2)?.max(0) as u64,
+                        output_tokens: row.get::<_, i64>(3)?.max(0) as u64,
+                        thought_tokens: row.get::<_, i64>(4)?.max(0) as u64,
+                        cached_tokens: row.get::<_, i64>(5)?.max(0) as u64,
+                        turns: row.get::<_, i64>(6)?.max(0) as u64,
+                    });
+                }
+                Ok(())
+            };
+            if let Some(kind) = agent_kind {
+                let mut stmt = conn.prepare(
+                    "SELECT local_date, agent_kind, input_tokens, output_tokens, thought_tokens,
+                            cached_tokens, turns
+                     FROM token_usage_daily
+                     WHERE agent_kind = ?1
+                     ORDER BY local_date ASC",
+                )?;
+                let mut rows = stmt.query(params![kind.id()])?;
+                while let Some(row) = rows.next()? {
+                    push_row(row)?;
+                }
+            } else {
+                let mut stmt = conn.prepare(
+                    "SELECT local_date, agent_kind, input_tokens, output_tokens, thought_tokens,
+                            cached_tokens, turns
+                     FROM token_usage_daily
+                     ORDER BY local_date ASC, agent_kind ASC",
+                )?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    push_row(row)?;
+                }
+            }
+            Ok(out)
+        })
+    }
 }
 
 fn validate_hosts(hosts: &[aio_platform::ssh::Host]) -> Result<()> {
@@ -714,5 +933,50 @@ mod host_tests {
         assert!(repo.load_hosts().unwrap().is_empty());
         db.set_kv(SSH_HOSTS_KEY, "[{}]").unwrap();
         assert!(repo.load_hosts().is_err());
+    }
+
+    #[test]
+    fn daily_token_usage_accumulates_per_day_and_agent_independently() {
+        let db = Database::open_in_memory().unwrap();
+        let repo = WorkbenchRepo::new(db);
+        let u1 = aio_agent::TurnUsage {
+            input_tokens: 1_000,
+            output_tokens: 200,
+            cached_read_tokens: 500,
+            cached_write_tokens: 0,
+            thought_tokens: 50,
+            total_tokens: 1_250,
+        };
+        let u2 = aio_agent::TurnUsage {
+            input_tokens: 3_000,
+            output_tokens: 400,
+            cached_read_tokens: 0,
+            cached_write_tokens: 0,
+            thought_tokens: 100,
+            total_tokens: 3_500,
+        };
+        repo.record_daily_token_usage("2026-12-27", AgentKind::Agy, &u1)
+            .unwrap();
+        repo.record_daily_token_usage("2026-12-27", AgentKind::Agy, &u2)
+            .unwrap();
+        repo.record_daily_token_usage("2026-12-28", AgentKind::Agy, &u1)
+            .unwrap();
+        repo.record_daily_token_usage("2026-12-27", AgentKind::Codex, &u2)
+            .unwrap();
+
+        let agy = repo.list_daily_token_usage(Some(AgentKind::Agy)).unwrap();
+        assert_eq!(agy.len(), 2);
+        assert_eq!(agy[0].local_date, "2026-12-27");
+        assert_eq!(agy[0].input_tokens, 4_000);
+        assert_eq!(agy[0].output_tokens, 600);
+        assert_eq!(agy[0].thought_tokens, 150);
+        assert_eq!(agy[0].cached_tokens, 500);
+        assert_eq!(agy[0].turns, 2);
+        assert_eq!(agy[1].local_date, "2026-12-28");
+        assert_eq!(agy[1].turns, 1);
+
+        let codex = repo.list_daily_token_usage(Some(AgentKind::Codex)).unwrap();
+        assert_eq!(codex.len(), 1);
+        assert_eq!(codex[0].input_tokens, 3_000);
     }
 }

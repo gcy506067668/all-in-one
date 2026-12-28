@@ -10,7 +10,6 @@ use gpui::{
 };
 use gpui_base::input::{InputHighlighterFactory, TabSize};
 use gpui_component::input::{Editor, EditorState};
-use gpui_component::text::TextView;
 
 use crate::theme::{
     BG_CANVAS, BORDER_SUBTLE, EDITOR_BG, IconName, TEXT_MUTED, TEXT_PRIMARY, c, icon, tip,
@@ -160,17 +159,20 @@ pub fn render_markdown_code_canvas<V: 'static>(
                             .child("暂无内容，开始输入即可实时预览...")
                             .into_any_element()
                     } else {
-                        let tv_state = md_cache.get_or_update(&preview_key, &preview_md, cx);
+                        let rendered = aio_workbench::render_wiki_markdown_links(&preview_md);
+                        let md_el = crate::views::markdown::render_markdown_with_mermaid(
+                            md_cache,
+                            &preview_key,
+                            &rendered,
+                            cx,
+                        );
                         div()
                             .w_full()
                             .max_w(gpui::rems(crate::theme::PROSE_MAX_WIDTH_REMS))
                             .text_size(crate::theme::text_body())
                             .line_height(crate::theme::lh_body())
                             .text_color(c(crate::theme::TEXT_PRIMARY))
-                            .child(
-                                crate::theme::apply_prose_text_view(TextView::new(&tv_state))
-                                    .selectable(true),
-                            )
+                            .child(md_el)
                             .into_any_element()
                     }),
             )

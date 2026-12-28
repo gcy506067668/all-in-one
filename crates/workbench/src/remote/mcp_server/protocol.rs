@@ -2,7 +2,7 @@ use std::sync::Weak;
 
 use serde_json::{Value, json};
 
-use super::BOT_MCP_SERVER_NAME;
+use super::McpTokenRegistry;
 use super::tools::{execute_mcp_tool, tool_definitions};
 use crate::service::WorkbenchService;
 
@@ -10,7 +10,7 @@ use crate::service::WorkbenchService;
 pub(crate) async fn dispatch_mcp_http_payload(
     auth_header: &str,
     body: &str,
-    expected_token: &str,
+    registry: &McpTokenRegistry,
     weak_svc: &Weak<WorkbenchService>,
 ) -> (u16, String) {
     let provided = auth_header
@@ -19,12 +19,12 @@ pub(crate) async fn dispatch_mcp_http_payload(
         .or_else(|| auth_header.trim().strip_prefix("bearer "))
         .unwrap_or_default()
         .trim();
-    if provided.is_empty() || provided != expected_token {
+    let Some(scope) = registry.resolve(provided) else {
         return (
             401,
-            json!({"error": "unauthorized: Bot-exclusive MCP token required"}).to_string(),
+            json!({"error": "unauthorized: valid AIO MCP token required"}).to_string(),
         );
-    }
+    };
 
     let req: Value = match serde_json::from_str(body) {
         Ok(v) => v,
@@ -65,7 +65,7 @@ pub(crate) async fn dispatch_mcp_http_payload(
                         "tools": { "listChanged": false }
                     },
                     "serverInfo": {
-                        "name": BOT_MCP_SERVER_NAME,
+                        "name": scope.server_name(),
                         "version": env!("CARGO_PKG_VERSION")
                     }
                 }
@@ -75,7 +75,7 @@ pub(crate) async fn dispatch_mcp_http_payload(
         "tools/list" => json!({
             "jsonrpc": "2.0",
             "id": id,
-            "result": { "tools": tool_definitions() }
+            "result": { "tools": tool_definitions(&scope) }
         }),
         "tools/call" => {
             let tool_name = req
@@ -87,7 +87,7 @@ pub(crate) async fn dispatch_mcp_http_payload(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             match weak_svc.upgrade() {
-                Some(svc) => match execute_mcp_tool(&svc, tool_name, &args).await {
+                Some(svc) => match execute_mcp_tool(&svc, &scope, tool_name, &args).await {
                     Ok(text) => json!({
                         "jsonrpc": "2.0",
                         "id": id,

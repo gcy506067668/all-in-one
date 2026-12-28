@@ -1,27 +1,139 @@
 use std::sync::Arc;
 
 use aio_agent::AgentKind;
-use aio_db::{DbKernel, DbPreset, RedisDeployMode, SqlWorkbenchStoreState};
+use aio_db::{DbPreset, RedisDeployMode, SqlWorkbenchStoreState};
 use aio_platform::ssh::Host;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-use super::policy::{is_production_label, resolve_non_prod_secret};
-use crate::models::{SessionStatus, SessionViewSnapshot};
-use crate::remote::orchestrator::{
-    InspectDetailLevel, build_l0_workspace_index, extract_session_content_for_bot,
+use super::McpTokenScope;
+use super::policy::{
+    is_production_label, is_vault_entry_prod, resolve_non_prod_secret, shared_db_kernel,
 };
+use crate::models::SessionStatus;
+use crate::remote::orchestrator::{InspectDetailLevel, extract_session_content_for_bot};
 use crate::service::{SwitchAgentOutcome, WorkbenchService};
+use crate::todo::{NewTodoInput, TodoPatch, TodoPriority, TodoStatus};
 use crate::vault::{VaultEntryKind, VaultEnv};
 use crate::wiki::{
     create_raw_capture, ensure_wiki_layout, list_wiki_documents, read_wiki_document, search_wiki,
 };
 
-pub(crate) fn tool_definitions() -> Value {
-    json!([
+fn todo_tool_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "aio_todo_add",
+            "description": "将当前讨论中暂不立即实施的想法、缺陷或优化项记录到 AIO 需求池（To-Do），默认自动关联当前项目与会话。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string", "description": "简明的需求/待办标题" },
+                    "detail": { "type": "string", "description": "可选，背景说明、方案要点或验收标准" },
+                    "priority": {
+                        "type": "string",
+                        "enum": ["low", "medium", "high"],
+                        "default": "medium",
+                        "description": "优先级"
+                    },
+                    "tags": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "可选标签列表"
+                    },
+                    "related_files": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "可选相关文件路径"
+                    },
+                    "global": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "为 true 时记录为不绑定项目的全局待办"
+                    },
+                    "project_id": {
+                        "type": "string",
+                        "description": "仅 Bot 总控可用：显式指定归属项目 ID"
+                    }
+                },
+                "required": ["title"]
+            }
+        }),
+        json!({
+            "name": "aio_todo_list",
+            "description": "查询 AIO 需求池（To-Do）中的待办事项，支持按当前项目或全局及状态筛选。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "scope": {
+                        "type": "string",
+                        "enum": ["current_project", "all"],
+                        "description": "默认普通会话为 current_project，Bot 总控为 all"
+                    },
+                    "status": {
+                        "type": "string",
+                        "enum": ["open", "backlog", "in_progress", "done", "archived", "all"],
+                        "default": "open",
+                        "description": "open 包含 backlog 与 in_progress"
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "aio_todo_update",
+            "description": "更新 AIO 需求池中某条待办的状态、标题、详情、优先级或标签。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "待办 ID（支持完整 ID 或唯一 6 位以上前缀）" },
+                    "status": { "type": "string", "enum": ["backlog", "in_progress", "done", "archived"] },
+                    "title": { "type": "string" },
+                    "detail": { "type": "string" },
+                    "priority": { "type": "string", "enum": ["low", "medium", "high"] },
+                    "tags": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["id"]
+            }
+        }),
+    ]
+}
+
+fn wiki_capture_tool_definition() -> Value {
+    json!({
+        "name": "aio_wiki_save_raw",
+        "description": "按「标题 + 正文」规范将重新组织语言、结构清晰且已脱敏的 Markdown 知识素材投递到 AIO 知识库收件箱 raw/（自动过明文密钥检测），默认自动触发后台知识库助手聚类归并到 wiki/。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": { "type": "string", "description": "简洁凝练的中文知识主题标题（8~24 字，不带 # 或结尾冒号，严禁照抄对话开场白或“已录入/好的”等过程语）" },
+                "body": { "type": "string", "description": "重新组织后的完整结构化 Markdown 正文（直接从导语或 ## 二级小节展开，无需重复写一级标题；严禁包含明文密码或密钥，凭据请写 secret://<名称>）" },
+                "auto_cluster": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "为 true 时自动触发知识库助手后台聚类整理到 wiki/（默认 true）"
+                }
+            },
+            "required": ["title", "body"]
+        }
+    })
+}
+
+pub(crate) fn tool_definitions(scope: &McpTokenScope) -> Value {
+    if matches!(scope, McpTokenScope::SessionTodo { .. }) {
+        let mut tools = todo_tool_definitions();
+        tools.push(wiki_capture_tool_definition());
+        return Value::Array(tools);
+    }
+    let mut tools = bot_tool_definitions();
+    tools.extend(todo_tool_definitions());
+    tools.push(wiki_capture_tool_definition());
+    Value::Array(tools)
+}
+
+fn bot_tool_definitions() -> Vec<Value> {
+    let Value::Array(items) = json!([
         {
             "name": "aio_list_workspaces",
-            "description": "查看 AIO 中所有开发项目、活跃会话、运行状态与待审批列表（L0 全局总览）。",
+            "description": "查看 AIO 中所有开发项目、活跃会话、运行状态与待审批列表（L0 全局总览）。向代码项目派发任务或新建会话前，务必先调用本工具确认目标项目是否已有可复用的现存会话。",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         },
         {
@@ -42,11 +154,11 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "aio_dispatch_task",
-            "description": "向已有开发项目会话派发或追问任务，并自动监听其回报与审批。",
+            "description": "【默认首选】向目标项目已有的现存活跃会话派发或追问任务，并自动监听其回报与审批。只要目标项目下已有相关主题或活跃会话，应优先复用本工具而非新建会话，以保留既有上下文。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "session_id": { "type": "string", "description": "目标会话完整 ID" },
+                    "session_id": { "type": "string", "description": "目标现存会话完整 ID（先通过 aio_list_workspaces 获取）" },
                     "prompt": { "type": "string", "description": "发送给该会话执行的清晰指令" }
                 },
                 "required": ["session_id", "prompt"]
@@ -54,7 +166,7 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "aio_create_session",
-            "description": "在指定开发项目中新建一个 AI 会话，可选指定 CLI（agy/codex）、标题及首条任务指令。",
+            "description": "在指定开发项目中新建一个独立 AI 会话（可选指定 CLI、标题及首条任务）。注意：默认应先用 aio_list_workspaces 检查并优先通过 aio_dispatch_task 复用现存会话；仅当目标项目尚无活跃会话、用户明确要求新建会话、或新任务与现有会话主题完全无关需要隔离上下文时才调用本工具。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -113,6 +225,18 @@ pub(crate) fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "aio_send_weixin_image",
+            "description": "将本机图片文件（PNG/JPG/GIF/WebP/BMP，最大 20MB）加密上传并直接发送到已绑定的个人微信，可选附带一段简短文字说明。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "图片文件路径（支持绝对路径、file:// URL、WSL 路径或 Bot 工作区相对路径）" },
+                    "caption": { "type": "string", "description": "可选，发图前先发送的一句简短文字说明" }
+                },
+                "required": ["path"]
+            }
+        },
+        {
             "name": "aio_wiki_list",
             "description": "列出 AIO 知识库（LLM Wiki）中的所有文档（wiki/、raw/、index.md），含标题、标签与摘要。",
             "inputSchema": {
@@ -143,18 +267,6 @@ pub(crate) fn tool_definitions() -> Value {
                     "rel_path": { "type": "string", "description": "文档相对路径，例如 wiki/architecture/auth.md 或 index.md" }
                 },
                 "required": ["rel_path"]
-            }
-        },
-        {
-            "name": "aio_wiki_save_raw",
-            "description": "向知识库收件箱 raw/ 投递一篇新的原始 Markdown 素材（自动过明文密钥检测，不直接改 wiki/ 编译层）。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "title": { "type": "string", "description": "素材标题" },
-                    "body": { "type": "string", "description": "Markdown 正文（严禁包含明文密码或密钥）" }
-                },
-                "required": ["title", "body"]
             }
         },
         {
@@ -190,24 +302,252 @@ pub(crate) fn tool_definitions() -> Value {
                 "required": ["kind", "id"]
             }
         }
-    ])
+    ]) else {
+        unreachable!()
+    };
+    items
 }
 
 pub(super) async fn execute_mcp_tool(
     service: &Arc<WorkbenchService>,
+    scope: &McpTokenScope,
     tool_name: &str,
     args: &Value,
 ) -> Result<String> {
+    if matches!(tool_name, "aio_todo_add" | "aio_todo_list" | "aio_todo_update") {
+        let svc = Arc::clone(service);
+        let scope = scope.clone();
+        let name = tool_name.to_owned();
+        let args = args.clone();
+        return tokio::task::spawn_blocking(move || {
+            try_execute_todo_tool(&svc, &scope, &name, &args)
+                .unwrap_or_else(|| Err(anyhow::anyhow!("未知的 MCP 工具：{name}")))
+        })
+        .await
+        .context("执行需求池 MCP 工具任务失败")?;
+    }
+    if tool_name == "aio_wiki_save_raw" {
+        let svc = Arc::clone(service);
+        let scope = scope.clone();
+        let args = args.clone();
+        return tokio::task::spawn_blocking(move || execute_wiki_save_raw(&svc, &scope, &args))
+            .await
+            .context("执行知识库保存 MCP 工具任务失败")?;
+    }
+    if matches!(scope, McpTokenScope::SessionTodo { .. }) {
+        bail!("当前会话 MCP 仅开放需求池（aio_todo_*）与知识归档（aio_wiki_save_raw）工具，无权调用：{tool_name}");
+    }
     if let Some(res) = try_execute_workspace_tool(service, tool_name, args).await {
         return res;
     }
-    if let Some(res) = try_execute_wiki_tool(service, tool_name, args) {
-        return res;
-    }
-    if let Some(res) = try_execute_infra_tool(service, tool_name, args) {
-        return res;
+    if matches!(
+        tool_name,
+        "aio_wiki_list"
+            | "aio_wiki_search"
+            | "aio_wiki_read"
+            | "aio_vault_search"
+            | "aio_list_hosts_and_databases"
+            | "aio_get_secret"
+    ) {
+        let svc = Arc::clone(service);
+        let name = tool_name.to_owned();
+        let args = args.clone();
+        return tokio::task::spawn_blocking(move || {
+            if let Some(res) = try_execute_wiki_tool(&svc, &name, &args) {
+                return res;
+            }
+            if let Some(res) = try_execute_infra_tool(&svc, &name, &args) {
+                return res;
+            }
+            bail!("未知的 MCP 工具：{name}")
+        })
+        .await
+        .context("执行阻塞型 MCP 工具任务失败")?;
     }
     bail!("未知的 MCP 工具：{tool_name}")
+}
+
+fn try_execute_todo_tool(
+    service: &Arc<WorkbenchService>,
+    scope: &McpTokenScope,
+    tool_name: &str,
+    args: &Value,
+) -> Option<Result<String>> {
+    let res = match tool_name {
+        "aio_todo_add" => (|| {
+            let title = required_str(args, "title")?.to_owned();
+            let detail = args["detail"].as_str().unwrap_or_default().to_owned();
+            let priority = match optional_str_arg(args, "priority")? {
+                Some(raw) => TodoPriority::parse_strict(raw)?,
+                None => TodoPriority::Medium,
+            };
+            let tags = string_array_arg(args, "tags");
+            let related_files = string_array_arg(args, "related_files");
+            let is_global = args["global"].as_bool().unwrap_or(false);
+            let (project_id, source_session_id) = match scope {
+                McpTokenScope::SessionTodo {
+                    session_id,
+                    project_id,
+                } => (
+                    (!is_global && !crate::remote::is_internal_project_id(project_id))
+                        .then(|| project_id.clone()),
+                    Some(session_id.clone()),
+                ),
+                McpTokenScope::BotOrchestrator => {
+                    let pid = (!is_global)
+                        .then(|| {
+                            args["project_id"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToOwned::to_owned)
+                        })
+                        .flatten();
+                    (pid, None)
+                }
+            };
+            let item = service.create_todo(NewTodoInput {
+                project_id,
+                title,
+                detail,
+                priority,
+                tags,
+                source_session_id,
+                related_files,
+            })?;
+            let scope_label = item
+                .project_id
+                .as_deref()
+                .and_then(|pid| service.get_project(pid))
+                .map(|p| format!("项目「{}」", p.name))
+                .unwrap_or_else(|| "全局".to_owned());
+            Ok(format!(
+                "已加入需求池（{} · 优先级：{}）\nid: `{}`\n标题：{}",
+                scope_label,
+                item.priority.label(),
+                &item.id[..8.min(item.id.len())],
+                item.title
+            ))
+        })(),
+        "aio_todo_list" => (|| {
+            let default_scope = match scope {
+                McpTokenScope::SessionTodo { .. } => "current_project",
+                McpTokenScope::BotOrchestrator => "all",
+            };
+            let scope_arg = optional_str_arg(args, "scope")?.unwrap_or(default_scope);
+            let project_filter = match scope_arg {
+                "current_project" => match scope {
+                    McpTokenScope::SessionTodo { project_id, .. }
+                        if !crate::remote::is_internal_project_id(project_id) =>
+                    {
+                        Some(project_id.as_str())
+                    }
+                    _ => None,
+                },
+                "all" => None,
+                other => bail!("不支持的 scope 参数：{other}（仅支持 current_project / all）"),
+            };
+            let status_filter = optional_str_arg(args, "status")?.unwrap_or("open");
+            enum TodoStatusQuery {
+                All,
+                Open,
+                Exact(TodoStatus),
+            }
+            let parsed_status = match status_filter {
+                "all" => TodoStatusQuery::All,
+                "open" => TodoStatusQuery::Open,
+                other => TodoStatusQuery::Exact(TodoStatus::parse_strict(other)?),
+            };
+            let items: Vec<_> = service
+                .list_todos(project_filter)
+                .into_iter()
+                .filter(|item| match parsed_status {
+                    TodoStatusQuery::All => true,
+                    TodoStatusQuery::Open => item.status.is_open(),
+                    TodoStatusQuery::Exact(s) => item.status == s,
+                })
+                .collect();
+            if items.is_empty() {
+                return Ok("当前筛选条件下暂无待办记录。".to_owned());
+            }
+            let mut lines = vec![format!("需求池共 {} 条记录：", items.len())];
+            for item in items.iter().take(40) {
+                let short_id = &item.id[..8.min(item.id.len())];
+                let proj = item
+                    .project_id
+                    .as_deref()
+                    .and_then(|pid| service.get_project(pid))
+                    .map(|p| format!(" · {}", p.name))
+                    .unwrap_or_default();
+                let tags = if item.tags.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", item.tags.join(", "))
+                };
+                lines.push(format!(
+                    "- `{short_id}` [{} | 优先级:{}]{proj} {}{tags}",
+                    item.status.label(),
+                    item.priority.label(),
+                    item.title
+                ));
+                if !item.detail.is_empty() {
+                    let preview: String = item.detail.lines().next().unwrap_or_default().chars().take(120).collect();
+                    lines.push(format!("  {preview}"));
+                }
+            }
+            Ok(lines.join("\n"))
+        })(),
+        "aio_todo_update" => (|| {
+            let id_raw = required_str(args, "id")?;
+            let id = service.resolve_todo_id(id_raw)?;
+            let status = match optional_str_arg(args, "status")? {
+                Some(raw) => Some(TodoStatus::parse_strict(raw)?),
+                None => None,
+            };
+            let priority = match optional_str_arg(args, "priority")? {
+                Some(raw) => Some(TodoPriority::parse_strict(raw)?),
+                None => None,
+            };
+            let title = args["title"].as_str().map(ToOwned::to_owned);
+            let detail = args["detail"].as_str().map(ToOwned::to_owned);
+            let tags = args
+                .get("tags")
+                .and_then(Value::as_array)
+                .map(|_| string_array_arg(args, "tags"));
+            let updated = service.update_todo(
+                &id,
+                TodoPatch {
+                    title,
+                    detail,
+                    status,
+                    priority,
+                    tags,
+                    ..Default::default()
+                },
+            )?;
+            Ok(format!(
+                "已更新待办 `{}`：[{} | 优先级:{}] {}",
+                &updated.id[..8.min(updated.id.len())],
+                updated.status.label(),
+                updated.priority.label(),
+                updated.title
+            ))
+        })(),
+        _ => return None,
+    };
+    Some(res)
+}
+
+fn string_array_arg(args: &Value, key: &str) -> Vec<String> {
+    args.get(key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 async fn try_execute_workspace_tool(
@@ -216,23 +556,16 @@ async fn try_execute_workspace_tool(
     args: &Value,
 ) -> Option<Result<String>> {
     let res = match tool_name {
-        "aio_list_workspaces" => {
-            let projects = service.list_projects();
-            let sessions: Vec<SessionViewSnapshot> = service
-                .sessions
-                .read()
-                .expect("sessions lock")
-                .values()
-                .cloned()
-                .collect();
-            Ok(build_l0_workspace_index(&projects, &sessions, None, None))
-        }
+        "aio_list_workspaces" => Ok(service.workspace_l0_index(None, None)),
         "aio_inspect_session" => (|| {
             let sid = required_str(args, "session_id")?;
-            let level = match args["detail_level"].as_str().unwrap_or("summary") {
+            let level = match optional_str_arg(args, "detail_level")?.unwrap_or("summary") {
+                "summary" => InspectDetailLevel::Summary,
                 "raw_recent" => InspectDetailLevel::RawRecent,
                 "full_last_reply" => InspectDetailLevel::FullLastReply,
-                _ => InspectDetailLevel::Summary,
+                other => bail!(
+                    "不支持的 detail_level 参数：{other}（仅支持 summary / raw_recent / full_last_reply）"
+                ),
             };
             let snap = service
                 .session_snapshot(sid)
@@ -241,11 +574,7 @@ async fn try_execute_workspace_tool(
                 .get_project(&snap.record.project_id)
                 .map(|p| p.name)
                 .unwrap_or_else(|| "项目".to_owned());
-            let cached = service
-                .repo
-                .load_session_ref_summaries()
-                .ok()
-                .and_then(|map| map.get(sid).cloned());
+            let cached = service.cached_session_ref_summary(sid);
             Ok(extract_session_content_for_bot(
                 &snap,
                 &proj_name,
@@ -253,32 +582,42 @@ async fn try_execute_workspace_tool(
                 cached.as_ref(),
             ))
         })(),
-        "aio_dispatch_task" => (|| {
-            let sid = required_str(args, "session_id")?;
-            let prompt = required_str(args, "prompt")?;
-            let snap = service
-                .session_snapshot(sid)
-                .with_context(|| format!("找不到会话：{sid}"))?;
-            let proj_name = service
-                .get_project(&snap.record.project_id)
-                .map(|p| p.name)
-                .unwrap_or_else(|| "项目".to_owned());
-            let outcome = service.dispatch_from_bot_to_session(sid.to_owned(), prompt.to_owned());
-            Ok(format!(
-                "已派发到「{proj_name} / {}」（状态：{outcome:?}）。执行完成或需要审批时将自动回报。",
-                snap.record.title
-            ))
-        })(),
+        "aio_dispatch_task" => {
+            async {
+                let sid = required_str(args, "session_id")?;
+                let prompt = required_str(args, "prompt")?;
+                let snap = service
+                    .session_snapshot(sid)
+                    .with_context(|| format!("找不到会话：{sid}"))?;
+                let proj_name = service
+                    .get_project(&snap.record.project_id)
+                    .map(|p| p.name)
+                    .unwrap_or_else(|| "项目".to_owned());
+                let inherited_mode = service.sync_bot_permission_to_session(sid).await;
+                let outcome =
+                    service.dispatch_from_bot_to_session(sid.to_owned(), prompt.to_owned());
+                let perm_note = inherited_mode
+                    .map(|m| format!("，权限已继承 Bot：{m}"))
+                    .unwrap_or_default();
+                Ok(format!(
+                    "已派发到「{proj_name} / {}」（状态：{outcome:?}{perm_note}）。执行完成或需要审批时将自动回报。",
+                    snap.record.title
+                ))
+            }
+            .await
+        }
         "aio_create_session" => {
             async {
                 let project_id = required_str(args, "project_id")?;
                 let project = service
                     .get_project(project_id)
                     .with_context(|| format!("找不到项目：{project_id}"))?;
-                let kind = args["agent"]
-                    .as_str()
-                    .and_then(AgentKind::from_id)
-                    .unwrap_or_else(|| service.agent_settings().default);
+                let kind = match optional_str_arg(args, "agent")?.filter(|s| !s.is_empty()) {
+                    Some(raw) => AgentKind::from_id(raw).with_context(|| {
+                        format!("不支持的 CLI：{raw}（仅支持 agy / codex）")
+                    })?,
+                    None => service.preferred_enabled_agent(),
+                };
                 let title = args["title"]
                     .as_str()
                     .map(str::trim)
@@ -287,6 +626,10 @@ async fn try_execute_workspace_tool(
                 let rec = service
                     .create_session(project_id, kind, title, false, None, Vec::new())
                     .await?;
+                let inherited_mode = service.sync_bot_permission_to_session(&rec.id).await;
+                let perm_note = inherited_mode
+                    .map(|m| format!("，权限已继承 Bot：{m}"))
+                    .unwrap_or_default();
                 if let Some(prompt) = args["prompt"]
                     .as_str()
                     .map(str::trim)
@@ -295,7 +638,7 @@ async fn try_execute_workspace_tool(
                     let outcome =
                         service.dispatch_from_bot_to_session(rec.id.clone(), prompt.to_owned());
                     Ok(format!(
-                        "已在「{}」新建 {} 会话「{}」(id={}) 并派发首条任务（状态：{outcome:?}）。",
+                        "已在「{}」新建 {} 会话「{}」(id={}) 并派发首条任务（状态：{outcome:?}{perm_note}）。",
                         project.name,
                         kind.name(),
                         rec.title,
@@ -303,7 +646,7 @@ async fn try_execute_workspace_tool(
                     ))
                 } else {
                     Ok(format!(
-                        "已在「{}」新建 {} 会话「{}」(id={})。",
+                        "已在「{}」新建 {} 会话「{}」(id={}{perm_note})。",
                         project.name,
                         kind.name(),
                         rec.title,
@@ -390,23 +733,41 @@ async fn try_execute_workspace_tool(
                 Ok(format!("会话「{}」当前未在执行。", snap.record.title))
             }
         })(),
-        "aio_switch_agent" => (|| {
-            let sid = required_str(args, "session_id")?;
-            let agent_str = required_str(args, "agent")?;
-            let target = AgentKind::from_id(agent_str)
-                .with_context(|| format!("不支持的 CLI：{agent_str}（仅支持 agy / codex）"))?;
-            match service.request_switch_session_agent(sid, target)? {
-                SwitchAgentOutcome::Switched { inherited_turns } => Ok(format!(
-                    "已原地切换至 {}（下条消息自动继承最近 {inherited_turns} 轮上下文）。",
-                    target.name()
-                )),
-                SwitchAgentOutcome::SummarizingBeforeSwitch { from, to, .. } => Ok(format!(
-                    "正在由 {} 生成交接摘要，完成后自动切换至 {}。",
-                    from.name(),
-                    to.name()
-                )),
+        "aio_switch_agent" => {
+            async {
+                let sid = required_str(args, "session_id")?;
+                let agent_str = required_str(args, "agent")?;
+                let target = AgentKind::from_id(agent_str)
+                    .with_context(|| format!("不支持的 CLI：{agent_str}（仅支持 agy / codex）"))?;
+                match service.request_switch_session_agent(sid, target)? {
+                    SwitchAgentOutcome::Switched { inherited_turns } => {
+                        let perm_note = service
+                            .sync_bot_permission_to_session(sid)
+                            .await
+                            .map(|m| format!("，权限已继承 Bot：{m}"))
+                            .unwrap_or_default();
+                        Ok(format!(
+                            "已原地切换至 {}（下条消息自动继承最近 {inherited_turns} 轮上下文{perm_note}）。",
+                            target.name()
+                        ))
+                    }
+                    SwitchAgentOutcome::SummarizingBeforeSwitch { from, to, .. } => Ok(format!(
+                        "正在由 {} 生成交接摘要，完成后自动切换至 {}。",
+                        from.name(),
+                        to.name()
+                    )),
+                }
             }
-        })(),
+            .await
+        }
+        "aio_send_weixin_image" => {
+            async {
+                let path = required_str(args, "path")?;
+                let caption = args["caption"].as_str();
+                service.send_weixin_image_file(path, caption).await
+            }
+            .await
+        }
         _ => return None,
     };
     Some(res)
@@ -419,18 +780,20 @@ fn try_execute_wiki_tool(
 ) -> Option<Result<String>> {
     let res = match tool_name {
         "aio_wiki_list" => (|| {
+            let section_filter = optional_str_arg(args, "section")?.unwrap_or("all");
+            let target_section = match section_filter {
+                "all" => None,
+                "wiki" => Some(crate::wiki::WikiSection::Wiki),
+                "raw" => Some(crate::wiki::WikiSection::Raw),
+                "meta" => Some(crate::wiki::WikiSection::Meta),
+                other => bail!("不支持的 section 参数：{other}（仅支持 all / wiki / raw / meta）"),
+            };
             let root = service.wiki_root();
             ensure_wiki_layout(&root)?;
-            let section_filter = args["section"].as_str().unwrap_or("all");
             let docs = list_wiki_documents(&root)?;
             let filtered: Vec<_> = docs
                 .into_iter()
-                .filter(|d| match section_filter {
-                    "wiki" => d.section == crate::wiki::WikiSection::Wiki,
-                    "raw" => d.section == crate::wiki::WikiSection::Raw,
-                    "meta" => d.section == crate::wiki::WikiSection::Meta,
-                    _ => true,
-                })
+                .filter(|d| target_section.is_none_or(|sec| d.section == sec))
                 .collect();
             if filtered.is_empty() {
                 return Ok("知识库中暂无匹配文档。".to_owned());
@@ -484,20 +847,46 @@ fn try_execute_wiki_tool(
             }
             Ok(out)
         })(),
-        "aio_wiki_save_raw" => (|| {
-            let title = required_str(args, "title")?;
-            let body = required_str(args, "body")?;
-            let root = service.wiki_root();
-            ensure_wiki_layout(&root)?;
-            let rel_path = create_raw_capture(&root, title, body)?;
-            let _ = service
-                .events_tx
-                .send(crate::models::WorkbenchEvent::VaultChanged);
-            Ok(format!("已将原始素材保存到知识库收件箱：`{rel_path}`。"))
-        })(),
         _ => return None,
     };
     Some(res)
+}
+
+fn execute_wiki_save_raw(
+    service: &Arc<WorkbenchService>,
+    scope: &McpTokenScope,
+    args: &Value,
+) -> Result<String> {
+    let title = required_str(args, "title")?;
+    let body = required_str(args, "body")?;
+    let auto_cluster = args["auto_cluster"].as_bool().unwrap_or(true);
+    let root = service.wiki_root();
+    ensure_wiki_layout(&root)?;
+    let rel_path = create_raw_capture(&root, title, body)?;
+    let _ = service
+        .events_tx
+        .send(crate::models::WorkbenchEvent::VaultChanged);
+    if auto_cluster {
+        let (source_project_id, source_session_id) = match scope {
+            McpTokenScope::SessionTodo {
+                session_id,
+                project_id,
+            } => (Some(project_id.clone()), Some(session_id.clone())),
+            McpTokenScope::BotOrchestrator => (None, None),
+        };
+        let _ = service
+            .events_tx
+            .send(crate::models::WorkbenchEvent::WikiRawCaptured {
+                rel_path: rel_path.clone(),
+                source_project_id,
+                source_session_id,
+            });
+        Ok(format!(
+            "已将整理后的知识素材保存到知识库收件箱：`{rel_path}`，并已触发知识库助手后台自动聚类归并到 wiki/。"
+        ))
+    } else {
+        Ok(format!("已将原始素材保存到知识库收件箱：`{rel_path}`。"))
+    }
 }
 
 fn try_execute_infra_tool(
@@ -506,7 +895,7 @@ fn try_execute_infra_tool(
     args: &Value,
 ) -> Option<Result<String>> {
     let res = match tool_name {
-        "aio_vault_search" => Ok(execute_vault_search(service, args)),
+        "aio_vault_search" => execute_vault_search(service, args),
         "aio_list_hosts_and_databases" => Ok(execute_list_hosts_and_databases(service, args)),
         "aio_get_secret" => (|| {
             let kind = required_str(args, "kind")?;
@@ -518,25 +907,26 @@ fn try_execute_infra_tool(
     Some(res)
 }
 
-fn execute_vault_search(service: &Arc<WorkbenchService>, args: &Value) -> String {
+fn execute_vault_search(service: &Arc<WorkbenchService>, args: &Value) -> Result<String> {
     let query = args["query"]
         .as_str()
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
-    let kind_filter = args["kind"].as_str().unwrap_or("all");
+    let kind_filter = optional_str_arg(args, "kind")?.unwrap_or("all");
+    let target_kind = match kind_filter {
+        "all" => None,
+        "secret" => Some(VaultEntryKind::Secret),
+        "command" => Some(VaultEntryKind::Command),
+        "note" => Some(VaultEntryKind::Note),
+        "link" => Some(VaultEntryKind::Link),
+        other => bail!("不支持的 kind 参数：{other}（仅支持 all / secret / command / note / link）"),
+    };
     let entries = service.list_vault_entries();
     let matched: Vec<_> = entries
         .into_iter()
         .filter(|e| {
-            let kind_ok = match kind_filter {
-                "secret" => e.kind == VaultEntryKind::Secret,
-                "command" => e.kind == VaultEntryKind::Command,
-                "note" => e.kind == VaultEntryKind::Note,
-                "link" => e.kind == VaultEntryKind::Link,
-                _ => true,
-            };
-            if !kind_ok {
+            if target_kind.is_some_and(|k| e.kind != k) {
                 return false;
             }
             if query.is_empty() {
@@ -550,7 +940,7 @@ fn execute_vault_search(service: &Arc<WorkbenchService>, args: &Value) -> String
         })
         .collect();
     if matched.is_empty() {
-        return "片段与凭据库中未找到匹配条目。".to_owned();
+        return Ok("片段与凭据库中未找到匹配条目。".to_owned());
     }
     let mut out = vec![format!("片段与凭据库（共 {} 条）：", matched.len())];
     for e in matched.iter().take(40) {
@@ -571,7 +961,7 @@ fn execute_vault_search(service: &Arc<WorkbenchService>, args: &Value) -> String
             } else {
                 format!(" target={}", e.target)
             };
-            let prod_note = if e.env == Some(VaultEnv::Prod) {
+            let prod_note = if is_vault_entry_prod(e) {
                 " [PROD·禁MCP取密]"
             } else {
                 ""
@@ -596,7 +986,7 @@ fn execute_vault_search(service: &Arc<WorkbenchService>, args: &Value) -> String
             ));
         }
     }
-    out.join("\n")
+    Ok(out.join("\n"))
 }
 
 fn execute_list_hosts_and_databases(service: &Arc<WorkbenchService>, args: &Value) -> String {
@@ -625,7 +1015,9 @@ fn execute_list_hosts_and_databases(service: &Arc<WorkbenchService>, args: &Valu
             matched_hosts.len()
         )];
         for h in matched_hosts.iter().take(40) {
-            let prod = if is_production_label(&h.name, &h.group, &h.tags) {
+            let prod = if is_production_label(&h.name, &h.group, &h.tags)
+                || is_production_label(&h.address, "", &[])
+            {
                 " [PROD·禁MCP取密]"
             } else {
                 ""
@@ -647,7 +1039,7 @@ fn execute_list_hosts_and_databases(service: &Arc<WorkbenchService>, args: &Valu
 
     // SQL & Redis Databases (masked metadata only)
     let db_store = SqlWorkbenchStoreState::load(service.database());
-    let kernel = DbKernel::new(DbKernel::default_data_dir());
+    let kernel = shared_db_kernel();
     let sql_sources = kernel.manager().sources().unwrap_or_default();
     let mut db_lines = Vec::new();
     for s in &sql_sources {
@@ -667,7 +1059,7 @@ fn execute_list_hosts_and_databases(service: &Arc<WorkbenchService>, args: &Valu
         let engine = DbPreset::from_source(s)
             .map(DbPreset::label)
             .unwrap_or_else(|| s.driver.display_name());
-        let prod = if is_production_label(&s.name, "", &tags) {
+        let prod = if is_production_label(&s.name, &s.host, &tags) {
             " [PROD·禁MCP取密]"
         } else {
             ""
@@ -703,7 +1095,7 @@ fn execute_list_hosts_and_databases(service: &Arc<WorkbenchService>, args: &Valu
         } else {
             "Redis"
         };
-        let prod = if is_production_label(&r.name, "", &r.tags) {
+        let prod = if is_production_label(&r.name, &r.host, &r.tags) {
             " [PROD·禁MCP取密]"
         } else {
             ""
@@ -742,4 +1134,14 @@ fn required_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .with_context(|| format!("缺少必填参数：{key}"))
+}
+
+/// Parses an optional string parameter strictly: returns `Ok(None)` when absent or `null`,
+/// `Ok(Some(trimmed))` for strings, and `Err` for non-string JSON types (e.g. numbers/booleans).
+fn optional_str_arg<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.trim())),
+        Some(_) => bail!("参数类型无效：{key} 必须为字符串"),
+    }
 }

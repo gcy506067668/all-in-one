@@ -53,8 +53,8 @@ pub struct ReplyCacheKey {
 #[derive(Clone)]
 pub struct CachedReplyMeta {
     pub text_len: usize,
-    pub text_ptr: usize,
-    pub timeline_revision: u64,
+    pub text_ptr: std::cell::Cell<usize>,
+    pub timeline_revision: std::cell::Cell<u64>,
     pub text_hash: u64,
     pub inline_images: Vec<String>,
     /// True once non-streaming inline image path checks have all resolved (no in-flight probes).
@@ -132,6 +132,7 @@ impl DomainTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsSection {
     Agent,
+    Extensions,
     Remote,
     Terminal,
     Appearance,
@@ -184,14 +185,33 @@ pub enum ActiveModal {
     ConfirmProdVaultForAgent {
         entry: Box<VaultEntry>,
     },
+    TodoEditor {
+        editing_id: Option<String>,
+    },
+    TodoDetail {
+        todo_id: String,
+    },
+    ContextRefPreview(Box<ContextRefPreviewKind>),
+    ExtensionEditor,
+}
+
+/// Unified preview target for clickable `@` reference chips in the composer and timeline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContextRefPreviewKind {
+    Session(aio_workbench::SessionMentionInfo),
+    Host(aio_platform::ssh::Host),
+    Database(crate::views::agent_stage::DbMentionTarget),
+    Terminal(crate::views::terminal::TerminalSelectionPayload),
+    Vault(aio_workbench::VaultEntry),
+    Code(crate::views::code::CodeSnippetRef),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModalErrorField {
     ProjectName,
-    ProjectPath,
     WorktreeRepos,
     RenameValue,
+    TodoTitle,
     General,
 }
 

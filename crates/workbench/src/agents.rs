@@ -5,11 +5,253 @@ use std::time::{Duration, Instant};
 use aio_agent::{
     AgentKind, AgentProvider, AgentReport, QuotaSnapshot, SelectOption, SessionConfigState, Target,
 };
-use aio_platform::ExecutionEnv;
+use aio_platform::{EnvOverlay, ExecutionEnv};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::{SessionStatus, WorkbenchEvent, WorkbenchService};
+
+const PROXY_ENV_KEYS: [&str; 6] = [
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+];
+
+const MANDATORY_NO_PROXY: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
+
+/// Global network proxy mode applied across all Agent operations (chat, probe, install, login).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyMode {
+    /// Inherit the host/WSL environment variables without overriding them.
+    #[default]
+    System,
+    /// Explicitly inject the configured proxy URL (plus mandatory loopback NO_PROXY entries).
+    Custom,
+    /// Force direct connection by clearing standard proxy variables.
+    Direct,
+}
+
+impl ProxyMode {
+    pub const ALL: [Self; 3] = [Self::System, Self::Custom, Self::Direct];
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::System => "跟随系统",
+            Self::Custom => "自定义代理",
+            Self::Direct => "强制直连",
+        }
+    }
+}
+
+/// Global Agent proxy configuration persisted inside [`AgentSettings`].
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentProxySettings {
+    pub mode: ProxyMode,
+    /// Unified proxy URL (e.g. `http://127.0.0.1:7897` or `socks5://127.0.0.1:7897`).
+    pub url: String,
+    /// Optional per-WSL-distro proxy override when WSL uses NAT networking instead of mirrored.
+    pub wsl_urls: HashMap<String, String>,
+    /// Extra comma-separated bypass hosts appended to `localhost,127.0.0.1,::1`.
+    pub no_proxy: String,
+}
+
+impl AgentProxySettings {
+    pub fn url_for_env(&self, env: &ExecutionEnv) -> &str {
+        match env {
+            ExecutionEnv::Local => self.url.trim(),
+            ExecutionEnv::Wsl { distro } => self
+                .wsl_urls
+                .get(distro)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| self.url.trim()),
+        }
+    }
+
+    pub fn set_wsl_url(&mut self, distro: &str, url: Option<String>) {
+        match url.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+            Some(clean) => {
+                self.wsl_urls.insert(distro.to_owned(), clean);
+            }
+            None => {
+                self.wsl_urls.remove(distro);
+            }
+        }
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.mode == ProxyMode::Custom {
+            let trimmed = self.url.trim();
+            ensure!(!trimmed.is_empty(), "请填写代理地址，例如 http://127.0.0.1:7897");
+            validate_proxy_url(trimmed)?;
+        } else if !self.url.trim().is_empty() {
+            validate_proxy_url(self.url.trim())?;
+        }
+        for (distro, url) in &self.wsl_urls {
+            ensure!(!distro.trim().is_empty(), "WSL 发行版名称无效");
+            let trimmed = url.trim();
+            if !trimmed.is_empty() {
+                validate_proxy_url(trimmed)?;
+            }
+        }
+        ensure!(
+            !self.no_proxy.contains(char::is_control),
+            "免代理地址 (NO_PROXY) 不能包含控制字符"
+        );
+        Ok(())
+    }
+}
+
+/// Optional per-Agent proxy override policy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentProxyPolicy {
+    /// Follow global [`AgentProxySettings`].
+    #[default]
+    Inherit,
+    /// Always bypass proxy for this Agent.
+    Direct,
+    /// Use a dedicated proxy URL for this Agent.
+    Custom,
+}
+
+impl AgentProxyPolicy {
+    pub const ALL: [Self; 3] = [Self::Inherit, Self::Direct, Self::Custom];
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Inherit => "继承全局",
+            Self::Direct => "强制直连",
+            Self::Custom => "独立代理",
+        }
+    }
+}
+
+/// Per-Agent proxy override stored inside [`AgentConfig`].
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentProxyOverride {
+    pub policy: AgentProxyPolicy,
+    pub url: String,
+}
+
+impl AgentProxyOverride {
+    fn validate(&self) -> Result<()> {
+        if self.policy == AgentProxyPolicy::Custom {
+            let trimmed = self.url.trim();
+            ensure!(!trimmed.is_empty(), "请填写该智能体的独立代理地址");
+            validate_proxy_url(trimmed)?;
+        } else if !self.url.trim().is_empty() {
+            validate_proxy_url(self.url.trim())?;
+        }
+        Ok(())
+    }
+}
+
+/// Effective proxy behavior resolved for a specific `(AgentKind, ExecutionEnv)` pair.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ResolvedAgentProxy {
+    #[default]
+    System,
+    Direct,
+    Custom {
+        url: String,
+        no_proxy: String,
+    },
+}
+
+impl ResolvedAgentProxy {
+    /// Builds the process [`EnvOverlay`] injected into Agent child processes.
+    /// In `Custom` mode, injects both uppercase and lowercase proxy vars and ALWAYS includes
+    /// `localhost,127.0.0.1,::1` in `NO_PROXY`/`no_proxy` so local MCP servers are never proxied.
+    pub fn to_env_overlay(&self) -> EnvOverlay {
+        match self {
+            Self::System => EnvOverlay::default(),
+            Self::Direct => {
+                let mut overlay = EnvOverlay::default();
+                for key in PROXY_ENV_KEYS {
+                    overlay.remove.push(key.to_owned());
+                }
+                overlay
+            }
+            Self::Custom { url, no_proxy } => {
+                let mut overlay = EnvOverlay::default();
+                for key in PROXY_ENV_KEYS {
+                    overlay.set.push((key.to_owned(), url.clone()));
+                }
+                let merged_no_proxy = build_merged_no_proxy(no_proxy);
+                overlay
+                    .set
+                    .push(("NO_PROXY".to_owned(), merged_no_proxy.clone()));
+                overlay.set.push(("no_proxy".to_owned(), merged_no_proxy));
+                overlay
+            }
+        }
+    }
+}
+
+pub fn validate_proxy_url(url: &str) -> Result<()> {
+    let trimmed = url.trim();
+    ensure!(
+        !trimmed.is_empty()
+            && !trimmed.contains(char::is_whitespace)
+            && !trimmed.contains(char::is_control),
+        "代理地址不能包含空格或控制字符"
+    );
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|_| anyhow::anyhow!("代理地址格式无效，例如 http://127.0.0.1:7897"))?;
+    ensure!(
+        matches!(
+            parsed.scheme().to_ascii_lowercase().as_str(),
+            "http" | "https" | "socks5" | "socks5h" | "socks4" | "socks4a"
+        ),
+        "代理地址须以 http://、https:// 或 socks5:// 开头"
+    );
+    ensure!(
+        parsed.has_host(),
+        "代理地址缺少主机名或端口，例如 http://127.0.0.1:7897"
+    );
+    Ok(())
+}
+
+/// Redacts embedded credentials (`user:password@`) from a proxy URL before displaying it
+/// in UI toasts or diagnostic logs.
+pub fn redact_proxy_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(mut parsed) = url::Url::parse(trimmed) {
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            let _ = parsed.set_username("***");
+            let _ = parsed.set_password(None);
+            return parsed.to_string();
+        }
+        return trimmed.to_owned();
+    }
+    if let Some((scheme, rest)) = trimmed.split_once("://")
+        && let Some((_, host_part)) = rest.rsplit_once('@')
+    {
+        return format!("{scheme}://***@{host_part}");
+    }
+    trimmed.to_owned()
+}
+
+fn build_merged_no_proxy(extra: &str) -> String {
+    let mut items: Vec<String> = MANDATORY_NO_PROXY.iter().map(|s| (*s).to_owned()).collect();
+    for raw in extra.split([',', ';', '\n', ' ']) {
+        let token = raw.trim();
+        if token.is_empty() {
+            continue;
+        }
+        if !items.iter().any(|existing| existing.eq_ignore_ascii_case(token)) {
+            items.push(token.to_owned());
+        }
+    }
+    items.join(",")
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
@@ -20,6 +262,7 @@ pub struct AgentConfig {
     pub mode: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub proxy: AgentProxyOverride,
 }
 
 impl AgentConfig {
@@ -78,12 +321,17 @@ impl AgentConfig {
                 "推理强度无效"
             );
         }
+        self.proxy.validate()?;
         Ok(())
     }
 }
 
 fn default_handoff_auto_turns() -> usize {
     crate::AUTO_SUMMARIZE_TURN_THRESHOLD_DEFAULT
+}
+
+fn default_todo_mcp_enabled() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -95,6 +343,13 @@ pub struct AgentSettings {
     pub handoff_mode: crate::HandoffMode,
     #[serde(default = "default_handoff_auto_turns")]
     pub handoff_auto_turns: usize,
+    /// Automatically mounts scoped `aio_todo_*` MCP tools on regular sessions so users can
+    /// ask Agents to capture, list, or update backlog items directly in conversation.
+    #[serde(default = "default_todo_mcp_enabled")]
+    pub todo_mcp_enabled: bool,
+    /// Global network proxy configuration shared by all Agents (unless overridden per Agent).
+    #[serde(default)]
+    pub proxy: AgentProxySettings,
 }
 
 impl Default for AgentSettings {
@@ -116,6 +371,8 @@ impl Default for AgentSettings {
                 .collect(),
             handoff_mode: crate::HandoffMode::default(),
             handoff_auto_turns: default_handoff_auto_turns(),
+            todo_mcp_enabled: default_todo_mcp_enabled(),
+            proxy: AgentProxySettings::default(),
         }
     }
 }
@@ -148,7 +405,45 @@ impl AgentSettings {
             .filter(|&kind| self.is_enabled(kind))
     }
 
+    pub fn resolved_proxy(&self, kind: AgentKind, env: &ExecutionEnv) -> ResolvedAgentProxy {
+        if let Some(cfg) = self.agents.get(&kind) {
+            match cfg.proxy.policy {
+                AgentProxyPolicy::Inherit => {}
+                AgentProxyPolicy::Direct => return ResolvedAgentProxy::Direct,
+                AgentProxyPolicy::Custom => {
+                    let url = cfg.proxy.url.trim();
+                    if !url.is_empty() {
+                        return ResolvedAgentProxy::Custom {
+                            url: url.to_owned(),
+                            no_proxy: self.proxy.no_proxy.clone(),
+                        };
+                    }
+                }
+            }
+        }
+        match self.proxy.mode {
+            ProxyMode::System => ResolvedAgentProxy::System,
+            ProxyMode::Direct => ResolvedAgentProxy::Direct,
+            ProxyMode::Custom => {
+                let url = self.proxy.url_for_env(env);
+                if url.is_empty() {
+                    ResolvedAgentProxy::System
+                } else {
+                    ResolvedAgentProxy::Custom {
+                        url: url.to_owned(),
+                        no_proxy: self.proxy.no_proxy.clone(),
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn proxy_env_overlay(&self, kind: AgentKind, env: &ExecutionEnv) -> EnvOverlay {
+        self.resolved_proxy(kind, env).to_env_overlay()
+    }
+
     fn validate(&self, registry: &AgentRegistry) -> Result<()> {
+        self.proxy.validate()?;
         for kind in AgentKind::ALL {
             let config = self.agents.get(&kind).context("缺少 Agent 配置")?;
             config.validate(registry.get(kind).options())?;
@@ -428,7 +723,13 @@ impl WorkbenchService {
         let report = self.agent_report_for_env(kind, env);
         push_all(&report.available_models);
 
-        let projects = self.projects.read().unwrap();
+        let project_envs: HashMap<String, ExecutionEnv> = self
+            .projects
+            .read()
+            .unwrap()
+            .iter()
+            .map(|p| (p.id.clone(), p.env.clone()))
+            .collect();
         let sessions = self.sessions.read().unwrap();
         let mut same_env = Vec::new();
         let mut other_env = Vec::new();
@@ -436,10 +737,9 @@ impl WorkbenchService {
             if runtime.record.agent_kind != kind || runtime.config.available_models.is_empty() {
                 continue;
             }
-            let matches_env = projects
-                .iter()
-                .find(|p| p.id == runtime.record.project_id)
-                .is_some_and(|p| &p.env == env);
+            let matches_env = project_envs
+                .get(&runtime.record.project_id)
+                .is_some_and(|p_env| p_env == env);
             if matches_env {
                 same_env.push(runtime.config.available_models.clone());
             } else {
@@ -447,7 +747,6 @@ impl WorkbenchService {
             }
         }
         drop(sessions);
-        drop(projects);
 
         for list in same_env.into_iter().chain(other_env) {
             push_all(&list);
@@ -481,13 +780,16 @@ impl WorkbenchService {
 
     pub fn save_agent_settings(&self, settings: AgentSettings) -> Result<()> {
         settings.validate(&self.agents.registry)?;
-        let mut current = self.agents.settings.write().unwrap();
+        // Include internal projects (Bot/Wiki) so WSL CLI path changes affect them too.
         let projects: HashMap<_, _> = self
-            .list_projects()
-            .into_iter()
-            .map(|p| (p.id, p.env))
+            .projects
+            .read()
+            .unwrap()
+            .iter()
+            .map(|p| (p.id.clone(), p.env.clone()))
             .collect();
-        let affected = |kind: &AgentKind, project_id: Option<&str>| {
+        let mut current = self.agents.settings.write().unwrap();
+        let binary_affected = |kind: &AgentKind, project_id: Option<&str>| {
             let old = &current.agents[kind];
             let new = &settings.agents[kind];
             let env = project_id
@@ -495,25 +797,37 @@ impl WorkbenchService {
                 .unwrap_or(&ExecutionEnv::Local);
             old.enabled != new.enabled || old.path(env) != new.path(env)
         };
+        let proxy_affected = |kind: &AgentKind, project_id: Option<&str>| {
+            let env = project_id
+                .and_then(|id| projects.get(id))
+                .unwrap_or(&ExecutionEnv::Local);
+            current.resolved_proxy(*kind, env) != settings.resolved_proxy(*kind, env)
+        };
         let mut disconnect = Vec::new();
-        for session in self
-            .sessions
-            .read()
-            .unwrap()
-            .values()
-            .filter(|s| affected(&s.record.agent_kind, Some(&s.record.project_id)))
-        {
-            ensure!(
-                !matches!(
-                    session.record.status,
-                    SessionStatus::Running
-                        | SessionStatus::Connecting
-                        | SessionStatus::WaitingPermission
-                ),
-                "{} 有正在进行的会话，请结束后再更改接入",
-                session.record.agent_kind.name()
+        for session in self.sessions.read().unwrap().values() {
+            let bin_chg =
+                binary_affected(&session.record.agent_kind, Some(&session.record.project_id));
+            let proxy_chg =
+                proxy_affected(&session.record.agent_kind, Some(&session.record.project_id));
+            if !bin_chg && !proxy_chg {
+                continue;
+            }
+            let in_flight = matches!(
+                session.record.status,
+                SessionStatus::Running
+                    | SessionStatus::Connecting
+                    | SessionStatus::WaitingPermission
             );
-            if session.connected {
+            if bin_chg {
+                ensure!(
+                    !in_flight,
+                    "{} 有正在进行的会话，请结束后再更改接入",
+                    session.record.agent_kind.name()
+                );
+            }
+            // Disconnect idle connected sessions so the next turn reconnects with updated
+            // binary or proxy settings without blocking proxy recovery when another session is busy.
+            if session.connected && !in_flight {
                 disconnect.push(session.record.id.clone());
             }
         }
@@ -522,7 +836,10 @@ impl WorkbenchService {
             .reports
             .write()
             .unwrap()
-            .retain(|(kind, project), _| !affected(kind, project.as_deref()));
+            .retain(|(kind, project), _| {
+                !binary_affected(kind, project.as_deref())
+                    && !proxy_affected(kind, project.as_deref())
+            });
         self.agents
             .env_reports
             .write()
@@ -530,7 +847,9 @@ impl WorkbenchService {
             .retain(|(kind, env), _| {
                 let old = &current.agents[kind];
                 let new = &settings.agents[kind];
-                !(old.enabled != new.enabled || old.path(env) != new.path(env))
+                !(old.enabled != new.enabled
+                    || old.path(env) != new.path(env)
+                    || current.resolved_proxy(*kind, env) != settings.resolved_proxy(*kind, env))
             });
         self.agents
             .quotas
@@ -539,9 +858,13 @@ impl WorkbenchService {
             .retain(|(kind, env), _| {
                 let old = &current.agents[kind];
                 let new = &settings.agents[kind];
-                !(old.enabled != new.enabled || old.path(env) != new.path(env))
+                !(old.enabled != new.enabled
+                    || old.path(env) != new.path(env)
+                    || current.resolved_proxy(*kind, env) != settings.resolved_proxy(*kind, env))
             });
         *current = settings;
+        // Release settings write lock before disconnecting sessions (which acquires live/session locks).
+        drop(current);
         for id in disconnect {
             self.disconnect_session(&id)?;
         }
@@ -570,6 +893,53 @@ impl WorkbenchService {
         }
         env.resolve_binary(self.provider(kind).default_binary())
             .await
+    }
+
+    /// Resolves a CLI binary for maintenance/cleanup (e.g. deleting a native session) without
+    /// requiring the agent to still be enabled in settings.
+    pub(crate) async fn binary_for_cleanup(
+        &self,
+        kind: AgentKind,
+        env: &ExecutionEnv,
+    ) -> Result<String> {
+        let configured = self
+            .agents
+            .settings
+            .read()
+            .unwrap()
+            .agents
+            .get(&kind)
+            .and_then(|c| c.path(env).map(str::to_owned));
+        if let Some(path) = configured {
+            return Ok(path);
+        }
+        env.resolve_binary(self.provider(kind).default_binary())
+            .await
+    }
+
+    /// Resolves the effective proxy configuration for `(kind, env)`.
+    pub fn agent_resolved_proxy(&self, kind: AgentKind, env: &ExecutionEnv) -> ResolvedAgentProxy {
+        self.agents
+            .settings
+            .read()
+            .unwrap()
+            .resolved_proxy(kind, env)
+    }
+
+    /// Builds the process [`EnvOverlay`] for `(kind, env)` according to saved proxy settings.
+    pub fn agent_proxy_overlay(&self, kind: AgentKind, env: &ExecutionEnv) -> EnvOverlay {
+        self.agent_resolved_proxy(kind, env).to_env_overlay()
+    }
+
+    /// Builds an Agent [`Target`] pre-populated with the resolved proxy [`EnvOverlay`].
+    pub(crate) fn agent_target<'a>(
+        &self,
+        kind: AgentKind,
+        env: &'a ExecutionEnv,
+        binary: &'a str,
+        cwd: &'a str,
+    ) -> Target<'a> {
+        Target::new(env, binary, cwd).with_env_overlay(self.agent_proxy_overlay(kind, env))
     }
 
     pub(crate) fn set_tier(&self, kind: AgentKind, project_id: &str, tier: String) {
@@ -611,6 +981,7 @@ impl WorkbenchService {
             }
             report.probing = true;
         }
+        let initial_proxy = self.agent_resolved_proxy(kind, &env);
         let this = self.clone();
         self.runtime.spawn(async move {
             let mut report = AgentReport::default();
@@ -622,10 +993,7 @@ impl WorkbenchService {
                 report.health.installed = true;
                 report.health.version = version.stdout.split_whitespace().last().map(str::to_owned);
                 this.provider(kind)
-                    .probe(
-                        Target::new(&env, &binary, &cwd),
-                        &mut report,
-                    )
+                    .probe(this.agent_target(kind, &env, &binary, &cwd), &mut report)
                     .await
             };
             match tokio::time::timeout(Duration::from_secs(30), probe).await {
@@ -633,29 +1001,42 @@ impl WorkbenchService {
                 Ok(Err(err)) => report.health.error = Some(err.to_string()),
                 Err(_) => report.health.error = Some("探测超时，请重试".into()),
             }
-            let settings = this.agents.settings.read().unwrap();
-            let active = &settings.agents[&kind];
-            if !active.enabled || active.path(&env) != config.path(&env) {
-                return;
-            }
-            let mut reports = this.agents.reports.write().unwrap();
-            let Some(previous) = reports.get_mut(&scope) else {
-                return;
-            };
-            if report.health.signed_in == Some(true) && report.health.tier_name.is_none() {
-                report.health.tier_name = previous.health.tier_name.take();
-            }
-            if let Some(quota) = report.quota.clone() {
-                this.record_quota_snapshot(kind, &env, quota);
-            }
-            *previous = report.clone();
-            drop(reports);
-            {
-                let mut env_reports = this.agents.env_reports.write().unwrap();
-                let env_slot = env_reports.entry((kind, env.clone())).or_default();
-                if !env_slot.probing {
-                    *env_slot = report;
+            let quota_to_record = {
+                // Hold settings.read() across reports/env_reports commit (matching save_agent_settings
+                // lock order: settings -> reports/env_reports) to prevent stale probes from
+                // overwriting a newer probe started after a CLI path or proxy change.
+                let settings = this.agents.settings.read().unwrap();
+                let active = &settings.agents[&kind];
+                if !active.enabled
+                    || active.path(&env) != config.path(&env)
+                    || settings.resolved_proxy(kind, &env) != initial_proxy
+                {
+                    if let Some(previous) = this.agents.reports.write().unwrap().get_mut(&scope) {
+                        previous.probing = false;
+                    }
+                    return;
                 }
+                let mut reports = this.agents.reports.write().unwrap();
+                let Some(previous) = reports.get_mut(&scope) else {
+                    return;
+                };
+                if report.health.signed_in == Some(true) && report.health.tier_name.is_none() {
+                    report.health.tier_name = previous.health.tier_name.take();
+                }
+                let quota = report.quota.clone();
+                *previous = report.clone();
+                drop(reports);
+                {
+                    let mut env_reports = this.agents.env_reports.write().unwrap();
+                    let env_slot = env_reports.entry((kind, env.clone())).or_default();
+                    if !env_slot.probing {
+                        *env_slot = report;
+                    }
+                }
+                quota
+            };
+            if let Some(quota) = quota_to_record {
+                this.record_quota_snapshot(kind, &env, quota);
             }
             let _ = this.events_tx.send(WorkbenchEvent::CliHealthUpdated);
         });
@@ -690,18 +1071,22 @@ impl WorkbenchService {
         }
         let _ = self.events_tx.send(WorkbenchEvent::CliHealthUpdated);
 
+        let initial_proxy = self.agent_resolved_proxy(kind, &env);
         let this = self.clone();
         self.runtime.spawn(async move {
             let fetch = async {
                 let binary = this.binary(kind, &env).await?;
                 this.provider(kind)
-                    .fetch_quota(Target::new(&env, &binary, "."))
+                    .fetch_quota(this.agent_target(kind, &env, &binary, "."))
                     .await
             };
             let result = tokio::time::timeout(Duration::from_secs(20), fetch).await;
             let settings = this.agents.settings.read().unwrap();
             let active = &settings.agents[&kind];
-            if !active.enabled || active.path(&env) != config.path(&env) {
+            if !active.enabled
+                || active.path(&env) != config.path(&env)
+                || settings.resolved_proxy(kind, &env) != initial_proxy
+            {
                 if let Some(slot) = this.agents.quotas.write().unwrap().get_mut(&scope) {
                     slot.probing = false;
                 }
@@ -868,9 +1253,12 @@ impl WorkbenchService {
                 Ok(Err(err)) => report.health.error = Some(err.to_string()),
                 Err(_) => report.health.error = Some("检测超时，请重试".into()),
             }
-            let settings = this.agents.settings.read().unwrap();
-            let active = &settings.agents[&kind];
-            if !active.enabled || active.path(&env) != config.path(&env) {
+            let still_matches = {
+                let settings = this.agents.settings.read().unwrap();
+                let active = &settings.agents[&kind];
+                active.enabled && active.path(&env) == config.path(&env)
+            };
+            if !still_matches {
                 return;
             }
             let mut reports = this.agents.env_reports.write().unwrap();
@@ -917,5 +1305,105 @@ mod tests {
         assert!(partial.is_enabled(AgentKind::Agy));
         assert!(partial.agents.contains_key(&AgentKind::Codex));
         assert!(!partial.is_enabled(AgentKind::Codex));
+    }
+
+    #[test]
+    fn proxy_resolution_respects_global_wsl_override_and_per_agent_policy() {
+        let mut settings = AgentSettings::default();
+        settings.proxy.mode = ProxyMode::Custom;
+        settings.proxy.url = "http://127.0.0.1:7897".into();
+        settings
+            .proxy
+            .set_wsl_url("Ubuntu-24.04", Some("http://172.24.0.1:7897".into()));
+        settings.proxy.no_proxy = ".corp.local, 127.0.0.1".into();
+
+        let wsl_ubuntu = ExecutionEnv::Wsl {
+            distro: "Ubuntu-24.04".into(),
+        };
+        let wsl_other = ExecutionEnv::Wsl {
+            distro: "Debian".into(),
+        };
+
+        assert_eq!(
+            settings.resolved_proxy(AgentKind::Agy, &ExecutionEnv::Local),
+            ResolvedAgentProxy::Custom {
+                url: "http://127.0.0.1:7897".into(),
+                no_proxy: ".corp.local, 127.0.0.1".into(),
+            }
+        );
+        assert_eq!(
+            settings.resolved_proxy(AgentKind::Agy, &wsl_ubuntu),
+            ResolvedAgentProxy::Custom {
+                url: "http://172.24.0.1:7897".into(),
+                no_proxy: ".corp.local, 127.0.0.1".into(),
+            }
+        );
+        assert_eq!(
+            settings.resolved_proxy(AgentKind::Agy, &wsl_other),
+            ResolvedAgentProxy::Custom {
+                url: "http://127.0.0.1:7897".into(),
+                no_proxy: ".corp.local, 127.0.0.1".into(),
+            }
+        );
+
+        let overlay = settings.proxy_env_overlay(AgentKind::Agy, &ExecutionEnv::Local);
+        assert!(
+            overlay
+                .set
+                .iter()
+                .any(|(k, v)| k == "HTTPS_PROXY" && v == "http://127.0.0.1:7897")
+        );
+        assert!(
+            overlay
+                .set
+                .iter()
+                .any(|(k, v)| k == "NO_PROXY" && v == "localhost,127.0.0.1,::1,.corp.local")
+        );
+
+        // Per-Agent override: Direct beats global Custom; Custom beats global Direct/WSL.
+        settings.agents.get_mut(&AgentKind::Codex).unwrap().proxy = AgentProxyOverride {
+            policy: AgentProxyPolicy::Direct,
+            url: String::new(),
+        };
+        assert_eq!(
+            settings.resolved_proxy(AgentKind::Codex, &ExecutionEnv::Local),
+            ResolvedAgentProxy::Direct
+        );
+        let direct_overlay = settings.proxy_env_overlay(AgentKind::Codex, &ExecutionEnv::Local);
+        assert!(direct_overlay.set.is_empty());
+        assert!(direct_overlay.remove.contains(&"HTTPS_PROXY".to_owned()));
+
+        settings.agents.get_mut(&AgentKind::Codex).unwrap().proxy = AgentProxyOverride {
+            policy: AgentProxyPolicy::Custom,
+            url: "socks5://127.0.0.1:10808".into(),
+        };
+        assert_eq!(
+            settings.resolved_proxy(AgentKind::Codex, &wsl_ubuntu),
+            ResolvedAgentProxy::Custom {
+                url: "socks5://127.0.0.1:10808".into(),
+                no_proxy: ".corp.local, 127.0.0.1".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn validate_proxy_url_rejects_bad_schemes_and_whitespace() {
+        assert!(validate_proxy_url("http://127.0.0.1:7897").is_ok());
+        assert!(validate_proxy_url("socks5://127.0.0.1:1080").is_ok());
+        assert!(validate_proxy_url("127.0.0.1:7897").is_err());
+        assert!(validate_proxy_url("http://127.0.0.1:7897 extra").is_err());
+        assert!(validate_proxy_url("ftp://127.0.0.1:21").is_err());
+        assert!(validate_proxy_url("http://:7897").is_err());
+        assert!(validate_proxy_url("http://user@").is_err());
+        assert!(validate_proxy_url("http://[::1").is_err());
+
+        assert_eq!(
+            redact_proxy_url("http://alice:s3cr3t@127.0.0.1:7897"),
+            "http://***@127.0.0.1:7897/"
+        );
+        assert_eq!(
+            redact_proxy_url("http://127.0.0.1:7897"),
+            "http://127.0.0.1:7897"
+        );
     }
 }

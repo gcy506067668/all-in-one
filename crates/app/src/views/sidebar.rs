@@ -30,6 +30,7 @@ pub enum SidebarContextTarget {
     Project {
         project_id: String,
         root_path: String,
+        is_pinned: bool,
     },
     Session {
         session_id: String,
@@ -197,6 +198,7 @@ impl AioApp {
                         let proj_root_copy = proj.root_path.clone();
                         let proj_root_ctx = proj.root_path.clone();
                         let pid_empty_new = proj.id.clone();
+                        let is_proj_pinned = proj.pinned;
                         let app_for_menu = weak_app.clone();
                         let app_for_sess = weak_app.clone();
                         let expanded = is_filtering || self.expanded_projects.contains(&proj.id);
@@ -255,6 +257,7 @@ impl AioApp {
                                                 target: SidebarContextTarget::Project {
                                                     project_id: pid_ctx.clone(),
                                                     root_path: proj_root_ctx.clone(),
+                                                    is_pinned: is_proj_pinned,
                                                 },
                                                 position: ev.position,
                                             });
@@ -283,6 +286,13 @@ impl AioApp {
                                                 icon(IconName::FolderGit2, 12.5)
                                                     .text_color(c(TEXT_MUTED)),
                                             )
+                                            .when(is_proj_pinned, |d| {
+                                                d.child(
+                                                    icon(IconName::Pin, 11.0)
+                                                        .flex_shrink_0()
+                                                        .text_color(c(TEXT_MUTED)),
+                                                )
+                                            })
                                             .child(
                                                 div()
                                                     .min_w_0()
@@ -388,6 +398,7 @@ impl AioApp {
                                                                 "pop",
                                                                 pid_menu.clone(),
                                                                 proj_root_copy.clone(),
+                                                                is_proj_pinned,
                                                                 app_for_menu.clone(),
                                                                 dismiss,
                                                             )
@@ -770,7 +781,15 @@ impl AioApp {
             SidebarContextTarget::Project {
                 project_id,
                 root_path,
-            } => build_project_menu_panel("ctx-proj", project_id, root_path, weak_app, dismiss),
+                is_pinned,
+            } => build_project_menu_panel(
+                "ctx-proj",
+                project_id,
+                root_path,
+                is_pinned,
+                weak_app,
+                dismiss,
+            ),
             SidebarContextTarget::Session {
                 session_id,
                 has_wt,
@@ -827,23 +846,27 @@ fn build_project_menu_panel(
     prefix: &'static str,
     pid: String,
     root_path: String,
+    is_pinned: bool,
     weak_app: WeakEntity<AioApp>,
     dismiss: DismissFn,
 ) -> gpui::Div {
     let d1 = dismiss.clone();
     let d_code = dismiss.clone();
+    let d_pin = dismiss.clone();
     let d2 = dismiss.clone();
     let d3 = dismiss.clone();
     let d4 = dismiss.clone();
     let d5 = dismiss;
     let a1 = weak_app.clone();
     let a_code = weak_app.clone();
+    let a_pin = weak_app.clone();
     let a2 = weak_app.clone();
     let a3 = weak_app.clone();
     let a4 = weak_app.clone();
     let a5 = weak_app;
     let p1 = pid.clone();
     let p_code = pid.clone();
+    let p_pin = pid.clone();
     let p2 = pid.clone();
     let p3 = pid.clone();
     let p4 = pid.clone();
@@ -876,6 +899,22 @@ fn build_project_menu_panel(
                 .child(menu_label(IconName::FolderOpen, TEXT_SECONDARY, "打开工作区")),
         )
         .child(menu_divider())
+        .child(
+            menu_item_row(SharedString::from(format!("{prefix}-pin-{p_pin}")), false)
+                .on_click(move |_, window, cx| {
+                    d_pin(window, cx);
+                    if let Some(app) = a_pin.upgrade() {
+                        app.update(cx, |this, cx| {
+                            this.toggle_pin_project(p_pin.clone(), cx);
+                        });
+                    }
+                })
+                .child(menu_label(
+                    IconName::Pin,
+                    TEXT_SECONDARY,
+                    if is_pinned { "取消置顶" } else { "置顶项目" },
+                )),
+        )
         .child(
             menu_item_row(SharedString::from(format!("{prefix}-imp-{p2}")), false)
                 .on_click(move |_, window, cx| {

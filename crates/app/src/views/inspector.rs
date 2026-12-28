@@ -4,7 +4,6 @@ use gpui::{
     StatefulInteractiveElement, Styled, div, img, prelude::FluentBuilder as _, px, relative,
 };
 use gpui_component::input::Editor;
-use gpui_component::text::TextView;
 
 use crate::app_view::{AioApp, InspectorTab};
 use crate::theme::{
@@ -24,31 +23,27 @@ impl AioApp {
         let path_copied = self.copied_key.as_deref() == Some("preview-path");
         let content_copied = self.copied_key.as_deref() == Some("preview-content");
 
-        let (header_title, header_path, copyable_content, can_toggle_raw) = match self.inspector_tab
-        {
-            InspectorTab::Changes => (
-                format!("工作区变更 ({})", self.changed_files.len()),
-                None,
-                None,
-                false,
-            ),
-            InspectorTab::Preview => match &self.preview {
-                Some(PreviewContent::Text {
-                    path,
-                    content,
-                    is_diff,
-                }) => (
-                    file_basename(path),
-                    Some(path.clone()),
-                    Some(content.clone()),
-                    !*is_diff && is_markdown_path(path),
+        let (header_title, header_path, has_copyable_content, can_toggle_raw) =
+            match self.inspector_tab {
+                InspectorTab::Changes => (
+                    format!("工作区变更 ({})", self.changed_files.len()),
+                    None,
+                    false,
+                    false,
                 ),
-                Some(PreviewContent::Image { path, .. }) => {
-                    (file_basename(path), Some(path.clone()), None, false)
-                }
-                _ => ("文件 / 图片预览".to_string(), None, None, false),
-            },
-        };
+                InspectorTab::Preview => match &self.preview {
+                    Some(PreviewContent::Text { path, is_diff, .. }) => (
+                        file_basename(path),
+                        Some(path.clone()),
+                        true,
+                        !*is_diff && is_markdown_path(path),
+                    ),
+                    Some(PreviewContent::Image { path, .. }) => {
+                        (file_basename(path), Some(path.clone()), false, false)
+                    }
+                    _ => ("文件 / 图片预览".to_string(), None, false, false),
+                },
+            };
         let is_preview_tab = self.inspector_tab == InspectorTab::Preview;
 
         layout
@@ -324,7 +319,7 @@ impl AioApp {
                                         .child(if self.preview_raw { "渲染" } else { "原文" }),
                                 )
                             })
-                            .when_some(copyable_content, |d, text_to_copy| {
+                            .when(has_copyable_content, |d| {
                                 d.child(
                                     div()
                                         .id("preview-copy-content")
@@ -343,13 +338,18 @@ impl AioApp {
                                         } else {
                                             c(TEXT_MUTED)
                                         })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.copy_text_with_feedback(
-                                                "preview-content",
-                                                text_to_copy.clone(),
-                                                Some("已复制文件内容"),
-                                                cx,
-                                            );
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if let Some(PreviewContent::Text { content, .. }) =
+                                                &this.preview
+                                            {
+                                                let text = content.clone();
+                                                this.copy_text_with_feedback(
+                                                    "preview-content",
+                                                    text,
+                                                    Some("已复制文件内容"),
+                                                    cx,
+                                                );
+                                            }
                                         }))
                                         .child(
                                             icon(
@@ -467,9 +467,33 @@ impl AioApp {
                         render_diff_block(content).into_any_element()
                     } else {
                         let base_dir = parent_dir;
-                        let tv_state = self.preview_markdown_cache.get_or_update(
+                        let md_el = crate::views::markdown::render_markdown_with_mermaid_links(
+                            &self.preview_markdown_cache,
                             &format!("preview-md-{path}"),
                             content,
+                            move |target, window, cx| {
+                                if target.starts_with("http://") || target.starts_with("https://") {
+                                    cx.open_url(&target);
+                                    return;
+                                }
+                                let resolved = if target.starts_with('/')
+                                    || target.starts_with("file://")
+                                    || base_dir.is_empty()
+                                {
+                                    target
+                                } else {
+                                    format!(
+                                        "{}/{}",
+                                        base_dir.trim_end_matches('/'),
+                                        target.trim_start_matches("./")
+                                    )
+                                };
+                                if let Some(app) = weak_app.upgrade() {
+                                    app.update(cx, |this, cx| {
+                                        this.open_preview(resolved, false, window, cx);
+                                    });
+                                }
+                            },
                             cx,
                         );
                         div()
@@ -477,36 +501,7 @@ impl AioApp {
                             .text_size(crate::theme::text_body())
                             .line_height(crate::theme::lh_body())
                             .text_color(c(TEXT_PRIMARY))
-                            .child(
-                                crate::theme::apply_prose_text_view(TextView::new(&tv_state))
-                                    .selectable(true)
-                                    .on_link_click(move |href, _ev, window, cx| {
-                                        let target = href.to_string();
-                                        if target.starts_with("http://")
-                                            || target.starts_with("https://")
-                                        {
-                                            cx.open_url(&target);
-                                            return;
-                                        }
-                                        let resolved = if target.starts_with('/')
-                                            || target.starts_with("file://")
-                                            || base_dir.is_empty()
-                                        {
-                                            target
-                                        } else {
-                                            format!(
-                                                "{}/{}",
-                                                base_dir.trim_end_matches('/'),
-                                                target.trim_start_matches("./")
-                                            )
-                                        };
-                                        if let Some(app) = weak_app.upgrade() {
-                                            app.update(cx, |this, cx| {
-                                                this.open_preview(resolved, false, window, cx);
-                                            });
-                                        }
-                                    }),
-                            )
+                            .child(md_el)
                             .into_any_element()
                     }
                 }

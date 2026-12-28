@@ -3,10 +3,8 @@
 //! - Derived in-process SQLite FTS5/BM25 + CJK fallback search index (`.aio-wiki-index.sqlite`)
 //! - Bidirectional `[[wikilink]]` graph & YAML frontmatter parser
 //! - Secret-Lint write gate blocking plaintext API keys / private keys / passwords from Markdown
-//! - Staging-mirror sandbox + line-by-line Diff Proposal queue so AI edits never touch `wiki/`
-//!   until the user reviews and accepts them.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -15,7 +13,6 @@ use anyhow::{Context, Result, bail, ensure};
 use chrono::Local;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 /// Reserved internal project ID binding the Knowledge Base local directory (`wiki_root`)
 /// to the standard Coding Agent session engine while keeping it hidden from user dev project lists.
@@ -49,7 +46,7 @@ const DEFAULT_SCHEMA_MD: &str = r#"# LLM Wiki 维护规范（SCHEMA）
 4. `log.md`（追加日志）：每次完成任务后在末尾追加一条 `## [YYYY-MM-DD HH:MM] ingest|query|lint | 简述`。
 
 ## 写作与安全硬约束
-- 每篇 `wiki/` 页面顶部包含 YAML Frontmatter：`title`、`type`、`tags`、`sources`（指向 `raw/...` 溯源）、`updated`。
+- **标题 + 正文规范**：每篇 `wiki/` 页面顶部包含 YAML Frontmatter：`title`（简洁凝练的主题标题，8~24 字，不带 Markdown 标记或结尾冒号，绝不照抄对话开场白）、`type`、`tags`、`sources`（指向 `raw/...` 溯源）、`updated`；正文紧随 Frontmatter，直接从导语或 `##` 二级小节展开结构化内容。
 - 页面间使用 `[[页面标题]]` 或 `[[wiki/路径|显示名]]` 建立双向链接，避免制造孤儿页。
 - **零明文凭据**：严禁在任何 Markdown 中写入真实密码、Token、私钥或 API Key；需要引用系统加密凭据时统一写成 `secret://<凭据名称>`。
 - **最小 Diff 原则**：更新已有页面时尽量做精准增量修改，不要无故重写无关段落。
@@ -114,51 +111,6 @@ pub struct WikiSearchHit {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum WikiChangeKind {
-    Create,
-    Modify,
-    Delete,
-}
-
-impl WikiChangeKind {
-    pub fn label_zh(self) -> &'static str {
-        match self {
-            Self::Create => "新增",
-            Self::Modify => "修改",
-            Self::Delete => "删除",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DiffLineKind {
-    Context,
-    Added,
-    Removed,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WikiDiffLine {
-    pub kind: DiffLineKind,
-    pub text: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WikiChangeProposal {
-    pub id: String,
-    pub rel_path: String,
-    pub kind: WikiChangeKind,
-    pub old_content: String,
-    pub new_content: String,
-    pub added_lines: usize,
-    pub removed_lines: usize,
-    pub diff_lines: Vec<WikiDiffLine>,
-    pub secret_warnings: Vec<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum WikiAiTaskKind {
     Ingest,
     Query,
@@ -175,28 +127,6 @@ impl WikiAiTaskKind {
             Self::Custom => "自定义指令",
         }
     }
-
-    pub fn log_verb(self) -> &'static str {
-        match self {
-            Self::Ingest => "ingest",
-            Self::Query => "query",
-            Self::Lint => "lint",
-            Self::Custom => "edit",
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub enum WikiAiStreamEvent {
-    Status(String),
-    Delta(String),
-    ToolActivity(String),
-    Completed {
-        answer: String,
-        proposals: Vec<WikiChangeProposal>,
-        staging_dir: PathBuf,
-    },
-    Failed(String),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -443,15 +373,209 @@ pub fn read_wiki_document(
     })
 }
 
+/// Internal URI scheme used when rewriting Obsidian-style `[[wikilinks]]` into clickable
+/// standard Markdown links for `TextView` rendering.
+pub const WIKI_LINK_SCHEME: &str = "aio-wiki://";
+
+/// Extracts the credential name from a `secret://...` or `secret:...` link href.
+pub fn parse_secret_href(href: &str) -> Option<String> {
+    let trimmed = href.trim();
+    let sec = trimmed
+        .strip_prefix("secret://")
+        .or_else(|| trimmed.strip_prefix("secret:"))?;
+    let name = percent_encoding::percent_decode_str(sec.trim())
+        .decode_utf8_lossy()
+        .trim()
+        .to_owned();
+    Some(name)
+}
+
+/// Formats a raw wiki link href into a human-readable decoded label for error toasts.
+pub fn decode_wiki_href_display(href: &str) -> String {
+    let stripped = href
+        .trim()
+        .strip_prefix(WIKI_LINK_SCHEME)
+        .unwrap_or_else(|| href.trim());
+    percent_encoding::percent_decode_str(stripped)
+        .decode_utf8_lossy()
+        .into_owned()
+}
+
 /// Resolves a `[[wikilink]]` target text to a relative path in `all_summaries`.
 pub fn resolve_wikilink_path(
     target: &str,
     all_summaries: &[WikiDocumentSummary],
 ) -> Option<String> {
+    resolve_wiki_href(target, None, all_summaries)
+}
+
+/// Resolves a Markdown link `href` or `[[wikilink]]` target (supporting `aio-wiki://`,
+/// percent-encoded paths, `#heading` anchors, `./` and `../` relative paths from
+/// `current_rel_path`, filename stems, and document titles) to a relative path inside the wiki.
+pub fn resolve_wiki_href(
+    href: &str,
+    current_rel_path: Option<&str>,
+    all_summaries: &[WikiDocumentSummary],
+) -> Option<String> {
+    let trimmed = href.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_scheme = trimmed
+        .strip_prefix(WIKI_LINK_SCHEME)
+        .unwrap_or(trimmed);
+    let without_anchor = without_scheme
+        .split('#')
+        .next()
+        .unwrap_or(without_scheme)
+        .split('?')
+        .next()
+        .unwrap_or(without_scheme)
+        .trim();
+    if without_anchor.is_empty() {
+        return None;
+    }
+    let decoded = percent_encoding::percent_decode_str(without_anchor)
+        .decode_utf8_lossy()
+        .replace('\\', "/");
     let lookup = build_link_lookup(all_summaries);
-    resolve_link_target(&lookup, target)
+
+    // 1. Try lexical resolution relative to the current document's folder (e.g. `./b.md`, `../raw/a.md`).
+    if let Some(cur) = current_rel_path
+        && let Some(rel_joined) = join_relative_wiki_path(cur, &decoded)
+        && let Some(&idx) = resolve_link_target(&lookup, &rel_joined)
+    {
+        return all_summaries.get(idx).map(|d| d.rel_path.clone());
+    }
+
+    // 2. Fall back to root-relative path / stem / title lookup.
+    resolve_link_target(&lookup, &decoded)
         .and_then(|&idx| all_summaries.get(idx))
         .map(|d| d.rel_path.clone())
+}
+
+/// Rewrites Obsidian-style `[[wikilinks]]` outside fenced/inline code spans into standard
+/// CommonMark links (`[label](aio-wiki://...)` or `[secret://name](secret://name)`) so
+/// `TextView::markdown` renders them as clickable links.
+pub fn render_wiki_markdown_links(markdown: &str) -> String {
+    if !markdown.contains("[[") {
+        return markdown.to_owned();
+    }
+    let mut out = String::with_capacity(markdown.len() + 32);
+    let mut active_fence: Option<(char, usize)> = None;
+    for chunk in markdown.split_inclusive('\n') {
+        let trimmed = chunk.trim_start();
+        if let Some((fence_ch, fence_len)) = active_fence {
+            out.push_str(chunk);
+            let run = trimmed.chars().take_while(|&c| c == fence_ch).count();
+            if run >= fence_len && trimmed[run..].trim().is_empty() {
+                active_fence = None;
+            }
+            continue;
+        }
+        let first = trimmed.chars().next();
+        if matches!(first, Some('`' | '~')) {
+            let fence_ch = first.unwrap();
+            let run = trimmed.chars().take_while(|&c| c == fence_ch).count();
+            if run >= 3 {
+                active_fence = Some((fence_ch, run));
+                out.push_str(chunk);
+                continue;
+            }
+        }
+        rewrite_wikilinks_in_line(chunk, &mut out);
+    }
+    out
+}
+
+fn rewrite_wikilinks_in_line(line: &str, out: &mut String) {
+    const WIKI_ENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
+        .add(b' ')
+        .add(b'"')
+        .add(b'#')
+        .add(b'%')
+        .add(b'(')
+        .add(b')')
+        .add(b'<')
+        .add(b'>')
+        .add(b'[')
+        .add(b']')
+        .add(b'`');
+
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut in_code_ticks: Option<usize> = None;
+
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            let tick_len = i - start;
+            match in_code_ticks {
+                Some(open_len) if open_len == tick_len => in_code_ticks = None,
+                None => in_code_ticks = Some(tick_len),
+                _ => {}
+            }
+            out.push_str(&line[start..i]);
+            continue;
+        }
+        if in_code_ticks.is_none()
+            && i + 1 < bytes.len()
+            && bytes[i] == b'['
+            && bytes[i + 1] == b'['
+            && let Some(rel_end) = line[i + 2..].find("]]")
+        {
+            let inner = line[i + 2..i + 2 + rel_end].trim();
+            if !inner.is_empty() && !inner.contains('\n') && !inner.contains('[') {
+                if let Some(sec) = inner
+                    .strip_prefix("secret:")
+                    .or_else(|| inner.strip_prefix("SECRET:"))
+                {
+                    let name = sec.trim();
+                    if !name.is_empty() {
+                        let enc = percent_encoding::utf8_percent_encode(name, WIKI_ENCODE_SET);
+                        out.push_str(&format!("[secret://{name}](secret://{enc})"));
+                        i += 2 + rel_end + 2;
+                        continue;
+                    }
+                }
+                let (raw_target, alias) = match inner.split_once('|') {
+                    Some((t, a)) => (t.trim(), a.trim()),
+                    None => (inner, inner.split('#').next().unwrap_or(inner).trim()),
+                };
+                if !raw_target.is_empty() {
+                    let label = if alias.is_empty() { raw_target } else { alias };
+                    let enc = percent_encoding::utf8_percent_encode(raw_target, WIKI_ENCODE_SET);
+                    out.push_str(&format!("[{label}]({WIKI_LINK_SCHEME}{enc})"));
+                    i += 2 + rel_end + 2;
+                    continue;
+                }
+            }
+        }
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+}
+
+fn join_relative_wiki_path(current_rel_path: &str, href: &str) -> Option<String> {
+    let mut parts: Vec<&str> = current_rel_path
+        .rsplit_once('/')
+        .map(|(dir, _)| dir.split('/').filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default();
+    let trimmed = href.trim_start_matches('/');
+    for seg in trimmed.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
 }
 
 /// Writes a Markdown document inside the wiki root after passing the Secret-Lint gate.
@@ -484,10 +608,112 @@ pub fn write_wiki_document(
     Ok(clean)
 }
 
+/// Normalizes a raw title string by stripping Markdown heading/emphasis wrappers and trailing colons.
+pub fn sanitize_wiki_title(raw: &str) -> String {
+    let mut s = raw.trim();
+    let hashes = s.bytes().take_while(|&b| b == b'#').count();
+    if (1..=6).contains(&hashes) && s.as_bytes().get(hashes) == Some(&b' ') {
+        s = s[hashes + 1..].trim();
+    }
+    loop {
+        let next = s
+            .strip_prefix("**")
+            .and_then(|v| v.strip_suffix("**"))
+            .or_else(|| s.strip_prefix("__").and_then(|v| v.strip_suffix("__")))
+            .or_else(|| s.strip_prefix('`').and_then(|v| v.strip_suffix('`')))
+            .map(str::trim);
+        match next {
+            Some(inner) if !inner.is_empty() => s = inner,
+            _ => break,
+        }
+    }
+    s.trim_end_matches([':', '：']).trim().to_owned()
+}
+
+/// Extracts the clean Markdown body for display/editing beneath a dedicated Title Area,
+/// stripping YAML frontmatter and any redundant leading `# <title>` H1 heading.
+pub fn extract_wiki_body_without_title(content: &str, title: &str) -> String {
+    let body = strip_frontmatter(content).trim_start_matches(['\r', '\n']);
+    let expected = sanitize_wiki_title(title).to_lowercase();
+    let mut lines = body.split_inclusive('\n');
+    if let Some(first_line) = lines.next() {
+        let trimmed = first_line.trim();
+        if let Some(rest) = trimmed.strip_prefix("# ") {
+            let h1 = sanitize_wiki_title(rest).to_lowercase();
+            if !h1.is_empty() && (expected.is_empty() || h1 == expected) {
+                let remaining = &body[first_line.len()..];
+                return remaining.trim_start_matches(['\r', '\n']).to_owned();
+            }
+        }
+    }
+    body.to_owned()
+}
+
+/// Recombines an edited `title` + `body` with any existing YAML frontmatter (updating `title:`
+/// in-place while preserving `type`, `tags`, `sources`, `captured_at`, `updated`, etc.) and
+/// keeping an Obsidian-compatible `# <title>` heading in the saved Markdown file.
+pub fn compose_wiki_document_with_title(
+    existing_raw: Option<&str>,
+    new_title: &str,
+    new_body: &str,
+) -> String {
+    let clean_title = sanitize_wiki_title(new_title);
+    let clean_body = extract_wiki_body_without_title(new_body, &clean_title);
+    let body_trimmed = clean_body.trim_matches(['\r', '\n']);
+
+    let frontmatter_block = existing_raw.and_then(|raw| {
+        let trimmed = raw.trim_start_matches('\u{feff}');
+        let rest = trimmed
+            .strip_prefix("---\n")
+            .or_else(|| trimmed.strip_prefix("---\r\n"))?;
+        let mut fm_lines = Vec::new();
+        let mut found_end = false;
+        for line in rest.lines() {
+            if line.trim() == "---" {
+                found_end = true;
+                break;
+            }
+            fm_lines.push(line.to_owned());
+        }
+        if !found_end {
+            return None;
+        }
+        if !clean_title.is_empty() {
+            let escaped = clean_title.replace('"', "'");
+            let new_line = format!("title: \"{escaped}\"");
+            if let Some(existing_idx) = fm_lines
+                .iter()
+                .position(|l| l.trim_start().to_ascii_lowercase().starts_with("title:"))
+            {
+                fm_lines[existing_idx] = new_line;
+            } else {
+                fm_lines.insert(0, new_line);
+            }
+        }
+        Some(format!("---\n{}\n---\n\n", fm_lines.join("\n")))
+    });
+
+    let mut out = String::new();
+    if let Some(fm) = frontmatter_block {
+        out.push_str(&fm);
+    }
+    if !clean_title.is_empty() {
+        out.push_str("# ");
+        out.push_str(&clean_title);
+        out.push_str("\n\n");
+    }
+    if !body_trimmed.is_empty() {
+        out.push_str(body_trimmed);
+        out.push('\n');
+    }
+    out
+}
+
 /// Creates a quick raw inbox note under `raw/YYYY-MM-DD-<slug>.md` with zero friction.
 pub fn create_raw_capture(root: &Path, title: &str, body: &str) -> Result<String> {
     ensure_wiki_layout(root)?;
-    let warnings = scan_plaintext_secrets(body);
+    let mut warnings = scan_plaintext_secrets(title);
+    warnings.extend(scan_plaintext_secrets(body));
     if !warnings.is_empty() {
         bail!(
             "检测到疑似明文密钥，已阻止写入明文收件箱：{}（请存入「加密凭据」区）",
@@ -497,11 +723,11 @@ pub fn create_raw_capture(root: &Path, title: &str, body: &str) -> Result<String
     let now = Local::now();
     let date = now.format("%Y-%m-%d").to_string();
     let ts = now.format("%Y-%m-%d %H:%M").to_string();
-    let clean_title = title.trim();
+    let clean_title = sanitize_wiki_title(title);
     let effective_title = if clean_title.is_empty() {
         format!("随手记录 {}", now.format("%H:%M"))
     } else {
-        clean_title.to_owned()
+        clean_title
     };
     let slug = slugify_filename(&effective_title);
     let mut rel_path = format!("raw/{date}-{slug}.md");
@@ -511,11 +737,12 @@ pub fn create_raw_capture(root: &Path, title: &str, body: &str) -> Result<String
         seq += 1;
     }
 
+    let normalized_body = extract_wiki_body_without_title(body, &effective_title);
     let doc = format!(
         "---\ntitle: \"{}\"\ntype: raw\ncaptured_at: \"{ts}\"\n---\n\n# {}\n\n{}\n",
         effective_title.replace('"', "'"),
         effective_title,
-        body.trim()
+        normalized_body.trim()
     );
     fs::write(root.join(&rel_path), doc)?;
     Ok(rel_path)
@@ -532,21 +759,6 @@ pub fn delete_wiki_document(root: &Path, rel_path: &str) -> Result<()> {
     if abs.exists() {
         fs::remove_file(&abs).with_context(|| format!("删除文档失败: {clean}"))?;
     }
-    Ok(())
-}
-
-/// Appends a timestamped entry to `log.md`.
-pub fn append_log_entry(root: &Path, kind: WikiAiTaskKind, detail: &str) -> Result<()> {
-    ensure_wiki_layout(root)?;
-    let log_path = root.join("log.md");
-    let mut existing = fs::read_to_string(&log_path).unwrap_or_else(|_| DEFAULT_LOG_MD.to_owned());
-    if !existing.ends_with('\n') {
-        existing.push('\n');
-    }
-    let ts = Local::now().format("%Y-%m-%d %H:%M");
-    let verb = kind.log_verb();
-    existing.push_str(&format!("\n## [{ts}] {verb} | {}\n", detail.trim()));
-    fs::write(&log_path, existing)?;
     Ok(())
 }
 
@@ -632,147 +844,8 @@ pub fn search_wiki(root: &Path, query: &str, limit: usize) -> Result<Vec<WikiSea
     Ok(hits)
 }
 
-/// Copies the live wiki Markdown files into an isolated staging directory so an AI Agent
-/// can read/edit freely with native file tools while `real_root` remains 100% untouched.
-pub fn prepare_staging_mirror(real_root: &Path, staging_base: &Path) -> Result<PathBuf> {
-    ensure_wiki_layout(real_root)?;
-    fs::create_dir_all(staging_base)?;
-    let run_dir = staging_base.join(format!("run-{}", Uuid::new_v4()));
-    fs::create_dir_all(&run_dir)?;
-
-    let files = collect_markdown_files(real_root)?;
-    for (rel_path, abs_path) in files {
-        let dest = run_dir.join(&rel_path);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::copy(&abs_path, &dest)?;
-    }
-    ensure_wiki_layout(&run_dir)?;
-    Ok(run_dir)
-}
-
-/// Compares `staging_root` against `real_root` and builds reviewable diff proposals.
-/// Enforces two hard invariants:
-/// 1. `raw/` is strictly immutable for AI (any AI change under `raw/` is silently dropped).
-/// 2. Every created/modified file is scanned by the Secret-Lint gate.
-pub fn collect_staging_proposals(
-    real_root: &Path,
-    staging_root: &Path,
-) -> Result<Vec<WikiChangeProposal>> {
-    let real_map: BTreeMap<String, String> = collect_markdown_files(real_root)?
-        .into_iter()
-        .filter_map(|(rel, abs)| fs::read_to_string(abs).ok().map(|body| (rel, body)))
-        .collect();
-    let staging_map: BTreeMap<String, String> = collect_markdown_files(staging_root)?
-        .into_iter()
-        .filter_map(|(rel, abs)| fs::read_to_string(abs).ok().map(|body| (rel, body)))
-        .collect();
-
-    let mut all_paths: BTreeSet<String> = BTreeSet::new();
-    all_paths.extend(real_map.keys().cloned());
-    all_paths.extend(staging_map.keys().cloned());
-
-    let mut proposals = Vec::new();
-    for rel_path in all_paths {
-        // Hard invariant: AI must never mutate raw/ or SCHEMA.md.
-        if rel_path.starts_with("raw/") || rel_path == "SCHEMA.md" {
-            continue;
-        }
-        match (real_map.get(&rel_path), staging_map.get(&rel_path)) {
-            (None, Some(new_body)) => {
-                let diff_lines = compute_line_diff("", new_body);
-                let added_lines = diff_lines
-                    .iter()
-                    .filter(|l| l.kind == DiffLineKind::Added)
-                    .count();
-                let secret_warnings = scan_plaintext_secrets(new_body);
-                proposals.push(WikiChangeProposal {
-                    id: Uuid::new_v4().to_string(),
-                    rel_path,
-                    kind: WikiChangeKind::Create,
-                    old_content: String::new(),
-                    new_content: new_body.clone(),
-                    added_lines,
-                    removed_lines: 0,
-                    diff_lines,
-                    secret_warnings,
-                });
-            }
-            (Some(old_body), Some(new_body)) if old_body != new_body => {
-                let diff_lines = compute_line_diff(old_body, new_body);
-                let added_lines = diff_lines
-                    .iter()
-                    .filter(|l| l.kind == DiffLineKind::Added)
-                    .count();
-                let removed_lines = diff_lines
-                    .iter()
-                    .filter(|l| l.kind == DiffLineKind::Removed)
-                    .count();
-                let secret_warnings = scan_plaintext_secrets(new_body);
-                proposals.push(WikiChangeProposal {
-                    id: Uuid::new_v4().to_string(),
-                    rel_path,
-                    kind: WikiChangeKind::Modify,
-                    old_content: old_body.clone(),
-                    new_content: new_body.clone(),
-                    added_lines,
-                    removed_lines,
-                    diff_lines,
-                    secret_warnings,
-                });
-            }
-            (Some(old_body), None) => {
-                if matches!(rel_path.as_str(), "index.md" | "log.md") {
-                    continue;
-                }
-                let diff_lines = compute_line_diff(old_body, "");
-                let removed_lines = diff_lines
-                    .iter()
-                    .filter(|l| l.kind == DiffLineKind::Removed)
-                    .count();
-                proposals.push(WikiChangeProposal {
-                    id: Uuid::new_v4().to_string(),
-                    rel_path,
-                    kind: WikiChangeKind::Delete,
-                    old_content: old_body.clone(),
-                    new_content: String::new(),
-                    added_lines: 0,
-                    removed_lines,
-                    diff_lines,
-                    secret_warnings: Vec::new(),
-                });
-            }
-            _ => {}
-        }
-    }
-
-    Ok(proposals)
-}
-
-/// Commits one approved AI diff proposal into the live wiki directory.
-pub fn apply_proposal(root: &Path, proposal: &WikiChangeProposal) -> Result<()> {
-    let clean = normalize_wiki_rel_path(&proposal.rel_path)?;
-    ensure!(!clean.starts_with("raw/"), "禁止覆写只读 raw/ 目录");
-    match proposal.kind {
-        WikiChangeKind::Create | WikiChangeKind::Modify => {
-            if !proposal.secret_warnings.is_empty() {
-                bail!(
-                    "该变更包含疑似明文密钥，已阻止落盘：{}",
-                    proposal.secret_warnings.join("；")
-                );
-            }
-            write_wiki_document(root, &clean, &proposal.new_content, false)?;
-        }
-        WikiChangeKind::Delete => {
-            delete_wiki_document(root, &clean)?;
-        }
-    }
-    Ok(())
-}
-
 /// Builds a focused LLM Wiki prompt instructing the coding agent how to operate inside
-/// the staging workspace for `Ingest`, `Query`, `Lint`, or `Custom`.
+/// the wiki workspace for `Ingest`, `Query`, `Lint`, or `Custom`.
 pub fn build_wiki_ai_prompt(
     kind: WikiAiTaskKind,
     user_input: &str,
@@ -855,6 +928,43 @@ pub fn build_wiki_ai_prompt(
             )
         }
     }
+}
+
+/// Builds a targeted auto-clustering Wiki Agent prompt for a chat reply just archived under `raw/`.
+///
+/// Guides the Wiki Agent to inspect existing `index.md` / `wiki/` clusters first so related
+/// knowledge is merged into an existing topic page or directory instead of creating fragmented
+/// one-off notes.
+pub fn build_wiki_auto_cluster_prompt(
+    raw_rel_path: &str,
+    source_project: Option<&str>,
+    source_session_title: &str,
+    vault_secret_titles: &[String],
+) -> String {
+    let secret_hint = if vault_secret_titles.is_empty() {
+        "严禁在知识库中写入任何明文密钥或密码。".to_owned()
+    } else {
+        format!(
+            "严禁写入明文密码或密钥；如涉及凭据请写 `secret://<名称>`（已有凭据：{}）。",
+            vault_secret_titles.join("、")
+        )
+    };
+    let origin = match source_project.filter(|s| !s.trim().is_empty()) {
+        Some(proj) => format!("项目「{proj}」/ 会话「{source_session_title}」"),
+        None => format!("会话「{source_session_title}」"),
+    };
+    format!(
+        "请按照根目录 `SCHEMA.md` 规范，将来自 {origin} 的最新归档素材 `{raw_rel_path}` **自动聚类整理**到知识库中：\n\
+         1. 先阅读 `SCHEMA.md`、`index.md`、`wiki/` 现有目录结构与 `{raw_rel_path}`。\n\
+         2. **绝不修改或删除 `raw/` 中的任何原始文件**。\n\
+         3. **自动聚类决策**：\n\
+            - 若 `wiki/` 中已存在同主题或高度相关的专题页，直接将新知识提炼、去重并**归并更新**到该页面（如与旧结论冲突请显式标注演进/变更），避免制造零散重复的碎片页；\n\
+            - 若属于新主题，优先放入最匹配的已有分类子目录（若无合适分类再建立语义化子目录），创建规范命名的 Markdown 专题页，采用**「标题 + 正文」规范**：在 YAML Frontmatter 中补全简洁凝练的主题标题 `title`（8~24 字，不带 Markdown 标记或结尾冒号）、`tags`、`sources: [\"{raw_rel_path}\"]`、`updated`，正文以 `# <标题>` 开头并按 `##` 分节组织结构化内容。\n\
+         4. 提炼结构化知识要点（去除对话寒暄与过程废话），并用 `[[页面标题]]` 与相关专题建立双向链接。\n\
+         5. 同步更新 `index.md`（每页一行摘要）并在 `log.md` 末尾追加本次 `ingest` 记录。\n\
+         6. {secret_hint}\n\
+         7. 完成后用中文简明汇报：最终聚类到的目录/页面路径（合并更新还是新建）、核心提炼要点以及建立的 `[[双向链接]]`。"
+    )
 }
 
 /// Scans Markdown text for likely plaintext secrets (API keys, private keys, raw password lines),
@@ -1078,161 +1188,6 @@ pub fn extract_secret_refs(content: &str) -> Vec<String> {
     out
 }
 
-/// Computes a compact line-level unified diff with 2-line context windows around changes.
-pub fn compute_line_diff(old_text: &str, new_text: &str) -> Vec<WikiDiffLine> {
-    let old_lines: Vec<&str> = old_text.lines().collect();
-    let new_lines: Vec<&str> = new_text.lines().collect();
-
-    if old_lines.is_empty() {
-        return new_lines
-            .into_iter()
-            .map(|l| WikiDiffLine {
-                kind: DiffLineKind::Added,
-                text: l.to_owned(),
-            })
-            .collect();
-    }
-    if new_lines.is_empty() {
-        return old_lines
-            .into_iter()
-            .map(|l| WikiDiffLine {
-                kind: DiffLineKind::Removed,
-                text: l.to_owned(),
-            })
-            .collect();
-    }
-
-    // Trim common prefix and suffix to keep LCS fast even for long Markdown documents.
-    let mut prefix = 0usize;
-    while prefix < old_lines.len()
-        && prefix < new_lines.len()
-        && old_lines[prefix] == new_lines[prefix]
-    {
-        prefix += 1;
-    }
-    let mut suffix = 0usize;
-    while suffix + prefix < old_lines.len()
-        && suffix + prefix < new_lines.len()
-        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
-    {
-        suffix += 1;
-    }
-
-    let old_mid = &old_lines[prefix..old_lines.len() - suffix];
-    let new_mid = &new_lines[prefix..new_lines.len() - suffix];
-
-    let mut full: Vec<WikiDiffLine> = Vec::with_capacity(old_lines.len() + new_lines.len());
-    for &l in &old_lines[..prefix] {
-        full.push(WikiDiffLine {
-            kind: DiffLineKind::Context,
-            text: l.to_owned(),
-        });
-    }
-
-    // Fall back to direct replace when middle block is huge (> 800 lines) to bound O(M*N).
-    if old_mid.len().saturating_mul(new_mid.len()) > 250_000 {
-        for &l in old_mid {
-            full.push(WikiDiffLine {
-                kind: DiffLineKind::Removed,
-                text: l.to_owned(),
-            });
-        }
-        for &l in new_mid {
-            full.push(WikiDiffLine {
-                kind: DiffLineKind::Added,
-                text: l.to_owned(),
-            });
-        }
-    } else {
-        let m = old_mid.len();
-        let n = new_mid.len();
-        let mut dp = vec![vec![0u32; n + 1]; m + 1];
-        for i in (0..m).rev() {
-            for j in (0..n).rev() {
-                dp[i][j] = if old_mid[i] == new_mid[j] {
-                    dp[i + 1][j + 1] + 1
-                } else {
-                    dp[i + 1][j].max(dp[i][j + 1])
-                };
-            }
-        }
-        let (mut i, mut j) = (0usize, 0usize);
-        while i < m && j < n {
-            if old_mid[i] == new_mid[j] {
-                full.push(WikiDiffLine {
-                    kind: DiffLineKind::Context,
-                    text: old_mid[i].to_owned(),
-                });
-                i += 1;
-                j += 1;
-            } else if dp[i + 1][j] >= dp[i][j + 1] {
-                full.push(WikiDiffLine {
-                    kind: DiffLineKind::Removed,
-                    text: old_mid[i].to_owned(),
-                });
-                i += 1;
-            } else {
-                full.push(WikiDiffLine {
-                    kind: DiffLineKind::Added,
-                    text: new_mid[j].to_owned(),
-                });
-                j += 1;
-            }
-        }
-        while i < m {
-            full.push(WikiDiffLine {
-                kind: DiffLineKind::Removed,
-                text: old_mid[i].to_owned(),
-            });
-            i += 1;
-        }
-        while j < n {
-            full.push(WikiDiffLine {
-                kind: DiffLineKind::Added,
-                text: new_mid[j].to_owned(),
-            });
-            j += 1;
-        }
-    }
-
-    for &l in &old_lines[old_lines.len() - suffix..] {
-        full.push(WikiDiffLine {
-            kind: DiffLineKind::Context,
-            text: l.to_owned(),
-        });
-    }
-
-    // Keep only changed lines plus 2 lines of surrounding context.
-    let mut keep = vec![false; full.len()];
-    for (idx, line) in full.iter().enumerate() {
-        if line.kind != DiffLineKind::Context {
-            let start = idx.saturating_sub(2);
-            let end = (idx + 3).min(full.len());
-            for slot in &mut keep[start..end] {
-                *slot = true;
-            }
-        }
-    }
-
-    let mut compact = Vec::new();
-    let mut skipping = false;
-    for (idx, line) in full.into_iter().enumerate() {
-        if keep[idx] {
-            if skipping && !compact.is_empty() {
-                compact.push(WikiDiffLine {
-                    kind: DiffLineKind::Context,
-                    text: "···".to_owned(),
-                });
-            }
-            skipping = false;
-            compact.push(line);
-        } else {
-            skipping = true;
-        }
-    }
-    compact
-}
-
 fn collect_markdown_files(root: &Path) -> Result<Vec<(String, PathBuf)>> {
     let mut out = Vec::new();
     collect_markdown_recursive(root, root, &mut out)?;
@@ -1273,7 +1228,8 @@ fn collect_markdown_recursive(
 fn open_fts_conn(path: &Path) -> Result<Connection> {
     let conn = Connection::open(path)?;
     conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
+        "PRAGMA busy_timeout = 5000;
+         PRAGMA journal_mode = WAL;
          CREATE TABLE IF NOT EXISTS wiki_docs_meta (
              rel_path TEXT PRIMARY KEY,
              title TEXT NOT NULL,
@@ -1313,6 +1269,16 @@ fn sync_fts_index(
     }
 
     let current_paths: HashSet<&str> = rows.iter().map(|r| r.0.as_str()).collect();
+    let has_deletions = existing
+        .keys()
+        .any(|old_path| !current_paths.contains(old_path.as_str()));
+    let has_upserts = rows.iter().any(|(rel_path, _, _, _, mtime, byte_len)| {
+        existing.get(rel_path) != Some(&(*mtime, *byte_len))
+    });
+    if !has_deletions && !has_upserts {
+        return Ok(());
+    }
+
     let tx = conn.unchecked_transaction()?;
 
     for old_path in existing.keys() {
@@ -1387,10 +1353,23 @@ fn build_link_lookup(summaries: &[WikiDocumentSummary]) -> HashMap<String, usize
 }
 
 fn resolve_link_target<'a>(map: &'a HashMap<String, usize>, raw: &str) -> Option<&'a usize> {
-    let key = raw.trim().replace('\\', "/").to_lowercase();
-    map.get(&key)
-        .or_else(|| key.strip_suffix(".md").and_then(|k| map.get(k)))
-        .or_else(|| key.rsplit('/').next().and_then(|k| map.get(k)))
+    let cleaned = raw
+        .trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .to_lowercase();
+    if cleaned.is_empty() {
+        return None;
+    }
+    map.get(&cleaned)
+        .or_else(|| cleaned.strip_suffix(".md").and_then(|k| map.get(k)))
+        .or_else(|| {
+            cleaned.rsplit('/').next().and_then(|file| {
+                map.get(file)
+                    .or_else(|| file.strip_suffix(".md").and_then(|stem| map.get(stem)))
+            })
+        })
 }
 
 fn section_sort_rank(section: WikiSection) -> u8 {
@@ -1567,31 +1546,96 @@ mod tests {
     }
 
     #[test]
-    fn staging_mirror_ignores_raw_mutations_and_produces_clean_proposals() {
-        let real = tempfile::tempdir().unwrap();
-        let stage_base = tempfile::tempdir().unwrap();
-        ensure_wiki_layout(real.path()).unwrap();
-        let raw_path = create_raw_capture(real.path(), "原始笔记", "内容 A").unwrap();
+    fn auto_cluster_prompt_includes_raw_path_clustering_rules_and_secret_guard() {
+        let prompt = build_wiki_auto_cluster_prompt(
+            "raw/2026-12-27-workhub.md",
+            Some("WorkHub"),
+            "架构重构讨论",
+            &["prod-mysql".to_owned()],
+        );
+        assert!(prompt.contains("raw/2026-12-27-workhub.md"));
+        assert!(prompt.contains("自动聚类"));
+        assert!(prompt.contains("归并更新"));
+        assert!(prompt.contains("prod-mysql"));
+        assert!(prompt.contains("WorkHub"));
+    }
 
-        let staging = prepare_staging_mirror(real.path(), stage_base.path()).unwrap();
-        // Attempt unauthorized edit to raw/ -> must be ignored!
-        fs::write(staging.join(&raw_path), "TAMPERED").unwrap();
-        // Legitimate AI edit to wiki/ & index.md -> must appear in proposals.
-        fs::write(
-            staging.join("wiki/summary.md"),
-            "# 汇总\n\n由 AI 编译。\n",
+    #[test]
+    fn resolves_markdown_hrefs_and_rewrites_wikilinks_outside_code() {
+        let dir = tempfile::tempdir().unwrap();
+        ensure_wiki_layout(dir.path()).unwrap();
+        write_wiki_document(
+            dir.path(),
+            "wiki/workhub/需求池.md",
+            "---\ntitle: \"WorkHub 需求池\"\n---\n\n# WorkHub 需求池\n",
+            false,
         )
         .unwrap();
+        write_wiki_document(
+            dir.path(),
+            "raw/2026-12-27-note.md",
+            "# 原始素材\n",
+            false,
+        )
+        .unwrap();
+        let docs = list_wiki_documents(dir.path()).unwrap();
 
-        let proposals = collect_staging_proposals(real.path(), &staging).unwrap();
-        assert_eq!(proposals.len(), 1);
-        assert_eq!(proposals[0].rel_path, "wiki/summary.md");
-        assert_eq!(proposals[0].kind, WikiChangeKind::Create);
-        assert!(proposals[0].secret_warnings.is_empty());
+        assert_eq!(
+            resolve_wiki_href("wiki/workhub/需求池.md", Some("index.md"), &docs).as_deref(),
+            Some("wiki/workhub/需求池.md")
+        );
+        assert_eq!(
+            resolve_wiki_href("./wiki/workhub/%E9%9C%80%E6%B1%82%E6%B1%A0.md#top", Some("index.md"), &docs)
+                .as_deref(),
+            Some("wiki/workhub/需求池.md")
+        );
+        assert_eq!(
+            resolve_wiki_href("aio-wiki://WorkHub%20%E9%9C%80%E6%B1%82%E6%B1%A0", Some("index.md"), &docs)
+                .as_deref(),
+            Some("wiki/workhub/需求池.md")
+        );
+        assert_eq!(
+            resolve_wiki_href("../../raw/2026-12-27-note.md", Some("wiki/workhub/需求池.md"), &docs)
+                .as_deref(),
+            Some("raw/2026-12-27-note.md")
+        );
 
-        apply_proposal(real.path(), &proposals[0]).unwrap();
-        assert!(real.path().join("wiki/summary.md").exists());
-        // Original raw file remained untouched!
-        assert!(fs::read_to_string(real.path().join(&raw_path)).unwrap().contains("内容 A"));
+        let rewritten = render_wiki_markdown_links(
+            "参考 [[WorkHub 需求池]] 与 [[wiki/workhub/需求池|需求汇总]] 和 `[[不改代码]]`\n```\n[[也不改代码块]]\n```\n",
+        );
+        assert!(rewritten.contains("[WorkHub 需求池](aio-wiki://WorkHub%20%E9%9C%80%E6%B1%82%E6%B1%A0)"));
+        assert!(rewritten.contains("[需求汇总](aio-wiki://wiki/workhub/%E9%9C%80%E6%B1%82%E6%B1%A0)"));
+        assert!(rewritten.contains("`[[不改代码]]`"));
+        assert!(rewritten.contains("[[也不改代码块]]"));
+    }
+
+    #[test]
+    fn separates_and_recomposes_wiki_title_and_body_without_duplicating_h1() {
+        assert_eq!(sanitize_wiki_title("# **已录入需求池：**"), "已录入需求池");
+
+        let raw = "---\ntitle: \"WorkHub 需求池\"\ntype: wiki\ntags: [workhub]\n---\n\n# WorkHub 需求池\n\n## 概述\n正文内容。\n";
+        let body = extract_wiki_body_without_title(raw, "WorkHub 需求池");
+        assert_eq!(body, "## 概述\n正文内容。\n");
+
+        let updated = compose_wiki_document_with_title(
+            Some(raw),
+            "WorkHub 需求池管理",
+            "## 概述\n更新后的正文。",
+        );
+        assert!(updated.contains("title: \"WorkHub 需求池管理\""));
+        assert!(updated.contains("tags: [workhub]"));
+        assert!(updated.contains("# WorkHub 需求池管理\n\n## 概述\n更新后的正文。"));
+        assert_eq!(updated.matches("# WorkHub 需求池管理").count(), 1);
+
+        let dir = tempfile::tempdir().unwrap();
+        let rel = create_raw_capture(
+            dir.path(),
+            "Bot 权限继承设计：",
+            "# Bot 权限继承设计\n\n## 背景\n细节说明。",
+        )
+        .unwrap();
+        let saved = fs::read_to_string(dir.path().join(rel)).unwrap();
+        assert!(saved.contains("title: \"Bot 权限继承设计\""));
+        assert_eq!(saved.matches("# Bot 权限继承设计").count(), 1);
     }
 }

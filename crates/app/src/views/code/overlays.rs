@@ -24,12 +24,15 @@ use super::{
     CodeOverlay, CodeWorkbenchView, NavCandidate, SearchEverywhereTab, SearchResultKind,
 };
 use crate::theme::{
-    ACCENT_AMBER, ACCENT_BLUE, ACCENT_BLUE_BG, ACCENT_RED, ACCENT_RED_BG, BG_ACTIVE, BG_CANVAS,
-    BG_CARD, BG_CHROME, BG_HOVER, BG_PANEL, BORDER_STRONG, BORDER_SUBTLE, CTA_FG, IconName,
-    ModalSize, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TREE_FILE_JVM, TREE_ROW_HOVER_BG,
-    TREE_ROW_SELECTED_BG, action_button, c, icon, tip,
+    ACCENT_AMBER, ACCENT_BLUE, ACCENT_RED, ACCENT_RED_BG, BG_ACTIVE, BG_CARD, BG_HOVER, BG_PANEL,
+    BORDER_STRONG, BORDER_SUBTLE, CTA_FG, IconName, ModalSize, RADIUS_LG, TEXT_MUTED, TEXT_PRIMARY,
+    TEXT_SECONDARY, TREE_FILE_JVM, TREE_ROW_HOVER_BG, TREE_ROW_SELECTED_BG, action_button, c,
+    compact_button, icon, primary_button, text_caption, text_ui, tip,
 };
-use crate::views::modals::{form_input, modal_backdrop, modal_shadow};
+use crate::ui::{icon_action_trigger, icon_badge_box};
+use crate::views::modals::{
+    form_input, inline_error, modal_backdrop, modal_footer, modal_shadow, modal_shell,
+};
 
 impl CodeWorkbenchView {
     pub(super) fn render_overlay(
@@ -323,407 +326,106 @@ impl CodeWorkbenchView {
     }
 
     fn render_add_workspace_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .w(px(ModalSize::Lg.width_px()))
-            .rounded_lg()
-            .bg(c(BG_PANEL))
-            .border_1()
-            .border_color(c(BORDER_STRONG))
-            .shadow(modal_shadow())
-            .overflow_hidden()
-            .flex()
-            .flex_col()
+        let subtitle = if self.wsl_distros.is_empty() {
+            Some(ExecutionEnv::current_local_label())
+        } else {
+            Some("选择本地或 WSL 工作空间目录（支持单仓库或多仓库目录）".to_string())
+        };
+
+        modal_shell(ModalSize::Lg.width_px())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
+                // Unified Vibrancy modal header (identical to Add Project modal)
                 div()
-                    .px_4()
-                    .py_3()
+                    .h(px(52.0))
+                    .px_5()
+                    .rounded_t(px(RADIUS_LG - 1.0))
+                    .bg(c(BG_PANEL))
                     .border_b_1()
                     .border_color(c(BORDER_SUBTLE))
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap_3()
                     .child(
                         div()
-                            .text_size(crate::theme::text_ui()).line_height(crate::theme::lh_ui())
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(c(TEXT_PRIMARY))
-                            .child("打开工作区"),
-                    )
-                    .child(
-                        div()
-                            .id("code-modal-close")
-                            .w(px(24.0))
-                            .h(px(24.0))
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(c(BG_HOVER)))
+                            .min_w_0()
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.close_overlay(window, cx);
-                            }))
-                            .child(icon(IconName::X, 13.0).text_color(c(TEXT_MUTED))),
-                    ),
-            )
-            .child(
-                div()
-                    .p_4()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .when(!self.wsl_distros.is_empty(), |d| {
-                        let is_local = !self.browse_env.is_wsl();
-                        d.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_size(crate::theme::text_caption()).line_height(crate::theme::lh_caption())
-                                        .text_color(c(TEXT_SECONDARY))
-                                        .child("执行环境"),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .child(
-                                            div()
-                                                .id("code-ws-env-local")
-                                                .h(px(28.0))
-                                                .px_2p5()
-                                                .rounded_md()
-                                                .cursor_pointer()
-                                                .bg(if is_local {
-                                                    c(BG_ACTIVE)
-                                                } else {
-                                                    c(BG_CHROME)
-                                                })
-                                                .border_1()
-                                                .border_color(if is_local {
-                                                    c(TEXT_MUTED)
-                                                } else {
-                                                    c(BORDER_SUBTLE)
-                                                })
-                                                .hover(|s| s.bg(c(BG_CARD)))
-                                                .flex()
-                                                .items_center()
-                                                .gap_1p5()
-                                                .text_size(crate::theme::text_caption()).line_height(crate::theme::lh_caption())
-                                                .text_color(if is_local {
-                                                    c(TEXT_PRIMARY)
-                                                } else {
-                                                    c(TEXT_SECONDARY)
-                                                })
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.browse_local_home(window, cx);
-                                                }))
-                                                .child("本机 (Local)")
-                                                .when(is_local, |d| {
-                                                    d.child(
-                                                        icon(IconName::Check, 11.0)
-                                                            .text_color(c(TEXT_SECONDARY)),
-                                                    )
-                                                }),
-                                        )
-                                        .children(self.wsl_distros.iter().map(|distro| {
-                                            let active = matches!(
-                                                &self.browse_env,
-                                                ExecutionEnv::Wsl { distro: d } if d == distro
-                                            );
-                                            let distro_click = distro.clone();
-                                            div()
-                                                .id(SharedString::from(format!(
-                                                    "code-ws-env-wsl-{distro}"
-                                                )))
-                                                .h(px(28.0))
-                                                .px_2p5()
-                                                .rounded_md()
-                                                .cursor_pointer()
-                                                .bg(if active {
-                                                    c(BG_ACTIVE)
-                                                } else {
-                                                    c(BG_CHROME)
-                                                })
-                                                .border_1()
-                                                .border_color(if active {
-                                                    c(TEXT_MUTED)
-                                                } else {
-                                                    c(BORDER_SUBTLE)
-                                                })
-                                                .hover(|s| s.bg(c(BG_CARD)))
-                                                .flex()
-                                                .items_center()
-                                                .gap_1p5()
-                                                .text_size(crate::theme::text_caption()).line_height(crate::theme::lh_caption())
-                                                .text_color(if active {
-                                                    c(TEXT_PRIMARY)
-                                                } else {
-                                                    c(TEXT_SECONDARY)
-                                                })
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    this.browse_wsl_distro(
-                                                        distro_click.clone(),
-                                                        window,
-                                                        cx,
-                                                    );
-                                                }))
-                                                .child(format!("WSL: {distro}"))
-                                                .when(active, |d| {
-                                                    d.child(
-                                                        icon(IconName::Check, 11.0)
-                                                            .text_color(c(TEXT_SECONDARY)),
-                                                    )
-                                                })
-                                        })),
-                                ),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
+                            .gap_2p5()
+                            .child(icon_badge_box(
+                                28.0,
+                                IconName::FolderOpen,
+                                14.0,
+                                ACCENT_BLUE,
+                            ))
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .text_size(crate::theme::text_caption()).line_height(crate::theme::lh_caption())
-                                            .text_color(c(TEXT_SECONDARY))
-                                            .child("工作空间目录路径（支持单仓库或多仓库目录）"),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .id("code-browse-parent")
-                                                    .w(px(24.0))
-                                                    .h(px(24.0))
-                                                    .rounded_sm()
-                                                    .cursor_pointer()
-                                                    .hover(|s| s.bg(c(BG_HOVER)))
-                                                    .tooltip(tip("返回上级目录"))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.browse_parent(window, cx);
-                                                    }))
-                                                    .child(
-                                                        icon(IconName::ArrowUp, 13.0)
-                                                            .text_color(c(TEXT_SECONDARY)),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("code-browse-home")
-                                                    .w(px(24.0))
-                                                    .h(px(24.0))
-                                                    .rounded_sm()
-                                                    .cursor_pointer()
-                                                    .hover(|s| s.bg(c(BG_HOVER)))
-                                                    .tooltip(tip("跳转到主目录"))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.browse_current_home(window, cx);
-                                                    }))
-                                                    .child(
-                                                        icon(IconName::House, 13.0)
-                                                            .text_color(c(TEXT_SECONDARY)),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("code-browse-toggle-hidden")
-                                                    .w(px(24.0))
-                                                    .h(px(24.0))
-                                                    .rounded_sm()
-                                                    .bg(if self.browse_show_hidden {
-                                                        c(BG_ACTIVE)
-                                                    } else {
-                                                        c(BG_PANEL)
-                                                    })
-                                                    .cursor_pointer()
-                                                    .hover(|s| s.bg(c(BG_HOVER)))
-                                                    .tooltip(tip(if self.browse_show_hidden {
-                                                        "隐藏 . 开头目录"
-                                                    } else {
-                                                        "显示隐藏目录"
-                                                    }))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.toggle_browse_hidden(cx);
-                                                    }))
-                                                    .child(
-                                                        icon(
-                                                            if self.browse_show_hidden {
-                                                                IconName::Eye
-                                                            } else {
-                                                                IconName::EyeOff
-                                                            },
-                                                            13.0,
-                                                        )
-                                                        .text_color(if self.browse_show_hidden {
-                                                            c(TEXT_PRIMARY)
-                                                        } else {
-                                                            c(TEXT_MUTED)
-                                                        }),
-                                                    ),
-                                            ),
-                                    ),
+                                    .flex_shrink_0()
+                                    .text_size(text_ui())
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(c(TEXT_PRIMARY))
+                                    .child("打开工作区"),
                             )
-                            .child(form_input(
-                                &self.workspace_path_input,
-                                self.overlay_error.is_some(),
-                            ))
-                            .when_some(self.overlay_error.as_ref(), |d, err| {
-                                d.child(
+                            .when_some(subtitle, |row, sub| {
+                                row.child(
                                     div()
-                                        .text_size(crate::theme::text_caption()).line_height(crate::theme::lh_caption())
-                                        .text_color(c(ACCENT_RED))
-                                        .child(err.clone()),
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(text_caption())
+                                        .text_color(c(TEXT_MUTED))
+                                        .child(sub),
                                 )
                             }),
                     )
                     .child(
-                        div()
-                            .rounded_md()
-                            .bg(c(BG_CANVAS))
-                            .border_1()
-                            .border_color(c(BORDER_SUBTLE))
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .h(px(256.0))
-                                    .id("code-browse-list")
-                                    .overflow_y_scroll()
-                                    .p_1p5()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .when(self.browse_entries.is_empty(), |d| {
-                                        d.child(
-                                            div()
-                                                .flex_1()
-                                                .h(px(220.0))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .text_size(crate::theme::text_caption()).line_height(crate::theme::lh_caption())
-                                                .text_color(c(TEXT_MUTED))
-                                                .child(if self.browse_loading {
-                                                    "正在读取目录…"
-                                                } else {
-                                                    "当前路径下无可进入的子目录"
-                                                }),
-                                        )
-                                    })
-                                    .children(self.browse_entries.iter().enumerate().map(
-                                        |(ix, item)| {
-                                            let path_enter = item.path.clone();
-                                            div()
-                                                .id(SharedString::from(format!(
-                                                    "code-browse-item-{ix}"
-                                                )))
-                                                .h(px(30.0))
-                                                .flex_shrink_0()
-                                                .px_2p5()
-                                                .rounded_md()
-                                                .cursor_pointer()
-                                                .hover(|s| s.bg(c(BG_CARD)))
-                                                .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .text_size(crate::theme::text_caption()).line_height(crate::theme::lh_caption())
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    this.browse_into(
-                                                        path_enter.clone(),
-                                                        window,
-                                                        cx,
-                                                    );
-                                                }))
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap_2()
-                                                        .child(
-                                                            icon(
-                                                                if item.is_git_repo {
-                                                                    IconName::FolderGit2
-                                                                } else {
-                                                                    IconName::Folder
-                                                                },
-                                                                13.0,
-                                                            )
-                                                            .text_color(if item.is_git_repo {
-                                                                c(ACCENT_BLUE)
-                                                            } else {
-                                                                c(TEXT_MUTED)
-                                                            }),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_color(c(TEXT_PRIMARY))
-                                                                .child(item.name.clone()),
-                                                        ),
-                                                )
-                                                .when(item.is_git_repo, |d| {
-                                                    d.child(
-                                                        div()
-                                                            .px_1p5()
-                                                            .py(px(1.0))
-                                                            .rounded_sm()
-                                                            .bg(c(ACCENT_BLUE_BG))
-                                                            .text_size(crate::theme::text_micro())
-                                                            .text_color(c(ACCENT_BLUE))
-                                                            .child("Git"),
-                                                    )
-                                                })
-                                        },
-                                    )),
-                            ),
+                        icon_action_trigger("code-modal-close", false)
+                            .tooltip(tip("关闭 (Esc)"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.close_overlay(window, cx);
+                            }))
+                            .child(icon(IconName::X, 14.0)),
                     ),
             )
             .child(
                 div()
-                    .px_4()
-                    .py_3()
-                    .border_t_1()
-                    .border_color(c(BORDER_SUBTLE))
+                    .p_5()
                     .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap_2()
+                    .flex_col()
+                    .gap_4()
+                    .child(self.workspace_browser.clone()),
+            )
+            .child(
+                // Unified Vibrancy modal footer (identical to Add Project modal)
+                modal_footer()
+                    .h(px(52.0))
+                    .justify_between()
+                    .gap_3()
+                    .child(inline_error(self.overlay_error.clone()))
                     .child(
-                        action_button("code-ws-cancel")
-                            .label("取消")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.close_overlay(window, cx);
-                            })),
-                    )
-                    .child(
-                        action_button("code-ws-confirm")
-                            .primary()
-                            .label("打开工作空间")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.confirm_add_workspace(window, cx);
-                            })),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                compact_button("code-ws-cancel")
+                                    .h(px(30.0))
+                                    .px_4()
+                                    .label("取消")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_overlay(window, cx);
+                                    })),
+                            )
+                            .child(
+                                primary_button("code-ws-confirm")
+                                    .h(px(30.0))
+                                    .px_4()
+                                    .label("打开工作空间")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.confirm_add_workspace(window, cx);
+                                    })),
+                            ),
                     ),
             )
     }

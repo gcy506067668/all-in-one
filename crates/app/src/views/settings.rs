@@ -1,13 +1,19 @@
 mod agent;
 mod appearance;
 mod cli_picker;
+mod extensions;
+
+pub use extensions::ExtensionsEditorState;
 
 use aio_agent::AgentKind;
 use aio_platform::ExecutionEnv;
+use aio_workbench::{AgentProxyPolicy, ProxyMode};
 use gpui::{
-    Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px,
+    AppContext as _, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div,
+    prelude::FluentBuilder as _, px,
 };
+use gpui_component::input::{InputEvent, InputState};
 
 use super::workspace_sidebar::SidebarLayout;
 use crate::app_view::{AioApp, DomainTab, SettingsSection};
@@ -29,10 +35,50 @@ pub struct AgentEditor {
     mode: Option<String>,
     effort: Option<String>,
     feedback: Option<Result<(), String>>,
+    pub(super) agent_proxy_policy: AgentProxyPolicy,
+    pub(super) agent_proxy_url_input: Entity<InputState>,
+    pub(super) global_proxy_mode: ProxyMode,
+    pub(super) global_proxy_url_input: Entity<InputState>,
+    pub(super) global_proxy_wsl_url_input: Entity<InputState>,
+    pub(super) global_proxy_no_proxy_input: Entity<InputState>,
+    pub(super) proxy_feedback: Option<Result<(), String>>,
+    pub(super) proxy_detecting: bool,
+    pub(super) proxy_detect_seq: u64,
+    _proxy_input_subs: Vec<Subscription>,
 }
 
 impl AgentEditor {
-    pub fn new(kind: AgentKind, _window: &mut Window, _cx: &mut Context<AioApp>) -> Self {
+    pub fn new(kind: AgentKind, window: &mut Window, cx: &mut Context<AioApp>) -> Self {
+        let agent_proxy_url_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("http://127.0.0.1:7897"));
+        let global_proxy_url_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("http://127.0.0.1:7897"));
+        let global_proxy_wsl_url_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("留空则共用上方地址"));
+        let global_proxy_no_proxy_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("可选，如 .corp.local"));
+        let mut subs = Vec::with_capacity(4);
+        subs.push(cx.subscribe(
+            &agent_proxy_url_input,
+            |this, _, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.editor.feedback = None;
+                    cx.notify();
+                }
+            },
+        ));
+        for input in [
+            &global_proxy_url_input,
+            &global_proxy_wsl_url_input,
+            &global_proxy_no_proxy_input,
+        ] {
+            subs.push(cx.subscribe(input, |this, _, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.editor.proxy_feedback = None;
+                    cx.notify();
+                }
+            }));
+        }
         Self {
             kind,
             env: ExecutionEnv::Local,
@@ -44,6 +90,16 @@ impl AgentEditor {
             mode: None,
             effort: None,
             feedback: None,
+            agent_proxy_policy: AgentProxyPolicy::Inherit,
+            agent_proxy_url_input,
+            global_proxy_mode: ProxyMode::System,
+            global_proxy_url_input,
+            global_proxy_wsl_url_input,
+            global_proxy_no_proxy_input,
+            proxy_feedback: None,
+            proxy_detecting: false,
+            proxy_detect_seq: 0,
+            _proxy_input_subs: subs,
         }
     }
 
@@ -65,12 +121,8 @@ impl AgentEditor {
 impl AioApp {
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_modal(cx);
-        self.close_machine_load_popover(cx);
-        if self.domain == DomainTab::Ssh {
-            self.hosts.update(cx, |view, _| view.on_leave_domain());
-        }
         self.settings_section = SettingsSection::Agent;
-        self.domain = DomainTab::Settings;
+        self.transition_domain_to(DomainTab::Settings, cx);
         let (kind, _) = self.current_scope();
         let env = self.current_project_env();
         self.editor.env = env.clone();
@@ -78,6 +130,8 @@ impl AioApp {
             self.service
                 .refresh_agent_for_env(enabled, env.clone(), false);
         }
+        let settings = self.service.agent_settings();
+        self.sync_global_proxy_editor(&settings.proxy, &env, window, cx);
         self.edit_agent(kind, window, cx);
     }
 
@@ -124,6 +178,8 @@ impl AioApp {
                         this.shortcuts_search_input.update(cx, |st, cx| {
                             st.focus(window, cx);
                         });
+                    } else if section == SettingsSection::Extensions {
+                        this.open_extensions_settings(cx);
                     }
                     cx.notify();
                 }))
@@ -174,6 +230,12 @@ impl AioApp {
                         SettingsSection::Agent,
                     ))
                     .child(nav_item(
+                        "settings-nav-extensions",
+                        IconName::Sparkles,
+                        "MCP 与 Skills",
+                        SettingsSection::Extensions,
+                    ))
+                    .child(nav_item(
                         "settings-nav-remote",
                         IconName::MessagesSquare,
                         "远程控制",
@@ -222,6 +284,7 @@ impl AioApp {
         };
         let page = match self.settings_section {
             SettingsSection::Agent => self.render_agent_settings_page(cx),
+            SettingsSection::Extensions => self.render_extensions_settings_page(cx),
             SettingsSection::Remote => self.render_remote_settings_page(cx),
             SettingsSection::Terminal => self.terminal_options(cx),
             SettingsSection::Appearance => self.render_appearance_settings_page(cx),

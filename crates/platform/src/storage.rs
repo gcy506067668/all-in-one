@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, params};
 
-const SCHEMA_VERSION: i32 = 5;
+const SCHEMA_VERSION: i32 = 8;
 
 /// Single-writer SQLite wrapper (WAL mode) shared across workspace crates.
 /// Each domain owns its tables; cross-domain access flows through public APIs.
@@ -217,6 +217,223 @@ fn configure_and_migrate(conn: &Connection) -> Result<()> {
         migrate_v4_to_v5(conn)?;
     }
 
+    if current < 6 {
+        migrate_v5_to_v6(conn)?;
+    }
+
+    if current < 7 {
+        migrate_v6_to_v7(conn)?;
+    }
+
+    if current < 8 {
+        migrate_v7_to_v8(conn)?;
+    }
+
+    let final_version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    anyhow::ensure!(
+        final_version == SCHEMA_VERSION,
+        "unexpected SQLite schema version {final_version}, expected {SCHEMA_VERSION}"
+    );
+    Ok(())
+}
+
+/// v8 migration:
+/// Introduces the `token_usage_daily` append-only daily ledger keyed by `(local_date, agent_kind)`
+/// so cross-day long sessions, session deletions, and mid-session Agent switches never distort
+/// historical 7-day / 51-week token activity charts. Performs a one-time lossless backfill from
+/// existing `sessions` rows when the table is newly created.
+fn migrate_v7_to_v8(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS token_usage_daily (
+            local_date TEXT NOT NULL CHECK (length(local_date) = 10),
+            agent_kind TEXT NOT NULL CHECK (length(trim(agent_kind)) > 0),
+            input_tokens INTEGER NOT NULL DEFAULT 0 CHECK (input_tokens >= 0),
+            output_tokens INTEGER NOT NULL DEFAULT 0 CHECK (output_tokens >= 0),
+            thought_tokens INTEGER NOT NULL DEFAULT 0 CHECK (thought_tokens >= 0),
+            cached_tokens INTEGER NOT NULL DEFAULT 0 CHECK (cached_tokens >= 0),
+            turns INTEGER NOT NULL DEFAULT 0 CHECK (turns >= 0),
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (local_date, agent_kind)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_token_usage_daily_agent_date
+            ON token_usage_daily(agent_kind, local_date DESC);
+        ",
+    )?;
+
+    let already_populated: i64 =
+        tx.query_row("SELECT COUNT(*) FROM token_usage_daily", [], |r| r.get(0))?;
+    let has_full_sessions: bool = {
+        let mut stmt = tx.prepare("PRAGMA table_info(sessions)")?;
+        let found = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .flatten()
+            .any(|c| c == "total_input_tokens");
+        drop(stmt);
+        found
+    };
+
+    if already_populated == 0 && has_full_sessions {
+        struct BackfillRow {
+            agent_kind: String,
+            updated_at: String,
+            created_at: String,
+            input_tokens: i64,
+            output_tokens: i64,
+            thought_tokens: i64,
+            cached_tokens: i64,
+        }
+        let mut rows_to_backfill: Vec<BackfillRow> = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT agent_kind, updated_at, created_at,
+                        total_input_tokens, total_output_tokens,
+                        total_thought_tokens, total_cached_tokens
+                 FROM sessions
+                 WHERE total_input_tokens > 0
+                    OR total_output_tokens > 0
+                    OR total_thought_tokens > 0
+                    OR total_cached_tokens > 0",
+            )?;
+            let mapped = stmt.query_map([], |row| {
+                Ok(BackfillRow {
+                    agent_kind: row.get(0)?,
+                    updated_at: row.get(1)?,
+                    created_at: row.get(2)?,
+                    input_tokens: row.get::<_, i64>(3)?.max(0),
+                    output_tokens: row.get::<_, i64>(4)?.max(0),
+                    thought_tokens: row.get::<_, i64>(5)?.max(0),
+                    cached_tokens: row.get::<_, i64>(6)?.max(0),
+                })
+            })?;
+            for item in mapped.flatten() {
+                rows_to_backfill.push(item);
+            }
+        }
+
+        let now = chrono::Utc::now().to_rfc3339();
+        let mut upsert = tx.prepare(
+            "INSERT INTO token_usage_daily (
+                local_date, agent_kind, input_tokens, output_tokens, thought_tokens,
+                cached_tokens, turns, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)
+             ON CONFLICT(local_date, agent_kind) DO UPDATE SET
+                input_tokens = CASE
+                    WHEN input_tokens > 9223372036854775807 - excluded.input_tokens
+                    THEN 9223372036854775807
+                    ELSE input_tokens + excluded.input_tokens
+                END,
+                output_tokens = CASE
+                    WHEN output_tokens > 9223372036854775807 - excluded.output_tokens
+                    THEN 9223372036854775807
+                    ELSE output_tokens + excluded.output_tokens
+                END,
+                thought_tokens = CASE
+                    WHEN thought_tokens > 9223372036854775807 - excluded.thought_tokens
+                    THEN 9223372036854775807
+                    ELSE thought_tokens + excluded.thought_tokens
+                END,
+                cached_tokens = CASE
+                    WHEN cached_tokens > 9223372036854775807 - excluded.cached_tokens
+                    THEN 9223372036854775807
+                    ELSE cached_tokens + excluded.cached_tokens
+                END,
+                turns = turns + excluded.turns,
+                updated_at = excluded.updated_at",
+        )?;
+        for row in rows_to_backfill {
+            let kind = row.agent_kind.trim();
+            if kind.is_empty() {
+                continue;
+            }
+            let local_date = chrono::DateTime::parse_from_rfc3339(&row.updated_at)
+                .or_else(|_| chrono::DateTime::parse_from_rfc3339(&row.created_at))
+                .ok()
+                .map(|dt| {
+                    dt.with_timezone(&chrono::Local)
+                        .format("%Y-%m-%d")
+                        .to_string()
+                })
+                .filter(|s| s.len() == 10);
+            let Some(date_str) = local_date else {
+                continue;
+            };
+            upsert.execute(params![
+                date_str,
+                kind,
+                row.input_tokens,
+                row.output_tokens,
+                row.thought_tokens,
+                row.cached_tokens,
+                now
+            ])?;
+        }
+    }
+
+    tx.pragma_update(None, "user_version", 8)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// v7 migration:
+/// Adds `pinned` flag to `projects` so pinned workspaces stay at the top of project lists.
+fn migrate_v6_to_v7(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    let has_pinned = {
+        let mut stmt = tx.prepare("PRAGMA table_info(projects)")?;
+        let found = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .flatten()
+            .any(|c| c == "pinned");
+        drop(stmt);
+        found
+    };
+    if !has_pinned {
+        tx.execute(
+            "ALTER TABLE projects ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    tx.pragma_update(None, "user_version", 7)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// v6 migration:
+/// Introduces the `todo_items` backlog table backing the To-Do pool drawer and
+/// per-session `aio_todo_*` MCP tools. Foreign keys use `ON DELETE SET NULL` so
+/// deleting a project or session preserves the user's backlog items.
+fn migrate_v5_to_v6(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS todo_items (
+            id TEXT PRIMARY KEY,
+            project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+            title TEXT NOT NULL,
+            detail TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'backlog'
+                CHECK (status IN ('backlog', 'in_progress', 'done', 'archived')),
+            priority TEXT NOT NULL DEFAULT 'medium'
+                CHECK (priority IN ('low', 'medium', 'high')),
+            tags_json TEXT NOT NULL DEFAULT '[]',
+            source_session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+            linked_session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+            related_files_json TEXT NOT NULL DEFAULT '[]',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_todo_items_project_status
+            ON todo_items(project_id, status, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_todo_items_updated
+            ON todo_items(updated_at DESC);
+        ",
+    )?;
+    tx.pragma_update(None, "user_version", 6)?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -321,7 +538,7 @@ fn migrate_v4_to_v5(conn: &Connection) -> Result<()> {
             backfill_legacy_kv_tables(&tx)?;
         }
 
-        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        tx.pragma_update(None, "user_version", 5)?;
         tx.commit()?;
         Ok(())
     })();
@@ -507,7 +724,7 @@ mod tests {
         configure_and_migrate(&conn)?;
 
         let version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        assert_eq!(version, 5);
+        assert_eq!(version, SCHEMA_VERSION);
 
         // Existing session_events were NOT cascade-deleted during table rebuild!
         let event_count: i64 =
@@ -564,5 +781,139 @@ mod tests {
             db.get_kv("theme").expect("get updated"),
             Some("\"void\"".to_string())
         );
+    }
+
+    #[test]
+    fn v6_todo_items_enforces_closed_enums_and_preserves_items_on_session_delete() -> Result<()> {
+        let db = Database::open_in_memory()?;
+        db.with_conn(|conn| {
+            let ver: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            assert_eq!(ver, SCHEMA_VERSION);
+
+            conn.execute(
+                "INSERT INTO projects (id, name, root_path, env_json, created_at, updated_at)
+                 VALUES ('p1', 'demo', '/tmp/demo', '{\"kind\":\"local\"}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO todo_items (id, project_id, title, detail, status, priority, created_at, updated_at)
+                 VALUES ('t1', 'p1', 'Fix login retry', '', 'backlog', 'high', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [],
+            )?;
+            assert!(
+                conn.execute(
+                    "UPDATE todo_items SET status = 'invalid' WHERE id = 't1'",
+                    [],
+                )
+                .is_err()
+            );
+            assert!(
+                conn.execute(
+                    "UPDATE todo_items SET priority = 'urgent' WHERE id = 't1'",
+                    [],
+                )
+                .is_err()
+            );
+
+            // Deleting the parent project sets project_id to NULL rather than deleting the backlog item.
+            conn.execute("DELETE FROM projects WHERE id = 'p1'", [])?;
+            let proj: Option<String> = conn.query_row(
+                "SELECT project_id FROM todo_items WHERE id = 't1'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(proj, None);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn v7_projects_adds_pinned_column_with_false_default() -> Result<()> {
+        let db = Database::open_in_memory()?;
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO projects (id, name, root_path, env_json, created_at, updated_at)
+                 VALUES ('p1', 'demo', '/tmp/demo', '{\"kind\":\"local\"}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [],
+            )?;
+            let pinned: i64 =
+                conn.query_row("SELECT pinned FROM projects WHERE id = 'p1'", [], |r| r.get(0))?;
+            assert_eq!(pinned, 0);
+            conn.execute("UPDATE projects SET pinned = 1 WHERE id = 'p1'", [])?;
+            let pinned_after: i64 =
+                conn.query_row("SELECT pinned FROM projects WHERE id = 'p1'", [], |r| r.get(0))?;
+            assert_eq!(pinned_after, 1);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn migrate_v5_to_v6_stamps_exact_version_6_not_latest() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "CREATE TABLE projects (id TEXT PRIMARY KEY);
+             CREATE TABLE sessions (id TEXT PRIMARY KEY);
+             PRAGMA user_version = 5;",
+        )?;
+        migrate_v5_to_v6(&conn)?;
+        let ver: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        assert_eq!(ver, 6);
+        Ok(())
+    }
+
+    #[test]
+    fn v8_token_usage_daily_backfills_and_survives_session_deletion() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        configure_and_migrate(&conn)?;
+        // Reset to v7 without the v8 table to verify upgrade + one-time backfill.
+        conn.execute_batch(
+            "DROP TABLE token_usage_daily;
+             PRAGMA user_version = 7;
+             INSERT INTO projects (id, name, root_path, env_json, created_at, updated_at)
+                 VALUES ('p1', 'demo', '/tmp/demo', '{\"kind\":\"local\"}', '2026-12-20T00:00:00Z', '2026-12-20T00:00:00Z');
+             INSERT INTO sessions (
+                 id, project_id, title, cwd, status,
+                 total_input_tokens, total_output_tokens, total_thought_tokens, total_cached_tokens,
+                 created_at, updated_at, agent_kind
+             ) VALUES
+                 ('s1', 'p1', 'c1', '/tmp/demo', 'idle', 1000, 200, 50, 300, '2026-12-25T08:00:00+08:00', '2026-12-25T10:00:00+08:00', 'agy'),
+                 ('s2', 'p1', 'c2', '/tmp/demo', 'idle', 500, 100, 0, 0, '2026-12-25T11:00:00+08:00', '2026-12-25T12:00:00+08:00', 'agy'),
+                 ('s3', 'p1', 'c3', '/tmp/demo', 'idle', 800, 400, 0, 100, '2026-12-26T09:00:00+08:00', '2026-12-26T09:30:00+08:00', 'codex');",
+        )?;
+
+        configure_and_migrate(&conn)?;
+        // Idempotent second run must not double-count.
+        configure_and_migrate(&conn)?;
+
+        let ver: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        assert_eq!(ver, SCHEMA_VERSION);
+
+        let (in_t, out_t, th_t, turns): (i64, i64, i64, i64) = conn.query_row(
+            "SELECT SUM(input_tokens), SUM(output_tokens), SUM(thought_tokens), SUM(turns)
+             FROM token_usage_daily WHERE agent_kind = 'agy'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        assert_eq!((in_t, out_t, th_t, turns), (1500, 300, 50, 0));
+
+        // Deleting sessions must NOT erase daily token usage history.
+        conn.execute("DELETE FROM sessions", [])?;
+        let remaining: i64 = conn.query_row(
+            "SELECT SUM(input_tokens) FROM token_usage_daily",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(remaining, 2300);
+
+        // CHECK constraints reject negative token counts or empty agent_kind.
+        assert!(
+            conn.execute(
+                "INSERT INTO token_usage_daily (local_date, agent_kind, input_tokens, updated_at)
+                 VALUES ('2026-12-28', 'agy', -1, '2026-12-28T00:00:00Z')",
+                [],
+            )
+            .is_err()
+        );
+        Ok(())
     }
 }

@@ -21,12 +21,8 @@ impl AioApp {
     /// Jumps straight to「设置 → 远程控制」from the status bar or command palette.
     pub fn open_remote_settings(&mut self, cx: &mut Context<Self>) {
         self.close_modal(cx);
-        self.close_machine_load_popover(cx);
-        if self.domain == DomainTab::Ssh {
-            self.hosts.update(cx, |view, _| view.on_leave_domain());
-        }
         self.settings_section = SettingsSection::Remote;
-        self.domain = DomainTab::Settings;
+        self.transition_domain_to(DomainTab::Settings, cx);
         cx.notify();
     }
 

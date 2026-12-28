@@ -26,6 +26,9 @@ impl AgentProvider for Codex {
     fn full_access_mode(&self) -> Option<&'static str> {
         Some(commands::FULL_ACCESS)
     }
+    fn supports_live_steer(&self) -> bool {
+        true
+    }
     fn commands(&self) -> &'static [AgentCommand] {
         use AgentCommand::*;
         &[
@@ -79,10 +82,11 @@ impl AgentProvider for Codex {
 
     async fn list_sessions(&self, target: Target<'_>) -> Result<Vec<NativeSessionSummary>> {
         let (rpc, _) = Rpc::open(&target).await?;
-        let threads = rpc
+        let threads_res = rpc
             .pages("thread/list", json!({"cwd":target.cwd,"archived":false}))
-            .await?;
+            .await;
         rpc.shutdown().await;
+        let threads = threads_res?;
         threads
             .into_iter()
             .map(|thread| {
@@ -110,6 +114,29 @@ impl AgentProvider for Codex {
                 })
             })
             .collect()
+    }
+
+    async fn delete_session(&self, target: Target<'_>, session_id: &str) -> Result<()> {
+        let id = session_id.trim();
+        ensure!(!id.is_empty(), "Codex 原生线程 ID 不能为空");
+        let (rpc, _) = Rpc::open(&target).await?;
+        let res = rpc.call("thread/delete", json!({ "threadId": id })).await;
+        rpc.shutdown().await;
+        match res {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                let lower = err.to_string().to_ascii_lowercase();
+                if lower.contains("not found")
+                    || lower.contains("does not exist")
+                    || lower.contains("no such")
+                    || lower.contains("no rollout")
+                {
+                    Ok(())
+                } else {
+                    Err(err)
+                }
+            }
+        }
     }
 
     async fn connect(&self, target: Target<'_>) -> Result<Connection> {
@@ -178,21 +205,11 @@ impl AgentClient for Client {
             ensure!(id == expected, "Codex 返回了不同的线程");
             self.replay(id, &request).await?;
         }
-        self.rpc.stream.lock().unwrap().thread = Some(id.to_owned());
+        self.rpc.stream.lock().unwrap().set_thread(id.to_owned());
         let mut options = commands::SessionOptions::from_start(&request);
         if let Ok(models) = self.rpc.pages("model/list", json!({})).await {
             options.read_models(&models);
-            options.config.available_models = models
-                .iter()
-                .filter_map(|m| {
-                    let value = m["model"].as_str()?;
-                    Some(SelectOption {
-                        value: value.into(),
-                        name: m["displayName"].as_str().unwrap_or(value).into(),
-                        description: m["description"].as_str().map(str::to_owned),
-                    })
-                })
-                .collect();
+            options.config.available_models = discovery::parse_model_options(&models);
         }
         let config = options.config.clone();
         *self.config.lock().unwrap() = options;
@@ -264,10 +281,61 @@ impl AgentClient for Client {
             blocks.push(json!({"type":"image","url":format!("data:{};base64,{}",image.mime_type,image.base64_data)}));
         }
         ensure!(!blocks.is_empty(), "消息不能为空");
+
+        // If a turn is in the brief startup window before `turn/start` returns its turn ID,
+        // wait momentarily so an immediate steer targets `turn/steer` instead of racing a
+        // duplicate `turn/start`.
+        let mut active_turn = {
+            let stream = self.rpc.stream.lock().unwrap();
+            stream.active_turn()
+        };
+        if active_turn.is_none() && self.rpc.stream.lock().unwrap().is_starting() {
+            for _ in 0..25 {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                let stream = self.rpc.stream.lock().unwrap();
+                active_turn = stream.active_turn();
+                if active_turn.is_some() || !stream.is_starting() {
+                    break;
+                }
+            }
+        }
+
+        // Codex App Server v2 natively supports mid-turn steering via `turn/steer` with an
+        // `expectedTurnId` precondition. If the active turn finishes while the steer RPC is in
+        // flight, fall back cleanly to `turn/start`.
+        if let Some(expected_turn_id) = active_turn {
+            let steer_params = json!({
+                "threadId": id,
+                "expectedTurnId": expected_turn_id,
+                "input": blocks.clone(),
+            });
+            match self.rpc.call("turn/steer", steer_params).await {
+                Ok(_) => return Ok(()),
+                Err(err) => {
+                    if self.rpc.stream.lock().unwrap().active_turn().is_some() {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+
         let mut params = json!({"threadId":id, "input":blocks});
         self.config.lock().unwrap().apply_turn(&mut params);
-        self.rpc.stream.lock().unwrap().starting = true;
-        self.rpc.call("turn/start", params).await?;
+        self.rpc.stream.lock().unwrap().begin_turn();
+        let res = match self.rpc.call("turn/start", params).await {
+            Ok(res) => res,
+            Err(err) => {
+                self.rpc.stream.lock().unwrap().abort_turn_start();
+                return Err(err);
+            }
+        };
+        if let Some(turn_id) = res["turn"]["id"].as_str() {
+            self.rpc
+                .stream
+                .lock()
+                .unwrap()
+                .record_started_turn_if_missing(turn_id);
+        }
         Ok(())
     }
     async fn set_archived(&self, session_id: &str, archived: bool) -> Result<()> {
@@ -357,5 +425,28 @@ impl AgentClient for Client {
     }
     async fn shutdown(&self) {
         self.rpc.shutdown().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::Stream;
+
+    #[test]
+    fn codex_reports_live_steer_support_and_tracks_active_turn_id() {
+        assert!(Codex.supports_live_steer());
+
+        let mut stream = Stream::default();
+        assert_eq!(stream.active_turn(), None);
+        assert!(!stream.is_starting());
+
+        stream.begin_turn();
+        stream.record_started_turn_if_missing("turn_001");
+        assert_eq!(stream.active_turn().as_deref(), Some("turn_001"));
+
+        // Subsequent calls do not overwrite an already-recorded turn id.
+        stream.record_started_turn_if_missing("turn_002");
+        assert_eq!(stream.active_turn().as_deref(), Some("turn_001"));
     }
 }

@@ -228,6 +228,7 @@ pub(crate) struct TimelineBlockContext<'a> {
     pub slot: TimelineSlot,
     pub block_ix: usize,
     pub session_id: &'a str,
+    pub is_wiki_session: bool,
     pub timeline_revision: u64,
     pub cwd: &'a str,
     pub env: &'a aio_platform::ExecutionEnv,
@@ -381,24 +382,79 @@ impl AioApp {
                 image_paths,
                 vault_refs,
                 ..
-            } => div()
-                .w_full()
-                .flex()
-                .justify_end()
-                .child(
-                    div()
-                        .min_w_0()
-                        .max_w(gpui::rems(42.0))
-                        .px_4()
-                        .py_2p5()
-                        .rounded(px(crate::theme::RADIUS_LG))
-                        .bg(c(crate::theme::BG_CHAT_USER))
-                        .border_1()
-                        .border_color(c(BORDER_SUBTLE))
-                        .shadow(crate::ui::tactile_shadow())
-                        .flex()
-                        .flex_col()
-                        .gap_2()
+            } => {
+                let is_selecting = self.is_timeline_selecting(session_id) && !text.trim().is_empty();
+                let is_selected = is_selecting && self.timeline_selected_indices.contains(&idx);
+                let toggle_sid = session_id.to_owned();
+                div()
+                    .w_full()
+                    .flex()
+                    .items_start()
+                    .when(is_selecting, |row| {
+                        row.justify_between().gap_3().child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "{}-user-chk-{idx}",
+                                    slot.id_prefix()
+                                )))
+                                .mt(px(10.0))
+                                .size(px(16.0))
+                                .flex_shrink_0()
+                                .rounded(px(4.0))
+                                .border_1()
+                                .border_color(c(if is_selected {
+                                    ACCENT_BLUE
+                                } else {
+                                    BORDER_STRONG
+                                }))
+                                .bg(c(if is_selected {
+                                    ACCENT_BLUE
+                                } else {
+                                    crate::theme::BG_INPUT
+                                }))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .tooltip(tip(if is_selected {
+                                    "取消选中此条提问"
+                                } else {
+                                    "勾选此条提问"
+                                }))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_timeline_message_selected(&toggle_sid, idx, cx);
+                                }))
+                                .when(is_selected, |d| {
+                                    d.child(
+                                        icon(IconName::Check, 11.0)
+                                            .text_color(c(crate::theme::CTA_FG)),
+                                    )
+                                }),
+                        )
+                    })
+                    .when(!is_selecting, |row| row.justify_end())
+                    .child(
+                        div()
+                            .min_w_0()
+                            .max_w(gpui::rems(42.0))
+                            .px_4()
+                            .py_2p5()
+                            .rounded(px(crate::theme::RADIUS_LG))
+                            .bg(c(if is_selected {
+                                crate::theme::ACCENT_BLUE_BG
+                            } else {
+                                crate::theme::BG_CHAT_USER
+                            }))
+                            .border_1()
+                            .border_color(c(if is_selected {
+                                ACCENT_BLUE
+                            } else {
+                                BORDER_SUBTLE
+                            }))
+                            .shadow(crate::ui::tactile_shadow())
+                            .flex()
+                            .flex_col()
+                            .gap_2()
                         .when(!vault_refs.is_empty(), |d| {
                             d.child(
                                 div()
@@ -406,24 +462,49 @@ impl AioApp {
                                     .flex_wrap()
                                     .items_center()
                                     .gap_1p5()
-                                    .children(vault_refs.iter().map(|badge| {
+                                    .children(vault_refs.iter().enumerate().map(|(bi, badge)| {
+                                        let badge_raw = badge.clone();
+                                        let (badge_kind, rest) =
+                                            super::mentions::parse_context_badge(badge);
+                                        let vis = badge_kind.visual();
+                                        let is_previewable = badge_kind.is_previewable();
+                                        let (badge_icon, fg, bg, border, label) = (
+                                            vis.icon,
+                                            vis.fg,
+                                            vis.bg,
+                                            vis.border,
+                                            format!("{}{rest}", badge_kind.display_prefix()),
+                                        );
                                         div()
+                                            .id(SharedString::from(format!(
+                                                "{}-user-badge-{idx}-{bi}",
+                                                rctx.slot.id_prefix()
+                                            )))
                                             .px_2()
                                             .py(px(2.0))
                                             .rounded_md()
-                                            .bg(c(crate::theme::ACCENT_AMBER_BG))
+                                            .bg(c(bg))
                                             .border_1()
-                                            .border_color(c(crate::theme::ACCENT_AMBER_BORDER))
+                                            .border_color(c(border))
                                             .flex()
                                             .items_center()
                                             .gap_1()
                                             .text_size(crate::theme::text_caption())
-                                            .text_color(c(ACCENT_AMBER))
-                                            .child(
-                                                icon(IconName::Lock, 12.0)
-                                                    .text_color(c(ACCENT_AMBER)),
-                                            )
-                                            .child(format!("已引用凭证 · {badge}"))
+                                            .text_color(c(fg))
+                                            .when(is_previewable, |pill| {
+                                                pill.cursor_pointer()
+                                                    .hover(move |s| s.border_color(c(fg)))
+                                                    .tooltip(tip("点击预览详情"))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.preview_sent_context_badge(
+                                                                &badge_raw, cx,
+                                                            );
+                                                        },
+                                                    ))
+                                            })
+                                            .child(icon(badge_icon, 12.0).text_color(c(fg)))
+                                            .child(label)
                                     })),
                             )
                         })
@@ -494,7 +575,8 @@ impl AioApp {
                             )
                         }),
                 )
-                .into_any_element(),
+                .into_any_element()
+            }
 
             TimelineItem::Thought { id, text } => {
                 let key = format!("{idx}-{id}");

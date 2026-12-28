@@ -53,7 +53,17 @@ pub async fn probe_cli_health(env: &ExecutionEnv) -> CliHealth {
 /// Fetches account quota via `agy usage --json`. Note: this takes ~5-10s because it queries
 /// upstream limits, so callers must invoke it asynchronously in the background.
 pub async fn fetch_quota(env: &ExecutionEnv, agy_bin: &str) -> Result<QuotaSnapshot> {
-    let out = env.exec(agy_bin, &["usage", "--json"], None).await?;
+    fetch_quota_with_env(env, agy_bin, &aio_platform::EnvOverlay::default()).await
+}
+
+pub async fn fetch_quota_with_env(
+    env: &ExecutionEnv,
+    agy_bin: &str,
+    env_overlay: &aio_platform::EnvOverlay,
+) -> Result<QuotaSnapshot> {
+    let out = env
+        .exec_with_env(agy_bin, &["usage", "--json"], None, env_overlay)
+        .await?;
     if !out.success() {
         bail!(
             "agy usage --json failed (code {:?}): {}",

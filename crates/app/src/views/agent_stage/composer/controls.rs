@@ -12,8 +12,9 @@ use gpui_component::{Disableable as _, Sizable as _};
 
 use crate::app_view::AioApp;
 use crate::theme::{
-    ACCENT_AMBER, ACCENT_BLUE, ACCENT_GREEN, ACCENT_PURPLE, BG_ACTIVE, BG_CARD, BG_HOVER,
-    BORDER_STRONG, IconName, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, c, icon,
+    ACCENT_AMBER, ACCENT_BLUE, ACCENT_GREEN, ACCENT_PURPLE, BG_ACTIVE, BG_CANVAS, BG_CARD,
+    BG_HOVER, BORDER_STRONG, CTA_BG, CTA_FG, IconName, RADIUS_MD, TEXT_MUTED, TEXT_PRIMARY,
+    TEXT_SECONDARY, c, icon,
 };
 use crate::ui::{
     card_shadow, menu_divider, menu_hint, menu_item_row, menu_label, menu_panel,
@@ -578,4 +579,192 @@ pub(super) fn render_agent_switcher_popover(
         weak_agent,
         move |app, kind, window, cx| app.switch_agent_for(slot, kind, window, cx),
     )
+}
+
+/// Codex-Desktop-style compact split primary submit button shown while a turn is running
+/// and the user has typed a follow-up draft. Left half executes the user's preferred busy
+/// delivery (`QueueIfBusy` or `SteerImmediate`); right `▾` chevron opens a minimal 2-action
+/// menu (`加入待发送队列` / `立即插话`) plus a one-click default-behavior switch.
+pub(super) fn render_busy_split_submit_button(
+    slot: TimelineSlot,
+    default_delivery: aio_workbench::PromptDelivery,
+    supports_live_steer: bool,
+    compact: bool,
+    weak_app: WeakEntity<AioApp>,
+    cx: &mut Context<AioApp>,
+) -> impl IntoElement + use<> {
+    use aio_workbench::PromptDelivery;
+
+    let prefix = slot.id_prefix();
+    let btn_h = px(if compact { 28.0 } else { 30.0 });
+    let effective_default = if supports_live_steer {
+        default_delivery
+    } else {
+        PromptDelivery::QueueIfBusy
+    };
+    let (main_icon, main_tooltip) = match effective_default {
+        PromptDelivery::QueueIfBusy => (
+            IconName::ArrowUp,
+            "加入待发送队列，当前轮次完成后自动发送 (Enter)",
+        ),
+        PromptDelivery::SteerImmediate => (
+            IconName::Zap,
+            "立即插话到当前执行轮次 (Enter)",
+        ),
+    };
+
+    if !supports_live_steer {
+        return Button::new(SharedString::from(format!("{prefix}-busy-queue-only-btn")))
+            .primary()
+            .small()
+            .h(btn_h)
+            .w(px(if compact { 28.0 } else { 32.0 }))
+            .px_0()
+            .rounded(px(RADIUS_MD))
+            .tooltip(main_tooltip)
+            .icon(main_icon)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.submit_prompt_for(slot, PromptDelivery::QueueIfBusy, window, cx);
+            }))
+            .into_any_element();
+    }
+
+    let queue_hint = if default_delivery == PromptDelivery::QueueIfBusy {
+        "Enter"
+    } else {
+        "Alt+M"
+    };
+    let steer_hint = if default_delivery == PromptDelivery::SteerImmediate {
+        "Enter"
+    } else {
+        "Alt+M"
+    };
+
+    let main_btn = Button::new(SharedString::from(format!("{prefix}-busy-submit-main-btn")))
+        .primary()
+        .small()
+        .h(btn_h)
+        .w(px(if compact { 28.0 } else { 32.0 }))
+        .px_0()
+        .rounded_none()
+        .rounded_l(px(RADIUS_MD))
+        .tooltip(main_tooltip)
+        .icon(main_icon)
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.submit_prompt_for(slot, effective_default, window, cx);
+        }));
+
+    let dropdown = Popover::new(SharedString::from(format!(
+        "{prefix}-busy-delivery-popover"
+    )))
+    .anchor(Anchor::BottomRight)
+    .appearance(false)
+    .trigger(
+        Button::new(SharedString::from(format!(
+            "{prefix}-busy-delivery-trigger"
+        )))
+        .primary()
+        .small()
+        .h(btn_h)
+        .w(px(if compact { 20.0 } else { 22.0 }))
+        .px_0()
+        .rounded_none()
+        .rounded_r(px(RADIUS_MD))
+        .tooltip("选择运行中发送方式（排队 / 插话）")
+        .child(icon(IconName::ChevronDown, 11.5).text_color(c(CTA_FG))),
+    )
+    .content(move |_, _, cx| {
+        let pop = cx.entity();
+        let pop_q = pop.clone();
+        let app_q = weak_app.clone();
+        let pop_s = pop.clone();
+        let app_s = weak_app.clone();
+        let pop_def = pop;
+        let app_def = weak_app.clone();
+        let next_default = default_delivery.opposite();
+
+        menu_panel()
+            .w(px(236.0))
+            .child(
+                menu_item_row(
+                    SharedString::from(format!("{prefix}-busy-opt-queue")),
+                    default_delivery == PromptDelivery::QueueIfBusy,
+                )
+                .on_click(move |_, window, cx| {
+                    pop_q.update(cx, |st, cx| st.dismiss(window, cx));
+                    let _ = app_q.update(cx, |a, cx| {
+                        a.submit_prompt_for(slot, PromptDelivery::QueueIfBusy, window, cx);
+                    });
+                })
+                .child(menu_label(
+                    IconName::ArrowUp,
+                    TEXT_SECONDARY,
+                    PromptDelivery::QueueIfBusy.menu_label_zh(),
+                ))
+                .child(menu_hint(queue_hint)),
+            )
+            .child(
+                menu_item_row(
+                    SharedString::from(format!("{prefix}-busy-opt-steer")),
+                    default_delivery == PromptDelivery::SteerImmediate,
+                )
+                .on_click(move |_, window, cx| {
+                    pop_s.update(cx, |st, cx| st.dismiss(window, cx));
+                    let _ = app_s.update(cx, |a, cx| {
+                        a.submit_prompt_for(slot, PromptDelivery::SteerImmediate, window, cx);
+                    });
+                })
+                .child(menu_label(
+                    IconName::Zap,
+                    ACCENT_BLUE,
+                    PromptDelivery::SteerImmediate.menu_label_zh(),
+                ))
+                .child(menu_hint(steer_hint)),
+            )
+            .child(menu_divider())
+            .child(
+                menu_item_row(
+                    SharedString::from(format!("{prefix}-busy-toggle-default")),
+                    false,
+                )
+                .on_click(move |_, window, cx| {
+                    pop_def.update(cx, |st, cx| st.dismiss(window, cx));
+                    let _ = app_def.update(cx, |a, cx| {
+                        a.set_busy_submit_delivery(next_default, cx);
+                    });
+                })
+                .child(
+                    div()
+                        .text_size(crate::theme::text_caption())
+                        .text_color(c(TEXT_MUTED))
+                        .child(format!(
+                            "默认按 Enter：{}",
+                            default_delivery.short_label_zh()
+                        )),
+                )
+                .child(
+                    div()
+                        .text_size(crate::theme::text_micro())
+                        .text_color(c(ACCENT_BLUE))
+                        .child(format!("改为{}", next_default.short_label_zh())),
+                ),
+            )
+    });
+
+    div()
+        .h(btn_h)
+        .rounded(px(RADIUS_MD))
+        .bg(c(CTA_BG))
+        .flex()
+        .items_center()
+        .child(main_btn)
+        .child(
+            div()
+                .w(px(1.0))
+                .h(px(14.0))
+                .bg(c(BG_CANVAS))
+                .opacity(0.22),
+        )
+        .child(dropdown)
+        .into_any_element()
 }

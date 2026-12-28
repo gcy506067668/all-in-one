@@ -19,12 +19,13 @@ use crate::theme::{
     ACCENT_AMBER, ACCENT_AMBER_BG, ACCENT_AMBER_BORDER, ACCENT_BLUE, ACCENT_BLUE_BG,
     ACCENT_BLUE_BORDER, ACCENT_BLUE_TEXT, ACCENT_GREEN, ACCENT_RED, BG_ACTIVE, BG_HOVER, BG_INPUT,
     BORDER_STRONG, BORDER_SUBTLE, IconName, RADIUS_MD, RADIUS_SM, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_SECONDARY, c, format_pct_int, format_tokens, icon, status_color, text_micro, tip,
+    TEXT_SECONDARY, c, format_pct_int, format_tokens, icon, status_color,
+    text_micro, tip,
 };
 use crate::ui::{control_inset_shadow, count_pill, toolbar_group_divider};
 use controls::{
     OptionPickerSpec, composer_card_shell, render_agent_switcher_popover,
-    render_config_option_popover, render_plus_actions_popover,
+    render_busy_split_submit_button, render_config_option_popover, render_plus_actions_popover,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,12 +97,16 @@ impl AioApp {
         let thought_label = option_label(&thought_options, &thought_raw, "原生强度");
 
         let input_entity = self.composer_input_for(slot);
-        let draft = input_entity.read(cx).value().to_string();
+        let has_text_draft = input_entity
+            .read(cx)
+            .text()
+            .chunks()
+            .any(|chunk| !chunk.trim().is_empty());
         let (is_wiki_domain, wiki_mode, wiki_raw_count) = match composer_ctx {
             ComposerContext::Standard => (false, None, 0),
             ComposerContext::Wiki { mode, raw_count } => (true, mode, raw_count),
         };
-        let has_draft = !draft.trim().is_empty()
+        let has_draft = has_text_draft
             || !self.pending_images_for(slot).is_empty()
             || !self.pending_code_refs_for(slot).is_empty()
             || !self.pending_vault_refs_for(slot).is_empty()
@@ -396,7 +401,7 @@ impl AioApp {
                                                     fallback_value_as_desc: false,
                                                     options: thought_options,
                                                 },
-                                                weak_app,
+                                                weak_app.clone(),
                                             )),
                                     ),
                             )
@@ -406,24 +411,15 @@ impl AioApp {
                                     .flex()
                                     .items_center()
                                     .gap_1()
-                                    .when(is_running && has_draft && supports_live_steer, |d| {
-                                        d.child(
-                                            Button::new(SharedString::from(format!(
-                                                "{prefix}-steer-prompt-btn"
-                                            )))
-                                            .primary()
-                                            .small()
-                                            .h(px(if compact { 28.0 } else { 30.0 }))
-                                            .px_2p5()
-                                            .rounded(px(crate::theme::RADIUS_MD))
-                                            .tooltip(
-                                                "立即插话到当前执行轮次 (Alt+M · Enter 加入队列)",
-                                            )
-                                            .label("插话")
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.submit_steer_prompt_for(slot, window, cx);
-                                            })),
-                                        )
+                                    .when(is_running && has_draft, |d| {
+                                        d.child(render_busy_split_submit_button(
+                                            slot,
+                                            self.busy_submit_delivery,
+                                            supports_live_steer,
+                                            compact,
+                                            weak_app.clone(),
+                                            cx,
+                                        ))
                                     })
                                     .child(if is_running {
                                         let btn_sz = if compact { 28.0 } else { 30.0 };

@@ -14,6 +14,8 @@ pub struct ProjectRecord {
     pub name: String,
     pub root_path: String,
     pub env: ExecutionEnv,
+    #[serde(default)]
+    pub pinned: bool,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -94,6 +96,29 @@ pub struct SessionRecord {
     pub updated_at: String,
 }
 
+/// Per-day incremental token ledger entry persisted in SQLite `token_usage_daily`.
+/// Decoupled from `sessions` so cross-day long sessions, session deletions, and mid-session
+/// Agent switches never retroactively move or erase historical daily token activity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DailyTokenUsageRecord {
+    /// Local calendar date in `YYYY-MM-DD` format.
+    pub local_date: String,
+    pub agent_kind: AgentKind,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub thought_tokens: u64,
+    pub cached_tokens: u64,
+    pub turns: u64,
+}
+
+impl DailyTokenUsageRecord {
+    pub fn total_tokens(&self) -> u64 {
+        self.input_tokens
+            .saturating_add(self.output_tokens)
+            .saturating_add(self.thought_tokens)
+    }
+}
+
 /// Application color theme preference persisted in `UiPrefs`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -155,6 +180,43 @@ pub struct UiPrefs {
     pub selected_session_id: Option<String>,
     #[serde(default)]
     pub onboarding_completed: bool,
+    #[serde(default)]
+    pub busy_submit_delivery: PromptDelivery,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptDelivery {
+    /// Send immediately when idle, queue behind an active turn (default to avoid accidental interrupts).
+    #[default]
+    QueueIfBusy,
+    /// Inject directly into a running turn when supported (`Alt+M` when Queue is default, or `Enter` when selected).
+    SteerImmediate,
+}
+
+impl PromptDelivery {
+    pub const ALL: [Self; 2] = [Self::QueueIfBusy, Self::SteerImmediate];
+
+    pub const fn opposite(self) -> Self {
+        match self {
+            Self::QueueIfBusy => Self::SteerImmediate,
+            Self::SteerImmediate => Self::QueueIfBusy,
+        }
+    }
+
+    pub const fn short_label_zh(self) -> &'static str {
+        match self {
+            Self::QueueIfBusy => "排队",
+            Self::SteerImmediate => "立即插话",
+        }
+    }
+
+    pub const fn menu_label_zh(self) -> &'static str {
+        match self {
+            Self::QueueIfBusy => "加入待发送队列",
+            Self::SteerImmediate => "立即插话",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -387,7 +449,17 @@ pub enum WorkbenchEvent {
         fallback: bool,
     },
     CliHealthUpdated,
+    DailyUsageUpdated,
     VaultChanged,
+    /// Emitted when an Agent submits curated Markdown to `raw/` via `aio_wiki_save_raw`
+    /// with `auto_cluster = true`, instructing the desktop app to trigger background
+    /// clustering in the dedicated `WIKI_PROJECT_ID` session.
+    WikiRawCaptured {
+        rel_path: String,
+        source_project_id: Option<String>,
+        source_session_id: Option<String>,
+    },
+    TodosChanged,
     RemoteStatusChanged,
 }
 
@@ -733,6 +805,29 @@ mod speed_tests {
         assert!(
             serde_json::from_str::<UiPrefs>(r#"{"terminal_dock_side":"left"}"#).is_err(),
             "unexpected dock side value must be rejected"
+        );
+    }
+
+    #[test]
+    fn busy_submit_delivery_defaults_to_queue_and_rejects_invalid_values() {
+        let prefs: UiPrefs = serde_json::from_str("{}").expect("empty prefs json");
+        assert_eq!(prefs.busy_submit_delivery, PromptDelivery::QueueIfBusy);
+        assert_eq!(
+            PromptDelivery::QueueIfBusy.opposite(),
+            PromptDelivery::SteerImmediate
+        );
+        assert_eq!(
+            PromptDelivery::SteerImmediate.opposite(),
+            PromptDelivery::QueueIfBusy
+        );
+
+        let steer: UiPrefs = serde_json::from_str(r#"{"busy_submit_delivery":"steer_immediate"}"#)
+            .expect("steer delivery");
+        assert_eq!(steer.busy_submit_delivery, PromptDelivery::SteerImmediate);
+
+        assert!(
+            serde_json::from_str::<UiPrefs>(r#"{"busy_submit_delivery":"drop"}"#).is_err(),
+            "unexpected busy_submit_delivery value must be rejected"
         );
     }
 }

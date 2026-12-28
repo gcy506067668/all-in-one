@@ -27,6 +27,7 @@ pub(super) struct CliPicker {
     filter: Entity<InputState>,
     directory: Option<String>,
     entries: Vec<ExecutableEntry>,
+    local_drives: Vec<String>,
     selected: Option<usize>,
     scroll: UniformListScrollHandle,
     error: Option<String>,
@@ -108,12 +109,31 @@ impl AioApp {
             filter,
             directory: None,
             entries: Vec::new(),
+            local_drives: Vec::new(),
             selected: None,
             scroll: UniformListScrollHandle::new(),
             error: None,
             loading: false,
             request: 0,
         });
+        if cfg!(windows) && !self.editor.env().is_wsl() {
+            let runtime = self.service.runtime().clone();
+            cx.spawn(async move |this, cx| {
+                let drives = runtime
+                    .spawn_blocking(aio_platform::env::list_windows_drives)
+                    .await
+                    .unwrap_or_default();
+                let _ = this.update(cx, |app, cx| {
+                    if let Some(picker) = app.editor.picker.as_mut()
+                        && picker.local_drives != drives
+                    {
+                        picker.local_drives = drives;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
         self.active_modal = Some(ActiveModal::CliPicker);
         self.browse_cli(directory, window, cx);
     }
@@ -378,7 +398,24 @@ impl AioApp {
                 "close-cli",
                 cx,
             ))
-            .child(
+            .child({
+                let weak_app = cx.entity().downgrade();
+                let drive_strip = (!env.is_wsl())
+                    .then(|| {
+                        crate::ui::windows_drive_strip(
+                            "cli-picker",
+                            &picker.local_drives,
+                            picker.directory.as_deref().unwrap_or(""),
+                            move |drive, window, cx| {
+                                if let Some(app) = weak_app.upgrade() {
+                                    app.update(cx, |this, cx| {
+                                        this.browse_cli(Some(drive), window, cx);
+                                    });
+                                }
+                            },
+                        )
+                    })
+                    .flatten();
                 div()
                     .flex()
                     .flex_col()
@@ -386,9 +423,10 @@ impl AioApp {
                     .py_3()
                     .gap_2p5()
                     .child(toolbar)
+                    .when_some(drive_strip, |col, strip| col.child(strip))
                     .child(form_input(&picker.filter, false))
-                    .child(list),
-            )
+                    .child(list)
+            })
             .child(
                 div()
                     .px_5()

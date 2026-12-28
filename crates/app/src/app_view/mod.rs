@@ -2,13 +2,15 @@ mod code_split;
 mod keystrokes;
 mod preview;
 mod prompt_dispatch;
+mod timeline_synthesis;
 mod types;
 mod wiki_bridge;
 
 pub use types::{
-    ActiveModal, AtMentionsMemo, CachedReplyMeta, CachedTimelineTextView, DomainTab, InspectorTab,
-    ModalError, ModalErrorField, NewSessionWorkdir, ReplyCacheKey, ResizeTarget, SettingsSection,
-    TimelineListSync, command_text, is_ui_meta_command, parse_preview_target,
+    ActiveModal, AtMentionsMemo, CachedReplyMeta, CachedTimelineTextView, ContextRefPreviewKind,
+    DomainTab, InspectorTab, ModalError, ModalErrorField, NewSessionWorkdir, ReplyCacheKey,
+    ResizeTarget, SettingsSection, TimelineListSync, command_text, is_ui_meta_command,
+    parse_preview_target,
 };
 pub(crate) use preview::resolve_attachment_host_path_for_env;
 pub(crate) use types::default_meta_commands;
@@ -17,13 +19,13 @@ use keystrokes::ComposerHistoryState;
 use types::PreviewHighlightProvider;
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aio_agent::{AgentKind, AgentReport, NativeSessionSummary};
 use aio_platform::ExecutionEnv;
-use aio_platform::worktree::{ChangedFile, RepoKind};
+use aio_platform::worktree::ChangedFile;
 use aio_workbench::{
     BOT_PROJECT_ID, PreviewContent, SessionStatus, SessionViewSnapshot, TerminalDockSide, UiPrefs,
     VaultEntry, WIKI_PROJECT_ID, WikiAiTaskKind, WorkbenchEvent, WorkbenchService,
@@ -108,12 +110,8 @@ impl ConversationSlotState {
                         this.submit_prompt(window, cx);
                     }
                     crate::views::agent_stage::TimelineSlot::Bot => {
-                        this.submit_prompt_for(
-                            slot,
-                            aio_workbench::PromptDelivery::QueueIfBusy,
-                            window,
-                            cx,
-                        );
+                        let delivery = this.effective_busy_delivery_for(slot);
+                        this.submit_prompt_for(slot, delivery, window, cx);
                     }
                 },
                 _ => {}
@@ -173,6 +171,20 @@ impl ConversationSlotState {
     }
 }
 
+/// Exclusive right-side split slot used to enforce the 2-column workspace invariant
+/// (main stage + at most ONE right-side pane/drawer at a time).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RightSplitSlot {
+    BotDock,
+    TodoDrawer,
+    Inspector,
+    TerminalRightDock,
+    CodeAiSplit,
+    CodeBuildPanel,
+    TerminalAiSplit,
+    WikiAiSplit,
+}
+
 pub struct AioApp {
     pub service: Arc<WorkbenchService>,
     pub domain: DomainTab,
@@ -198,7 +210,7 @@ pub struct AioApp {
 
     pub(crate) main_slot: ConversationSlotState,
     pub(crate) bot_slot: ConversationSlotState,
-    pub project_path_input: Entity<InputState>,
+    pub project_browser: Entity<crate::views::dir_browser_view::DirBrowserView>,
     pub project_name_input: Entity<InputState>,
     pub session_title_input: Entity<InputState>,
     pub worktree_branch_input: Entity<InputState>,
@@ -210,6 +222,9 @@ pub struct AioApp {
     pub rename_input: Entity<InputState>,
     pub feedback_input: Entity<InputState>,
     pub bot_dock_open: bool,
+    pub todo_drawer: crate::views::todo_drawer::TodoDrawerState,
+    pub(crate) timeline_select_session_id: Option<String>,
+    pub(crate) timeline_selected_indices: std::collections::BTreeSet<usize>,
     pub bot_session_id: Option<String>,
     pub attach_target_slot: crate::views::agent_stage::TimelineSlot,
     pub bot_dock_seen_timeline_len: usize,
@@ -226,11 +241,6 @@ pub struct AioApp {
     pub usage_activity_cache: crate::views::modals::UsageActivityCache,
     pub active_modal: Option<ActiveModal>,
     pub modal_error: Option<ModalError>,
-    pub new_project_env: ExecutionEnv,
-    pub show_hidden_dirs: bool,
-    pub project_browse_entries: Vec<(String, String, RepoKind)>,
-    pub project_browse_loading: bool,
-    project_browse_seq: u64,
     pub wsl_distros: Vec<String>,
     pub new_session_workdir: NewSessionWorkdir,
     pub worktree_fetch_remote: bool,
@@ -243,13 +253,16 @@ pub struct AioApp {
     multi_wt_status_seq: u64,
     pub selected_worktree_repos: HashSet<String>,
     pub delete_worktree_on_remove: bool,
+    pub delete_native_on_remove: bool,
     pub native_sessions: Vec<NativeSessionSummary>,
     pub native_loading: bool,
     pub session_agent: AgentKind,
     native_query: u64,
     pub editor: crate::views::settings::AgentEditor,
+    pub extensions: crate::views::settings::ExtensionsEditorState,
     pub onboarding: crate::views::onboarding::OnboardingState,
     pub onboarding_completed: bool,
+    pub busy_submit_delivery: aio_workbench::PromptDelivery,
     pub creating_session: bool,
 
     pub pending_code_refs: Vec<CodeSnippetRef>,
@@ -260,11 +273,13 @@ pub struct AioApp {
     pub wiki_ai_open: bool,
     pub wiki_session_id: Option<String>,
     pub wiki_composer_mode: Option<WikiAiTaskKind>,
+    pub wiki_bg_clustering_pending: bool,
     wiki_root_pref: Option<String>,
     pub agent_last_project_id: Option<String>,
     pub agent_last_session_id: Option<String>,
     pub image_browse_dir: String,
     pub image_browse_entries: Vec<(String, String, bool)>,
+    pub image_browse_drives: Vec<String>,
     image_browse_seq: u64,
     pub cached_mono_fonts: Vec<(String, String)>,
     pub at_file_cache: Option<(String, Vec<String>)>,
@@ -348,10 +363,8 @@ impl AioApp {
                     this.toggle_code_agent_split(window, cx);
                 }
                 CodeWorkbenchEvent::CloseAgentSplit => {
-                    if this.code_agent_split_open {
-                        this.code_agent_split_open = false;
-                        cx.notify();
-                    }
+                    this.close_other_right_splits(RightSplitSlot::CodeBuildPanel, cx);
+                    cx.notify();
                 }
                 CodeWorkbenchEvent::QuoteCodeToSession {
                     snippet,
@@ -506,8 +519,19 @@ impl AioApp {
             window,
             cx,
         );
-        let project_path_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("/home/user/repo")
+        let project_browser = cx.new(|cx| {
+            crate::views::dir_browser_view::DirBrowserView::new(
+                crate::views::dir_browser_view::DirBrowserConfig {
+                    id_prefix: "add-project-browser",
+                    path_label: "项目目录",
+                    path_required: true,
+                    path_placeholder: "/home/user/repo",
+                    list_height: 268.0,
+                },
+                service.runtime().clone(),
+                window,
+                cx,
+            )
         });
         let project_name_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("例如 all-in-one")
@@ -531,21 +555,25 @@ impl AioApp {
         let shortcuts_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("搜索快捷键名称、说明或按键...")
         });
+        let todo_drawer = crate::views::todo_drawer::TodoDrawerState::new(window, cx);
         let rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("输入新名称"));
 
-        let sub_project_path = cx.subscribe_in(
-            &project_path_input,
+        let sub_project_browser = cx.subscribe_in(
+            &project_browser,
             window,
-            |this, _state, event: &InputEvent, window, cx| match event {
-                InputEvent::Change => {
-                    this.modal_error = None;
-                    this.refresh_project_browse_entries(cx);
-                    cx.notify();
+            |this, _state, event: &crate::views::dir_browser_view::DirBrowserEvent, window, cx| {
+                match event {
+                    crate::views::dir_browser_view::DirBrowserEvent::Changed => {
+                        this.modal_error = None;
+                        cx.notify();
+                    }
+                    crate::views::dir_browser_view::DirBrowserEvent::Submit => {
+                        this.confirm_add_project(window, cx);
+                    }
+                    crate::views::dir_browser_view::DirBrowserEvent::Toast(msg) => {
+                        this.show_toast(msg.clone(), cx);
+                    }
                 }
-                InputEvent::PressEnter { .. } => {
-                    this.confirm_add_project(window, cx);
-                }
-                _ => {}
             },
         );
         let sub_project_name = cx.subscribe_in(
@@ -646,6 +674,9 @@ impl AioApp {
                 let distros_ui = distros.clone();
                 let _ = this.update(cx, |app, cx| {
                     app.wsl_distros = distros_ui;
+                    app.project_browser.update(cx, |b, cx| {
+                        b.set_wsl_distros(app.wsl_distros.clone(), cx);
+                    });
                     app.terminal.update(cx, |view, cx| {
                         view.profiles.extend(
                             app.wsl_distros
@@ -733,11 +764,24 @@ impl AioApp {
         let mut rx = service.subscribe();
         cx.spawn_in(window, async move |this, cx| {
             let apply_ev = |ev: WorkbenchEvent,
-                                vault_changed: &mut bool,
-                                sessions_changed: &mut bool,
-                                updated_sessions: &mut HashSet<String>,
-                                auto_switched: &mut Vec<(String, AgentKind, usize, bool)>| {
+                            projects_changed: &mut bool,
+                            vault_changed: &mut bool,
+                            sessions_changed: &mut bool,
+                            todos_changed: &mut bool,
+                            cli_health_updated: &mut bool,
+                            daily_usage_updated: &mut bool,
+                            remote_status_changed: &mut bool,
+                            updated_sessions: &mut HashSet<String>,
+                            auto_switched: &mut Vec<(String, AgentKind, usize, bool)>,
+                            wiki_raw_captured: &mut Vec<(
+                                String,
+                                Option<String>,
+                                Option<String>,
+                            )>| {
                 match ev {
+                    WorkbenchEvent::ProjectsChanged => {
+                        *projects_changed = true;
+                    }
                     WorkbenchEvent::SessionUpdated { session_id } => {
                         updated_sessions.insert(session_id);
                     }
@@ -754,31 +798,74 @@ impl AioApp {
                         updated_sessions.insert(session_id.clone());
                         auto_switched.push((session_id, to, inherited_turns, fallback));
                     }
+                    WorkbenchEvent::CliHealthUpdated => {
+                        *cli_health_updated = true;
+                    }
+                    WorkbenchEvent::DailyUsageUpdated => {
+                        *daily_usage_updated = true;
+                    }
                     WorkbenchEvent::VaultChanged => {
                         *vault_changed = true;
                     }
-                    _ => {}
+                    WorkbenchEvent::WikiRawCaptured {
+                        rel_path,
+                        source_project_id,
+                        source_session_id,
+                    } => {
+                        *vault_changed = true;
+                        wiki_raw_captured.push((rel_path, source_project_id, source_session_id));
+                    }
+                    WorkbenchEvent::TodosChanged => {
+                        *todos_changed = true;
+                    }
+                    WorkbenchEvent::RemoteStatusChanged => {
+                        *remote_status_changed = true;
+                    }
                 }
             };
 
+            // Tracks last-notified `(status, pending_permissions_len, first_perm_id)` for
+            // background sessions plus Bot unread count so streaming token deltas on non-visible
+            // sessions don't trigger 50 FPS full-window repaints while status/permission/unread
+            // transitions repaint immediately.
+            let mut last_bg_session_state: HashMap<
+                String,
+                (SessionStatus, usize, Option<aio_agent::RpcId>),
+            > = HashMap::new();
+            let mut last_bot_unread: usize = 0;
+
             loop {
+                let mut projects_changed = false;
                 let mut vault_changed = false;
                 let mut sessions_changed = false;
+                let mut todos_changed = false;
+                let mut cli_health_updated = false;
+                let mut daily_usage_updated = false;
+                let mut remote_status_changed = false;
                 let mut updated_sessions: HashSet<String> = HashSet::new();
                 let mut auto_switched: Vec<(String, AgentKind, usize, bool)> = Vec::new();
+                let mut wiki_raw_captured: Vec<(String, Option<String>, Option<String>)> =
+                    Vec::new();
                 let mut closed = false;
 
                 // Block with zero CPU wakeups when idle until at least one workbench event arrives.
                 match rx.recv().await {
                     Ok(ev) => apply_ev(
                         ev,
+                        &mut projects_changed,
                         &mut vault_changed,
                         &mut sessions_changed,
+                        &mut todos_changed,
+                        &mut cli_health_updated,
+                        &mut daily_usage_updated,
+                        &mut remote_status_changed,
                         &mut updated_sessions,
                         &mut auto_switched,
+                        &mut wiki_raw_captured,
                     ),
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         sessions_changed = true;
+                        daily_usage_updated = true;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
@@ -787,13 +874,20 @@ impl AioApp {
                     match rx.try_recv() {
                         Ok(ev) => apply_ev(
                             ev,
+                            &mut projects_changed,
                             &mut vault_changed,
                             &mut sessions_changed,
+                            &mut todos_changed,
+                            &mut cli_health_updated,
+                            &mut daily_usage_updated,
+                            &mut remote_status_changed,
                             &mut updated_sessions,
                             &mut auto_switched,
+                            &mut wiki_raw_captured,
                         ),
                         Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
                             sessions_changed = true;
+                            daily_usage_updated = true;
                         }
                         Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
                         Err(tokio::sync::broadcast::error::TryRecvError::Closed) => {
@@ -803,22 +897,26 @@ impl AioApp {
                     }
                 }
                 let _ = this.update_in(cx, |app, window, cx| {
-                    if vault_changed || sessions_changed {
+                    if vault_changed || sessions_changed || todos_changed {
                         app.at_mentions_revision = app.at_mentions_revision.wrapping_add(1);
                     }
-                    if matches!(app.active_modal, Some(ActiveModal::CommandPalette))
+                    let palette_open = matches!(app.active_modal, Some(ActiveModal::CommandPalette));
+                    let usage_open = matches!(app.active_modal, Some(ActiveModal::Usage { .. }));
+                    if palette_open
                         && (sessions_changed || vault_changed || !updated_sessions.is_empty())
                     {
                         app.palette.invalidate();
                     }
-                    if matches!(app.active_modal, Some(ActiveModal::Usage { .. }))
-                        && (sessions_changed || !updated_sessions.is_empty())
-                    {
+                    if usage_open && (sessions_changed || daily_usage_updated) {
                         app.usage_activity_cache.invalidate();
                     }
                     if vault_changed {
                         app.vault.update(cx, |v, cx| v.reload(cx));
                     }
+                    for (rel_path, src_pid, src_sid) in wiki_raw_captured {
+                        app.dispatch_wiki_auto_cluster_from_raw(rel_path, src_pid, src_sid, cx);
+                    }
+                    let had_auto_switch = !auto_switched.is_empty();
                     for (sid, to, inherited, fallback) in auto_switched {
                         app.connect_session(sid.clone(), cx);
                         if app.selected_session_id.as_deref() == Some(sid.as_str()) {
@@ -841,6 +939,17 @@ impl AioApp {
                         .selected_session_id
                         .as_deref()
                         .is_some_and(|sid| updated_sessions.contains(sid));
+                    let bot_visible_updated = app.bot_dock_open
+                        && app
+                            .bot_session_id
+                            .as_deref()
+                            .is_some_and(|sid| updated_sessions.contains(sid));
+                    let wiki_visible_updated = app.domain == DomainTab::Vault
+                        && app.wiki_ai_open
+                        && app
+                            .wiki_session_id
+                            .as_deref()
+                            .is_some_and(|sid| updated_sessions.contains(sid));
                     let wiki_settled = updated_sessions.iter().any(|sid| {
                         app.service.session_record(sid).is_some_and(|r| {
                             r.project_id == WIKI_PROJECT_ID && r.status == SessionStatus::Idle
@@ -848,6 +957,10 @@ impl AioApp {
                     });
                     if wiki_settled {
                         app.vault.update(cx, |v, cx| v.reload_wiki(cx));
+                        if app.wiki_bg_clustering_pending {
+                            app.wiki_bg_clustering_pending = false;
+                            app.show_toast("知识库自动聚类已完成，可前往「知识库」查看", cx);
+                        }
                     }
                     if active_updated {
                         // Only refresh `git status` and sync open Code buffers when the turn
@@ -873,6 +986,7 @@ impl AioApp {
                     if app.bot_dock_open {
                         app.sync_bot_dock_seen();
                     }
+                    let mut bot_discovered = false;
                     if app.bot_session_id.is_none()
                         && let Some(rec) = app
                             .service
@@ -881,8 +995,73 @@ impl AioApp {
                             .find(|s| !s.archived)
                     {
                         app.bot_session_id = Some(rec.id);
+                        bot_discovered = true;
                     }
-                    cx.notify();
+
+                    // For non-visible background sessions, repaint when status, pending permission
+                    // count/head ID, Bot unread badge count, or previewed session changes.
+                    let mut bg_status_changed = false;
+                    for sid in &updated_sessions {
+                        let summary = app.service.with_session(sid, |s| {
+                            (
+                                s.record.status,
+                                s.pending_permissions.len(),
+                                s.pending_permissions.first().map(|p| p.request_id.clone()),
+                            )
+                        });
+                        match summary {
+                            Some(state) => {
+                                if last_bg_session_state.insert(sid.clone(), state.clone())
+                                    != Some(state)
+                                {
+                                    bg_status_changed = true;
+                                }
+                            }
+                            None => {
+                                if last_bg_session_state.remove(sid).is_some() {
+                                    bg_status_changed = true;
+                                }
+                            }
+                        }
+                    }
+                    if sessions_changed && last_bg_session_state.len() > 256 {
+                        last_bg_session_state.clear();
+                    }
+
+                    let cur_bot_unread = app.bot_dock_unread_count();
+                    let bot_unread_changed = cur_bot_unread != last_bot_unread;
+                    last_bot_unread = cur_bot_unread;
+
+                    let preview_session_updated = matches!(
+                        &app.active_modal,
+                        Some(ActiveModal::ContextRefPreview(kind))
+                            if matches!(
+                                kind.as_ref(),
+                                ContextRefPreviewKind::Session(s)
+                                    if updated_sessions.contains(&s.id)
+                            )
+                    );
+
+                    let needs_notify = projects_changed
+                        || sessions_changed
+                        || vault_changed
+                        || todos_changed
+                        || cli_health_updated
+                        || (usage_open && daily_usage_updated)
+                        || remote_status_changed
+                        || had_auto_switch
+                        || active_updated
+                        || bot_visible_updated
+                        || bot_unread_changed
+                        || wiki_visible_updated
+                        || wiki_settled
+                        || bot_discovered
+                        || bg_status_changed
+                        || preview_session_updated
+                        || (palette_open && !updated_sessions.is_empty());
+                    if needs_notify {
+                        cx.notify();
+                    }
                 });
                 if closed {
                     break;
@@ -923,8 +1102,10 @@ impl AioApp {
         }
         let mut app = Self {
             editor: crate::views::settings::AgentEditor::new(session_agent, window, cx),
+            extensions: crate::views::settings::ExtensionsEditorState::new(window, cx),
             onboarding: initial_onboarding,
             onboarding_completed: prefs.onboarding_completed,
+            busy_submit_delivery: prefs.busy_submit_delivery,
             session_agent,
             creating_session: false,
             native_query: 0,
@@ -954,7 +1135,7 @@ impl AioApp {
             expanded_projects,
             main_slot,
             bot_slot,
-            project_path_input,
+            project_browser,
             project_name_input,
             session_title_input,
             worktree_branch_input,
@@ -967,6 +1148,9 @@ impl AioApp {
             feedback_input: cx
                 .new(|cx| InputState::new(window, cx).placeholder("描述你遇到的问题或建议")),
             bot_dock_open: false,
+            todo_drawer,
+            timeline_select_session_id: None,
+            timeline_selected_indices: std::collections::BTreeSet::new(),
             bot_session_id: initial_bot_session_id,
             attach_target_slot: crate::views::agent_stage::TimelineSlot::Main,
             bot_dock_seen_timeline_len: initial_bot_seen_len,
@@ -983,7 +1167,7 @@ impl AioApp {
                 sub_credentials,
                 sub_terminal,
                 sub_composer,
-                sub_project_path,
+                sub_project_browser,
                 sub_project_name,
                 sub_worktree_base_ref,
                 sub_search,
@@ -1002,11 +1186,6 @@ impl AioApp {
             usage_activity_cache: crate::views::modals::UsageActivityCache::default(),
             active_modal: None,
             modal_error: None,
-            new_project_env: ExecutionEnv::Local,
-            show_hidden_dirs: false,
-            project_browse_entries: Vec::new(),
-            project_browse_loading: false,
-            project_browse_seq: 0,
             wsl_distros: Vec::new(),
             new_session_workdir: NewSessionWorkdir::ProjectRoot,
             worktree_fetch_remote: false,
@@ -1019,6 +1198,7 @@ impl AioApp {
             multi_wt_status_seq: 0,
             selected_worktree_repos: HashSet::new(),
             delete_worktree_on_remove: false,
+            delete_native_on_remove: true,
             native_sessions: Vec::new(),
             native_loading: false,
             pending_code_refs: Vec::new(),
@@ -1029,6 +1209,7 @@ impl AioApp {
             wiki_ai_open: saved_wiki_ai_open,
             wiki_session_id: initial_wiki_session_id,
             wiki_composer_mode: None,
+            wiki_bg_clustering_pending: false,
             wiki_root_pref: saved_wiki_root_pref,
             agent_last_project_id: initial_agent_project_id,
             agent_last_session_id: initial_agent_session_id,
@@ -1036,6 +1217,7 @@ impl AioApp {
                 .map(|d| d.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "/".to_string()),
             image_browse_entries: Vec::new(),
+            image_browse_drives: Vec::new(),
             image_browse_seq: 0,
             cached_mono_fonts: crate::views::terminal::collect_mono_fonts(cx),
             at_file_cache: None,
@@ -1312,6 +1494,7 @@ impl AioApp {
 
     pub fn close_modal(&mut self, cx: &mut Context<Self>) {
         self.editor.close_picker();
+        self.extensions.close_editor();
         self.active_modal = None;
         self.modal_error = None;
         cx.notify();
@@ -1408,6 +1591,22 @@ impl AioApp {
         self.image_browse_dir = start;
         self.modal_error = None;
         self.active_modal = Some(ActiveModal::AttachImage);
+        if cfg!(windows) {
+            let runtime = self.service.runtime().clone();
+            cx.spawn(async move |this, cx| {
+                let drives = runtime
+                    .spawn_blocking(aio_platform::env::list_windows_drives)
+                    .await
+                    .unwrap_or_default();
+                let _ = this.update(cx, |app, cx| {
+                    if app.image_browse_drives != drives {
+                        app.image_browse_drives = drives;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
         self.refresh_image_browse_entries(cx);
         cx.notify();
     }
@@ -1476,35 +1675,6 @@ impl AioApp {
         .detach();
     }
 
-    pub fn refresh_project_browse_entries(&mut self, cx: &mut Context<Self>) {
-        self.project_browse_seq = self.project_browse_seq.wrapping_add(1);
-        let seq = self.project_browse_seq;
-        let env = self.new_project_env.clone();
-        let dir = self.project_path_input.read(cx).value().to_string();
-        let include_hidden = self.show_hidden_dirs;
-        self.project_browse_loading = true;
-        let runtime = self.service.runtime().clone();
-        cx.spawn(async move |this, cx| {
-            let entries = runtime
-                .spawn_blocking(move || {
-                    crate::views::dir_browser::list_subdirectories(&env, &dir, include_hidden)
-                        .into_iter()
-                        .map(|d| (d.name, d.env_path, d.repo_kind))
-                        .collect()
-                })
-                .await
-                .unwrap_or_default();
-            let _ = this.update(cx, |app, cx| {
-                if app.project_browse_seq == seq {
-                    app.project_browse_entries = entries;
-                    app.project_browse_loading = false;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
     pub fn open_rename_project_modal(
         &mut self,
         project_id: String,
@@ -1559,6 +1729,7 @@ impl AioApp {
     ) {
         self.modal_error = None;
         self.delete_worktree_on_remove = false;
+        self.delete_native_on_remove = true;
         self.active_modal = Some(ActiveModal::ConfirmDeleteSession {
             session_id,
             has_worktree,
@@ -1596,6 +1767,18 @@ impl AioApp {
                     message: err.to_string(),
                 });
             }
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_pin_project(&mut self, project_id: String, cx: &mut Context<Self>) {
+        let next = self
+            .service
+            .get_project(&project_id)
+            .map(|p| !p.pinned)
+            .unwrap_or(true);
+        if let Err(err) = self.service.set_project_pinned(&project_id, next) {
+            self.banner_message = Some(format!("项目置顶操作失败: {err}"));
         }
         cx.notify();
     }
@@ -1824,85 +2007,15 @@ impl AioApp {
             });
 
         self.modal_error = None;
-        self.new_project_env = env;
         self.active_modal = Some(ActiveModal::AddProject);
-        self.project_path_input.update(cx, |st, cx| {
-            st.set_value(start_dir, window, cx);
+        let distros = self.wsl_distros.clone();
+        self.project_browser.update(cx, |b, cx| {
+            b.reset(env, start_dir, distros, false, window, cx);
         });
         self.project_name_input.update(cx, |st, cx| {
             st.set_value("", window, cx);
         });
-        self.refresh_project_browse_entries(cx);
         cx.notify();
-    }
-
-    pub fn select_new_project_env(
-        &mut self,
-        env: ExecutionEnv,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.new_project_env == env {
-            return;
-        }
-        self.new_project_env = env.clone();
-        self.modal_error = None;
-        let fallback = crate::views::dir_browser::initial_env_browse_dir(&env);
-        self.set_browse_dir(fallback, window, cx);
-        if env.is_wsl() {
-            self.browse_home_dir(window, cx);
-        }
-    }
-
-    pub fn set_browse_dir(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.modal_error = None;
-        self.project_path_input.update(cx, |st, cx| {
-            st.set_value(path, window, cx);
-        });
-        self.refresh_project_browse_entries(cx);
-        cx.notify();
-    }
-
-    pub fn browse_home_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let env = self.new_project_env.clone();
-        if !env.is_wsl() {
-            let home = dirs::home_dir()
-                .map(|d| d.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "/".to_string());
-            self.set_browse_dir(home, window, cx);
-            return;
-        }
-        let runtime = self.service.runtime().clone();
-        let target_env = env.clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let home = runtime
-                .spawn(async move { target_env.home_directory().await })
-                .await
-                .ok()
-                .and_then(|r| r.ok())
-                .unwrap_or_else(|| "/home".to_string());
-            let _ = this.update_in(cx, |view, window, cx| {
-                if view.new_project_env == env {
-                    view.set_browse_dir(home, window, cx);
-                }
-            });
-        })
-        .detach();
-    }
-
-    pub fn browse_parent_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let cur = self.project_path_input.read(cx).value().to_string();
-        let fallback = if self.new_project_env.is_wsl() {
-            "/".to_string()
-        } else {
-            cur.trim().to_string()
-        };
-        let parent = self
-            .new_project_env
-            .parent_directory(cur.trim())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(fallback);
-        self.set_browse_dir(parent, window, cx);
     }
 
     pub fn open_new_session_modal(
@@ -2170,28 +2283,33 @@ impl AioApp {
             cx.notify();
             return;
         }
-        let path = self.project_path_input.read(cx).value().trim().to_string();
-        if path.is_empty() {
-            self.modal_error = Some(ModalError {
-                field: ModalErrorField::ProjectPath,
-                message: "请选择或输入项目目录".to_string(),
+        let (raw_path, host_path, env) = {
+            let browser = self.project_browser.read(cx);
+            (
+                browser.path_value(cx),
+                browser.resolved_host_path(cx),
+                browser.env().clone(),
+            )
+        };
+        if raw_path.is_empty() {
+            self.project_browser.update(cx, |b, cx| {
+                b.set_path_error(Some("请选择或输入项目目录".to_string()), cx);
             });
-            cx.notify();
             return;
         }
-        if matches!(self.new_project_env, ExecutionEnv::Local) && !Path::new(&path).is_dir() {
-            self.modal_error = Some(ModalError {
-                field: ModalErrorField::ProjectPath,
-                message: "目录不存在或不是有效文件夹".to_string(),
-            });
-            cx.notify();
-            return;
-        }
+        let path = if matches!(env, ExecutionEnv::Local) {
+            if !host_path.is_dir() {
+                self.project_browser.update(cx, |b, cx| {
+                    b.set_path_error(Some("目录不存在或不是有效文件夹".to_string()), cx);
+                });
+                return;
+            }
+            host_path.to_string_lossy().into_owned()
+        } else {
+            raw_path
+        };
 
-        match self
-            .service
-            .add_project(name, path, self.new_project_env.clone())
-        {
+        match self.service.add_project(name, path, env) {
             Ok(proj) => {
                 self.selected_project_id = Some(proj.id.clone());
                 self.expanded_projects.insert(proj.id);
@@ -2355,13 +2473,9 @@ impl AioApp {
             .import_native_session(project_id, self.session_agent, item)
         {
             Ok(rec) => {
-                self.active_modal = None;
-                self.modal_error = None;
+                self.close_modal(cx);
                 if !self.is_agent_split_open_in_current_domain() {
-                    if self.domain == DomainTab::Ssh {
-                        self.hosts.update(cx, |v, _| v.on_leave_domain());
-                    }
-                    self.domain = DomainTab::Agent;
+                    self.transition_domain_to(DomainTab::Agent, cx);
                 }
                 self.selected_project_id = Some(project_id.to_string());
                 self.expanded_projects.insert(project_id.to_string());
@@ -2441,7 +2555,25 @@ impl AioApp {
             selected_project_id: saved_project_id,
             selected_session_id: saved_session_id,
             onboarding_completed: self.onboarding_completed,
+            busy_submit_delivery: self.busy_submit_delivery,
         });
+    }
+
+    pub fn set_busy_submit_delivery(
+        &mut self,
+        delivery: aio_workbench::PromptDelivery,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy_submit_delivery == delivery {
+            return;
+        }
+        self.busy_submit_delivery = delivery;
+        self.save_ui_prefs();
+        self.show_toast(
+            format!("运行中按 Enter 默认行为已切换为「{}」", delivery.short_label_zh()),
+            cx,
+        );
+        cx.notify();
     }
 
     pub fn set_theme_mode(&mut self, mode: aio_workbench::UiThemeMode, cx: &mut Context<Self>) {
@@ -2532,10 +2664,58 @@ impl AioApp {
 
     /// Single source of truth for toggling Terminal's right-side AI split and syncing its toolbar state.
     pub(crate) fn set_terminal_ai_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if open {
+            self.close_other_right_splits(RightSplitSlot::TerminalAiSplit, cx);
+        }
         self.terminal_ai_open = open;
         self.terminal.update(cx, |view, cx| {
             view.set_ai_split_open(open, cx);
         });
+    }
+
+    /// Enforces the 2-column workspace invariant: keeps at most ONE right-side split pane or
+    /// drawer open alongside the main stage so the active workspace is never crushed into 3+ columns.
+    pub(crate) fn close_other_right_splits(&mut self, keep: RightSplitSlot, cx: &mut Context<Self>) {
+        if keep != RightSplitSlot::BotDock && self.bot_dock_open {
+            self.close_bot_dock(cx);
+        }
+        if keep != RightSplitSlot::TodoDrawer && self.todo_drawer.open {
+            self.close_todo_drawer(cx);
+        }
+        if keep != RightSplitSlot::Inspector && self.inspector_open {
+            self.inspector_open = false;
+            self.inspector_seam_hovered = false;
+        }
+        if keep != RightSplitSlot::TerminalRightDock
+            && self.dock_open
+            && self.dock_side == TerminalDockSide::Right
+        {
+            self.close_terminal_dock(cx);
+        }
+        if keep != RightSplitSlot::CodeAiSplit && self.code_agent_split_open {
+            self.code_agent_split_open = false;
+        }
+        if keep != RightSplitSlot::CodeBuildPanel {
+            self.code.update(cx, |view, cx| {
+                view.close_build_panel(cx);
+            });
+        }
+        if keep != RightSplitSlot::TerminalAiSplit && self.terminal_ai_open {
+            self.terminal_ai_open = false;
+            self.terminal.update(cx, |view, cx| {
+                view.set_ai_split_open(false, cx);
+            });
+        }
+        if keep != RightSplitSlot::WikiAiSplit && self.wiki_ai_open {
+            self.wiki_ai_open = false;
+        }
+        if matches!(keep, RightSplitSlot::BotDock | RightSplitSlot::TodoDrawer)
+            && self.domain == DomainTab::Ssh
+        {
+            self.hosts.update(cx, |view, cx| {
+                view.close_details(cx);
+            });
+        }
     }
 
     /// Single source of truth for updating the active session ID and keeping child views synchronized.
@@ -2550,6 +2730,8 @@ impl AioApp {
         let changed = self.selected_session_id.as_ref() != Some(&sid);
         if changed {
             self.close_terminal_dock(cx);
+            self.timeline_select_session_id = None;
+            self.timeline_selected_indices.clear();
         } else {
             self.set_terminal_dock_maximized(false, cx);
         }
@@ -2608,6 +2790,7 @@ impl AioApp {
     }
 
     pub fn open_inspector_tab(&mut self, tab: InspectorTab, cx: &mut Context<Self>) {
+        self.close_other_right_splits(RightSplitSlot::Inspector, cx);
         self.inspector_open = true;
         self.inspector_tab = tab;
         if tab == InspectorTab::Changes {
@@ -2624,7 +2807,13 @@ impl AioApp {
         cx.notify();
     }
 
-    pub fn delete_session(&mut self, sid: String, has_wt: bool, cx: &mut Context<Self>) {
+    pub fn delete_session(
+        &mut self,
+        sid: String,
+        has_wt: bool,
+        delete_native: bool,
+        cx: &mut Context<Self>,
+    ) {
         let svc = Arc::clone(&self.service);
         if self.selected_session_id.as_deref() == Some(&sid) {
             self.close_terminal_dock(cx);
@@ -2632,10 +2821,38 @@ impl AioApp {
         }
         cx.spawn(async move |this, cx| {
             let rt = svc.runtime().clone();
-            let _ = rt
-                .spawn(async move { svc.remove_session(&sid, has_wt).await })
+            let outcome = rt
+                .spawn(async move { svc.remove_session(&sid, has_wt, delete_native).await })
                 .await;
-            let _ = this.update(cx, |_app, cx| cx.notify());
+            let _ = this.update(cx, |app, cx| {
+                match outcome {
+                    Ok(Ok(report)) => {
+                        if !report.native_failures.is_empty() {
+                            let details: Vec<String> = report
+                                .native_failures
+                                .iter()
+                                .map(|(kind, reason)| format!("{}（{reason}）", kind.name()))
+                                .collect();
+                            app.show_toast(
+                                format!(
+                                    "已从 AIO 删除会话，但底层原生会话清理失败：{}",
+                                    details.join("；")
+                                ),
+                                cx,
+                            );
+                        } else if report.native_deleted > 0 {
+                            app.show_toast("已删除会话并清理底层原生记录", cx);
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        app.show_toast(format!("删除会话失败：{err}"), cx);
+                    }
+                    Err(err) => {
+                        app.show_toast(format!("删除会话异常：{err}"), cx);
+                    }
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -2688,7 +2905,7 @@ impl Render for AioApp {
                 let right_pad = f32::from(paddings.right);
                 let win_w = f32::from(window.viewport_size().width);
                 let full_workspace_width = win_w - left_pad - right_pad;
-                let bot_dock_reserved = if this.bot_dock_open {
+                let bot_dock_reserved = if this.bot_dock_open || this.todo_drawer.open {
                     let (b_min, b_max) =
                         RightPaneSize::Conversation.bounds_for_stage(full_workspace_width);
                     this.right_panes.conversation.clamp(b_min, b_max) + 12.0
@@ -2838,7 +3055,7 @@ impl Render for AioApp {
                         let (bot_min, bot_max) =
                             RightPaneSize::Conversation.bounds_for_stage(full_workspace_width);
                         let bot_dock_w = self.right_panes.conversation.clamp(bot_min, bot_max);
-                        let workspace_width = if self.bot_dock_open {
+                        let workspace_width = if self.bot_dock_open || self.todo_drawer.open {
                             (full_workspace_width - (bot_dock_w + 12.0)).max(320.0)
                         } else {
                             full_workspace_width
@@ -3168,6 +3385,9 @@ impl Render for AioApp {
                             )
                             .when(self.bot_dock_open, |d| {
                                 d.child(self.render_bot_dock(bot_dock_w, cx))
+                            })
+                            .when(self.todo_drawer.open, |d| {
+                                d.child(self.render_todo_drawer(bot_dock_w, cx))
                             })
                     })
             .when_some(self.toast_message.clone(), |d, msg| {

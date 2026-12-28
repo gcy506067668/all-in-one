@@ -16,7 +16,7 @@ use std::sync::{Arc, RwLock};
 use crate::agents::{AgentRegistry, Agents};
 use aio_agent::{
     AgentClient, AgentEvent, AgentKind, ConfigKey, Connection, ImageAttachment,
-    NativeSessionSummary, PromptInput, RpcId, SessionConfigState, Target,
+    NativeSessionSummary, PromptInput, RpcId, SessionConfigState,
 };
 use aio_platform::worktree::{self, RepoKind};
 use aio_platform::{Database, ExecutionEnv, OsSecretStore};
@@ -25,18 +25,20 @@ use base64::Engine;
 use tokio::sync::broadcast;
 
 use crate::models::{
-    GenerationSpeed, NoticeLevel, ProjectRecord, QueuedPrompt, SessionRecord, SessionStatus,
-    SessionViewSnapshot, TimelineItem, UiPrefs, WorkbenchEvent, apply_agent_event,
+    DailyTokenUsageRecord, GenerationSpeed, NoticeLevel, ProjectRecord, QueuedPrompt,
+    SessionRecord, SessionStatus, SessionViewSnapshot, TimelineItem, UiPrefs, WorkbenchEvent,
+    apply_agent_event,
 };
 use crate::repo::WorkbenchRepo;
 use crate::vault::VaultEntry;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PromptDelivery {
-    /// Default Enter behavior: send immediately when idle, queue behind an active turn.
-    QueueIfBusy,
-    /// `Alt+M` live steer / interject: inject directly into a running turn when supported.
-    SteerImmediate,
+pub use crate::models::PromptDelivery;
+
+pub(super) fn resolve_wiki_root(raw: Option<&str>) -> PathBuf {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| aio_platform::profile::app_data_dir().join("knowledge"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +51,13 @@ pub enum PromptDispatchOutcome {
     Queued,
     /// Agent does not support concurrent steering; placed at the front of the queue.
     PrioritizedInQueue,
+}
+
+/// Summary of native CLI session cleanup performed during [`WorkbenchService::remove_session`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemoveSessionReport {
+    pub native_deleted: usize,
+    pub native_failures: Vec<(AgentKind, String)>,
 }
 
 /// Summary of an active Git Worktree already present in a project, reusable by additional sessions.
@@ -181,7 +190,12 @@ pub struct WorkbenchService {
     live: RwLock<HashMap<String, LiveSession>>,
     pub(crate) agents: Agents,
     vault_entries: RwLock<Vec<VaultEntry>>,
+    vault_persist_lock: std::sync::Mutex<()>,
     vault_secrets: OsSecretStore,
+    wiki_root_cache: RwLock<Option<PathBuf>>,
+    todos: RwLock<Vec<crate::todo::TodoItem>>,
+    daily_token_usage:
+        RwLock<std::collections::BTreeMap<(String, &'static str), DailyTokenUsageRecord>>,
     pub(crate) remote: crate::remote::RemoteBridge,
     hosts_cache: RwLock<Option<Vec<aio_platform::ssh::Host>>>,
     pub(crate) persistence: persistence::SessionPersistence,
@@ -227,6 +241,16 @@ impl WorkbenchService {
 
         let projects = repo.list_projects()?;
         let vault_entries = repo.load_vault_entries().unwrap_or_default();
+        let todos = repo.list_todos().unwrap_or_default();
+        let daily_token_usage: std::collections::BTreeMap<
+            (String, &'static str),
+            DailyTokenUsageRecord,
+        > = repo
+            .list_daily_token_usage(None)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| ((r.local_date.clone(), r.agent_kind.id()), r))
+            .collect();
         let mut agent_threads = repo.load_session_agent_threads().unwrap_or_default();
         let session_ref_summaries = repo.load_session_ref_summaries().unwrap_or_default();
         let mut sessions_map = HashMap::new();
@@ -262,6 +286,7 @@ impl WorkbenchService {
             );
         }
 
+        let initial_wiki_root = resolve_wiki_root(repo.load_ui_prefs().wiki_root.as_deref());
         let agents = Agents::new(registry, repo.load_agent_settings()?)?;
         let (events_tx, _) = broadcast::channel(512);
         let initial_revisions: HashMap<String, u64> =
@@ -278,7 +303,11 @@ impl WorkbenchService {
             live: RwLock::new(HashMap::new()),
             agents,
             vault_entries: RwLock::new(vault_entries),
+            vault_persist_lock: std::sync::Mutex::new(()),
             vault_secrets,
+            wiki_root_cache: RwLock::new(Some(initial_wiki_root)),
+            todos: RwLock::new(todos),
+            daily_token_usage: RwLock::new(daily_token_usage),
             remote,
             hosts_cache: RwLock::new(None),
             persistence: persistence::SessionPersistence::new(initial_revisions),
@@ -314,9 +343,174 @@ impl WorkbenchService {
     }
 
     pub fn save_ui_prefs(&self, prefs: &UiPrefs) {
-        if let Err(err) = self.repo.save_ui_prefs(prefs) {
-            tracing::warn!(%err, "failed to persist ui prefs");
+        match self.repo.save_ui_prefs(prefs) {
+            Ok(()) => {
+                let resolved = resolve_wiki_root(prefs.wiki_root.as_deref());
+                if let Ok(mut cache) = self.wiki_root_cache.write() {
+                    *cache = Some(resolved);
+                }
+            }
+            Err(err) => {
+                tracing::warn!(%err, "failed to persist ui prefs");
+            }
         }
+    }
+
+    pub fn list_todos(&self, project_id: Option<&str>) -> Vec<crate::todo::TodoItem> {
+        let mut items: Vec<_> = self
+            .todos
+            .read()
+            .expect("todos lock")
+            .iter()
+            .filter(|item| match project_id {
+                Some(pid) => item.project_id.as_deref() == Some(pid),
+                None => true,
+            })
+            .cloned()
+            .collect();
+        items.sort_by(|a, b| {
+            a.status
+                .is_open()
+                .cmp(&b.status.is_open())
+                .reverse()
+                .then_with(|| a.priority.rank().cmp(&b.priority.rank()))
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+        });
+        items
+    }
+
+    pub fn open_todo_count(&self) -> usize {
+        self.todos
+            .read()
+            .expect("todos lock")
+            .iter()
+            .filter(|item| item.status.is_open())
+            .count()
+    }
+
+    pub fn get_todo(&self, id: &str) -> Option<crate::todo::TodoItem> {
+        self.todos
+            .read()
+            .expect("todos lock")
+            .iter()
+            .find(|item| item.id == id)
+            .cloned()
+    }
+
+    /// Resolves either an exact Todo ID or an unambiguous 6+ character prefix (convenient for MCP tool calls).
+    pub fn resolve_todo_id(&self, id_or_prefix: &str) -> Result<String> {
+        let needle = id_or_prefix.trim();
+        anyhow::ensure!(!needle.is_empty(), "待办 ID 不能为空");
+        let guard = self.todos.read().expect("todos lock");
+        if let Some(exact) = guard.iter().find(|item| item.id == needle) {
+            return Ok(exact.id.clone());
+        }
+        if needle.len() >= 6 {
+            let matches: Vec<&str> = guard
+                .iter()
+                .filter(|item| item.id.starts_with(needle))
+                .map(|item| item.id.as_str())
+                .collect();
+            match matches.as_slice() {
+                [only] => return Ok((*only).to_owned()),
+                [] => {}
+                _ => anyhow::bail!("待办 ID 前缀 '{needle}' 匹配到多条记录，请提供更完整的 ID"),
+            }
+        }
+        anyhow::bail!("未找到 ID 为 '{needle}' 的待办记录")
+    }
+
+    pub fn create_todo(&self, input: crate::todo::NewTodoInput) -> Result<crate::todo::TodoItem> {
+        let title = input.title.trim().to_owned();
+        anyhow::ensure!(!title.is_empty(), "待办标题不能为空");
+        let now = chrono::Utc::now().to_rfc3339();
+        let project_id = input
+            .project_id
+            .filter(|pid| !crate::remote::is_internal_project_id(pid) && self.get_project(pid).is_some());
+        let source_session_id = input
+            .source_session_id
+            .filter(|sid| self.sessions.read().expect("sessions lock").contains_key(sid));
+        let item = crate::todo::TodoItem {
+            id: uuid::Uuid::new_v4().to_string(),
+            project_id,
+            title,
+            detail: input.detail.trim().to_owned(),
+            status: crate::todo::TodoStatus::Backlog,
+            priority: input.priority,
+            tags: crate::todo::normalize_string_list(input.tags),
+            source_session_id,
+            linked_session_id: None,
+            related_files: crate::todo::normalize_string_list(input.related_files),
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        self.repo.upsert_todo(&item)?;
+        self.todos.write().expect("todos lock").insert(0, item.clone());
+        let _ = self.events_tx.send(WorkbenchEvent::TodosChanged);
+        Ok(item)
+    }
+
+    pub fn update_todo(
+        &self,
+        id: &str,
+        patch: crate::todo::TodoPatch,
+    ) -> Result<crate::todo::TodoItem> {
+        let mut updated = self
+            .get_todo(id)
+            .ok_or_else(|| anyhow::anyhow!("未找到待办记录：{id}"))?;
+        if let Some(title) = patch.title {
+            let trimmed = title.trim();
+            anyhow::ensure!(!trimmed.is_empty(), "待办标题不能为空");
+            updated.title = trimmed.to_owned();
+        }
+        if let Some(detail) = patch.detail {
+            updated.detail = detail.trim().to_owned();
+        }
+        if let Some(status) = patch.status {
+            updated.status = status;
+        }
+        if let Some(priority) = patch.priority {
+            updated.priority = priority;
+        }
+        if let Some(tags) = patch.tags {
+            updated.tags = crate::todo::normalize_string_list(tags);
+        }
+        if let Some(project_id) = patch.project_id {
+            updated.project_id = project_id.filter(|pid| {
+                !crate::remote::is_internal_project_id(pid) && self.get_project(pid).is_some()
+            });
+        }
+        if let Some(linked_session_id) = patch.linked_session_id {
+            updated.linked_session_id = linked_session_id
+                .filter(|sid| self.sessions.read().expect("sessions lock").contains_key(sid));
+        }
+        if let Some(related_files) = patch.related_files {
+            updated.related_files = crate::todo::normalize_string_list(related_files);
+        }
+        updated.updated_at = chrono::Utc::now().to_rfc3339();
+        self.repo.upsert_todo(&updated)?;
+        {
+            let mut guard = self.todos.write().expect("todos lock");
+            if let Some(slot) = guard.iter_mut().find(|item| item.id == updated.id) {
+                *slot = updated.clone();
+            } else {
+                guard.insert(0, updated.clone());
+            }
+        }
+        let _ = self.events_tx.send(WorkbenchEvent::TodosChanged);
+        Ok(updated)
+    }
+
+    pub fn delete_todo(&self, id: &str) -> Result<bool> {
+        let deleted = self.repo.delete_todo(id)?;
+        if deleted {
+            self.todos
+                .write()
+                .expect("todos lock")
+                .retain(|item| item.id != id);
+            let _ = self.events_tx.send(WorkbenchEvent::TodosChanged);
+        }
+        Ok(deleted)
     }
 
     /// Persists UI preferences off the UI thread with single-worker coalescing so rapid
@@ -388,13 +582,20 @@ impl WorkbenchService {
     }
 
     pub fn list_projects(&self) -> Vec<ProjectRecord> {
-        self.projects
+        let mut list: Vec<ProjectRecord> = self
+            .projects
             .read()
             .expect("projects lock")
             .iter()
             .filter(|p| !crate::remote::is_internal_project_id(&p.id))
             .cloned()
-            .collect()
+            .collect();
+        list.sort_by(|a, b| {
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+        });
+        list
     }
 
     pub fn get_project(&self, project_id: &str) -> Option<ProjectRecord> {
@@ -418,6 +619,7 @@ impl WorkbenchService {
             name,
             root_path,
             env,
+            pinned: false,
             created_at: now.clone(),
             updated_at: now,
         };
@@ -444,6 +646,21 @@ impl WorkbenchService {
                 .ok_or_else(|| anyhow!("项目不存在"))?;
             proj.name = trimmed.to_string();
             proj.updated_at = now;
+            proj.clone()
+        };
+        self.repo.upsert_project(&updated)?;
+        let _ = self.events_tx.send(WorkbenchEvent::ProjectsChanged);
+        Ok(updated)
+    }
+
+    pub fn set_project_pinned(&self, project_id: &str, pinned: bool) -> Result<ProjectRecord> {
+        let updated = {
+            let mut guard = self.projects.write().expect("projects lock");
+            let proj = guard
+                .iter_mut()
+                .find(|p| p.id == project_id)
+                .ok_or_else(|| anyhow!("项目不存在"))?;
+            proj.pinned = pinned;
             proj.clone()
         };
         self.repo.upsert_project(&updated)?;
@@ -762,44 +979,53 @@ impl WorkbenchService {
         (running, waiting)
     }
 
-    /// Collects pending permission requests from non-archived coding sessions under a single
-    /// read lock, performing zero allocations in the common case where no permissions are pending.
+    /// Collects pending permission requests from non-archived coding sessions without holding
+    /// nested `sessions` and `projects` locks, performing zero allocations in the common case.
     pub fn list_child_pending_permissions(
         &self,
     ) -> Vec<(String, String, String, aio_agent::PermissionRequest)> {
-        let sessions = self.sessions.read().expect("sessions lock");
-        let has_any = sessions.values().any(|s| {
-            !s.record.archived
-                && !crate::remote::is_internal_project_id(&s.record.project_id)
-                && !s.pending_permissions.is_empty()
-        });
-        if !has_any {
-            return Vec::new();
-        }
+        let raw_entries: Vec<(String, String, String, aio_agent::PermissionRequest)> = {
+            let sessions = self.sessions.read().expect("sessions lock");
+            let has_any = sessions.values().any(|s| {
+                !s.record.archived
+                    && !crate::remote::is_internal_project_id(&s.record.project_id)
+                    && !s.pending_permissions.is_empty()
+            });
+            if !has_any {
+                return Vec::new();
+            }
+            let mut entries = Vec::new();
+            for snap in sessions.values() {
+                if snap.record.archived
+                    || crate::remote::is_internal_project_id(&snap.record.project_id)
+                    || snap.pending_permissions.is_empty()
+                {
+                    continue;
+                }
+                for perm in &snap.pending_permissions {
+                    entries.push((
+                        snap.record.id.clone(),
+                        snap.record.project_id.clone(),
+                        snap.record.title.clone(),
+                        perm.clone(),
+                    ));
+                }
+            }
+            entries
+        };
+
         let projects = self.projects.read().expect("projects lock");
-        let mut out = Vec::new();
-        for snap in sessions.values() {
-            if snap.record.archived
-                || crate::remote::is_internal_project_id(&snap.record.project_id)
-                || snap.pending_permissions.is_empty()
-            {
-                continue;
-            }
-            let proj_name = projects
-                .iter()
-                .find(|p| p.id == snap.record.project_id)
-                .map(|p| p.name.clone())
-                .unwrap_or_default();
-            for perm in &snap.pending_permissions {
-                out.push((
-                    snap.record.id.clone(),
-                    proj_name.clone(),
-                    snap.record.title.clone(),
-                    perm.clone(),
-                ));
-            }
-        }
-        out
+        raw_entries
+            .into_iter()
+            .map(|(sid, pid, title, perm)| {
+                let proj_name = projects
+                    .iter()
+                    .find(|p| p.id == pid)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_default();
+                (sid, proj_name, title, perm)
+            })
+            .collect()
     }
 
     pub async fn create_session(
@@ -943,29 +1169,159 @@ impl WorkbenchService {
             created_at: now.clone(),
             updated_at: now,
         };
+        self.register_new_session(record)
+    }
+
+    /// Resolves the preferred execution environment for reserved internal workspaces (Bot / Wiki):
+    /// prefers `Local` when the primary enabled agent has a local CLI path, otherwise selects a
+    /// configured WSL distro so the Agent CLI can directly access the internal workspace directory.
+    pub(crate) fn preferred_internal_workspace_env(&self) -> ExecutionEnv {
+        let settings = self.agent_settings();
+        let primary = if settings
+            .agents
+            .get(&settings.default)
+            .is_some_and(|c| c.enabled)
+        {
+            Some(settings.default)
+        } else {
+            settings.enabled().next()
+        };
+        if let Some(kind) = primary
+            && let Some(cfg) = settings.agents.get(&kind)
+        {
+            if cfg.local_path.is_some() {
+                return ExecutionEnv::Local;
+            }
+            if let Some(distro) = cfg.wsl_paths.keys().next() {
+                return ExecutionEnv::Wsl {
+                    distro: distro.clone(),
+                };
+            }
+        }
+        for project in self.list_projects() {
+            if matches!(project.env, ExecutionEnv::Wsl { .. }) {
+                return project.env;
+            }
+        }
+        ExecutionEnv::Local
+    }
+
+    /// Returns the default agent if enabled, otherwise the first enabled agent.
+    pub(crate) fn preferred_enabled_agent(&self) -> AgentKind {
+        let settings = self.agent_settings();
+        if settings
+            .agents
+            .get(&settings.default)
+            .is_some_and(|c| c.enabled)
+        {
+            settings.default
+        } else {
+            settings.enabled().next().unwrap_or(settings.default)
+        }
+    }
+
+    /// Ensures a reserved internal project (`BOT_PROJECT_ID` / `WIKI_PROJECT_ID`) exists and
+    /// points at `real_root` in the preferred internal workspace environment.
+    pub(crate) fn ensure_internal_project(
+        &self,
+        id: &str,
+        name: &str,
+        real_root: &Path,
+    ) -> Result<ProjectRecord> {
+        let env = self.preferred_internal_workspace_env();
+        let root_path = env.to_env_path(real_root);
+        let now = chrono::Utc::now().to_rfc3339();
+
+        let record = {
+            let mut guard = self.projects.write().expect("projects lock");
+            if let Some(existing) = guard.iter_mut().find(|p| p.id == id) {
+                if existing.root_path == root_path && existing.env == env {
+                    return Ok(existing.clone());
+                }
+                existing.root_path = root_path;
+                existing.env = env;
+                existing.updated_at = now;
+                existing.clone()
+            } else {
+                let created = ProjectRecord {
+                    id: id.to_owned(),
+                    name: name.to_owned(),
+                    root_path,
+                    env,
+                    pinned: false,
+                    created_at: now.clone(),
+                    updated_at: now,
+                };
+                guard.push(created.clone());
+                created
+            }
+        };
+        self.repo.upsert_project(&record)?;
+        Ok(record)
+    }
+
+    /// Persists a newly constructed [`SessionRecord`], inserts its initial [`SessionViewSnapshot`],
+    /// registers persistence tracking, and notifies listeners of `SessionsChanged`.
+    pub(crate) fn register_new_session(&self, record: SessionRecord) -> Result<SessionRecord> {
         self.repo.upsert_session(&record)?;
-        self.sessions.write().expect("sessions lock").insert(
-            record.id.clone(),
-            SessionViewSnapshot {
-                record: record.clone(),
-                config: SessionConfigState {
-                    mode: record.mode_id.clone(),
-                    model: record.model_id.clone(),
-                    thought_level: record.thought_level.clone(),
-                    ..self.provider(agent_kind).options()
-                },
-                commands: Vec::new(),
-                timeline: Arc::new(Vec::new()),
-                timeline_revision: 0,
-                pending_permissions: Vec::new(),
-                queued_prompts: Vec::new(),
-                connected: false,
-                generation_speed: GenerationSpeed::default(),
+        let snapshot = SessionViewSnapshot {
+            record: record.clone(),
+            config: SessionConfigState {
+                mode: record.mode_id.clone(),
+                model: record.model_id.clone(),
+                thought_level: record.thought_level.clone(),
+                ..self.provider(record.agent_kind).options()
             },
-        );
+            commands: Vec::new(),
+            timeline: Arc::new(Vec::new()),
+            timeline_revision: 0,
+            pending_permissions: Vec::new(),
+            queued_prompts: Vec::new(),
+            connected: false,
+            generation_speed: GenerationSpeed::default(),
+        };
+        self.sessions
+            .write()
+            .expect("sessions lock")
+            .insert(record.id.clone(), snapshot);
         self.persistence.register_new(&record.id, 0);
         let _ = self.events_tx.send(WorkbenchEvent::SessionsChanged);
         Ok(record)
+    }
+
+    /// Reads the cached L1 summary for `session_id` from memory without scanning SQLite.
+    pub(crate) fn cached_session_ref_summary(
+        &self,
+        session_id: &str,
+    ) -> Option<crate::CachedSessionSummary> {
+        self.session_ref_summaries
+            .read()
+            .expect("session_ref_summaries lock")
+            .get(session_id)
+            .cloned()
+    }
+
+    /// Builds the compact L0 workspace/session overview across all regular projects without
+    /// cloning session snapshots or timelines.
+    pub(crate) fn workspace_l0_index(
+        &self,
+        focus_project_id: Option<&str>,
+        focus_session_id: Option<&str>,
+    ) -> String {
+        let projects = self.list_projects();
+        let sessions = self.sessions.read().expect("sessions lock");
+        let session_refs: Vec<&SessionViewSnapshot> = sessions
+            .values()
+            .filter(|s| {
+                !s.record.archived && !crate::remote::is_internal_project_id(&s.record.project_id)
+            })
+            .collect();
+        crate::remote::build_l0_workspace_index(
+            &projects,
+            &session_refs,
+            focus_project_id,
+            focus_session_id,
+        )
     }
 
     pub async fn list_native_sessions(
@@ -979,7 +1335,8 @@ impl WorkbenchService {
         let binary = self.binary(kind, &project.env).await?;
         tokio::time::timeout(
             std::time::Duration::from_secs(45),
-            self.provider(kind).list_sessions(Target::new(
+            self.provider(kind).list_sessions(self.agent_target(
+                kind,
                 &project.env,
                 &binary,
                 &project.root_path,
@@ -1001,13 +1358,15 @@ impl WorkbenchService {
             !summary.session_id.trim().is_empty() && !summary.cwd.trim().is_empty(),
             "原生会话无效"
         );
-        let mut sessions = self.sessions.write().unwrap();
-        if let Some(existing) = sessions.values().find(|s| {
-            s.record.project_id == project_id
-                && s.record.agent_kind == agent_kind
-                && s.record.native_session_id.as_deref() == Some(&summary.session_id)
-        }) {
-            return Ok(existing.record.clone());
+        {
+            let sessions = self.sessions.read().unwrap();
+            if let Some(existing) = sessions.values().find(|s| {
+                s.record.project_id == project_id
+                    && s.record.agent_kind == agent_kind
+                    && s.record.native_session_id.as_deref() == Some(&summary.session_id)
+            }) {
+                return Ok(existing.record.clone());
+            }
         }
 
         let now = chrono::Utc::now().to_rfc3339();
@@ -1036,27 +1395,7 @@ impl WorkbenchService {
             created_at: now.clone(),
             updated_at: summary.updated_at.unwrap_or(now),
         };
-        self.repo.upsert_session(&record)?;
-        sessions.insert(
-            record.id.clone(),
-            SessionViewSnapshot {
-                record: record.clone(),
-                config: SessionConfigState {
-                    ..self.provider(agent_kind).options()
-                },
-                commands: Vec::new(),
-                timeline: Arc::new(Vec::new()),
-                timeline_revision: 0,
-                pending_permissions: Vec::new(),
-                queued_prompts: Vec::new(),
-                connected: false,
-                generation_speed: GenerationSpeed::default(),
-            },
-        );
-        drop(sessions);
-        self.persistence.register_new(&record.id, 0);
-        let _ = self.events_tx.send(WorkbenchEvent::SessionsChanged);
-        Ok(record)
+        self.register_new_session(record)
     }
 
     pub async fn ensure_connected(self: &Arc<Self>, session_id: &str) -> Result<()> {
@@ -1107,10 +1446,28 @@ impl WorkbenchService {
                     .injection_for_env(&project.env, self)
                     .await?,
             ]
+        } else if self.agent_settings().todo_mcp_enabled {
+            match self
+                .remote
+                .mcp_hub
+                .injection_for_session_todo(&project.env, self, &record.id, &record.project_id)
+                .await
+            {
+                Ok(inj) => vec![inj],
+                Err(err) => {
+                    tracing::warn!(
+                        session_id = %record.id,
+                        %err,
+                        "failed to mount session todo MCP; continuing without todo tools"
+                    );
+                    Vec::new()
+                }
+            }
         } else {
             Vec::new()
         };
-        let target = Target::new(&project.env, &binary, &record.cwd)
+        let target = self
+            .agent_target(kind, &project.env, &binary, &record.cwd)
             .with_mcp_servers(&injected_mcp);
         let Connection { client, mut events } = self.provider(kind).connect(target).await?;
         let config = client
@@ -1231,6 +1588,12 @@ impl WorkbenchService {
                 };
                 // 释放 live 锁后再读写 sessions，避免逐 token 持有写锁并杜绝锁嵌套。
                 let mut auto_approve: Option<(Arc<dyn AgentClient>, RpcId, String)> = None;
+                let turn_usage_record = match &event {
+                    AgentEvent::TurnFinished {
+                        usage: Some(u), ..
+                    } => Some((kind, *u)),
+                    _ => None,
+                };
                 if let AgentEvent::PermissionRequested { request } = &event
                     && this.is_session_full_access(&sid)
                     && let Some(allow_id) = select_allow_option(request)
@@ -1265,29 +1628,27 @@ impl WorkbenchService {
                     }
                     continue;
                 }
-                let next_queued = match &event {
+                let settlement = match &event {
                     AgentEvent::TurnFinished {
                         stop_reason,
                         empty_reply,
                         ..
-                    } => {
-                        let settlement = if stop_reason == "cancelled" {
-                            TurnSettlement::Cancelled
-                        } else if stop_reason == "compacted" {
-                            TurnSettlement::Compacted
-                        } else if *empty_reply {
-                            TurnSettlement::EmptyReply
-                        } else {
-                            TurnSettlement::Completed
-                        };
-                        this.settle_turn(&sid, settlement)
-                    }
-                    AgentEvent::Error { .. } => this.settle_turn(&sid, TurnSettlement::Failed),
-                    AgentEvent::ProcessExited { .. } => {
-                        this.settle_turn(&sid, TurnSettlement::ProcessExited)
-                    }
+                    } => Some(if stop_reason == "cancelled" {
+                        TurnSettlement::Cancelled
+                    } else if stop_reason == "compacted" {
+                        TurnSettlement::Compacted
+                    } else if *empty_reply {
+                        TurnSettlement::EmptyReply
+                    } else {
+                        TurnSettlement::Completed
+                    }),
+                    AgentEvent::Error { .. } => Some(TurnSettlement::Failed),
+                    AgentEvent::ProcessExited { .. } => Some(TurnSettlement::ProcessExited),
                     _ => None,
                 };
+                let handoff_completed = settlement
+                    .map(|s| this.settle_turn_state(&sid, s))
+                    .unwrap_or(false);
                 match &event {
                     AgentEvent::MessageDelta { .. }
                     | AgentEvent::ThoughtDelta { .. }
@@ -1306,12 +1667,30 @@ impl WorkbenchService {
                         this.persist_session_async(&sid).await;
                     }
                 }
-                if let Some(queued) = next_queued {
-                    this.dispatch_prompt(PromptRequest::from_queued(
+                if let Some((turn_kind, turn_usage)) = turn_usage_record {
+                    this.record_daily_token_usage_async(turn_kind, turn_usage)
+                        .await;
+                    let _ = this.events_tx.send(WorkbenchEvent::DailyUsageUpdated);
+                }
+                if let Some(s) = settlement
+                    && let Some(queued) =
+                        this.next_queued_after_settlement(&sid, s, handoff_completed)
+                {
+                    let outcome = this.dispatch_prompt(PromptRequest::from_queued(
                         sid.clone(),
-                        queued,
+                        queued.clone(),
                         PromptDelivery::QueueIfBusy,
                     ));
+                    if matches!(outcome, PromptDispatchOutcome::Queued) {
+                        // A user prompt raced in right before dispatch: keep the popped item at
+                        // the front instead of demoting it to the tail.
+                        this.mutate_session(&sid, |s| {
+                            if let Some(pos) = s.queued_prompts.iter().rposition(|q| q.id == queued.id) {
+                                let item = s.queued_prompts.remove(pos);
+                                s.queued_prompts.insert(0, item);
+                            }
+                        });
+                    }
                 }
                 if exited {
                     break;
@@ -1510,16 +1889,65 @@ impl WorkbenchService {
         session_id: &str,
     ) -> Option<PromptDispatchOutcome> {
         let next = self.pop_next_queued_prompt(session_id)?;
-        let wire = next.wire_text.unwrap_or_else(|| next.text.clone());
-        Some(self.spawn_send_prompt_with_sessions(
+        Some(self.dispatch_queued_prompt_immediately(session_id, next))
+    }
+
+    /// Atomically pops a specific queued prompt by `queued_id` and steers it immediately into
+    /// the active turn (or promotes it to the front when the agent lacks live steering, or sends
+    /// it right away when idle).
+    pub fn steer_queued_prompt(
+        self: &Arc<Self>,
+        session_id: &str,
+        queued_id: &str,
+    ) -> Option<PromptDispatchOutcome> {
+        let target = self.take_queued_prompt(session_id, queued_id)?;
+        Some(self.dispatch_queued_prompt_immediately(session_id, target))
+    }
+
+    fn dispatch_queued_prompt_immediately(
+        self: &Arc<Self>,
+        session_id: &str,
+        prompt: QueuedPrompt,
+    ) -> PromptDispatchOutcome {
+        let wire = prompt.wire_text.unwrap_or_else(|| prompt.text.clone());
+        self.spawn_send_prompt_with_sessions(
             session_id.to_string(),
-            next.text,
+            prompt.text,
             wire,
-            next.vault_refs,
-            next.referenced_session_ids,
-            next.image_paths,
+            prompt.vault_refs,
+            prompt.referenced_session_ids,
+            prompt.image_paths,
             PromptDelivery::SteerImmediate,
-        ))
+        )
+    }
+
+    /// Atomically moves `from_id` to `target_id`'s position within `session_id`'s pending queue.
+    /// Returns `true` when the order actually changed.
+    pub fn reorder_queued_prompt(
+        &self,
+        session_id: &str,
+        from_id: &str,
+        target_id: &str,
+    ) -> bool {
+        if from_id == target_id {
+            return false;
+        }
+        let mut changed = false;
+        self.mutate_session(session_id, |s| {
+            let Some(from_idx) = s.queued_prompts.iter().position(|q| q.id == from_id) else {
+                return;
+            };
+            let Some(target_idx) = s.queued_prompts.iter().position(|q| q.id == target_id) else {
+                return;
+            };
+            if from_idx == target_idx {
+                return;
+            }
+            let item = s.queued_prompts.remove(from_idx);
+            s.queued_prompts.insert(target_idx, item);
+            changed = true;
+        });
+        changed
     }
 
     fn decrement_in_flight(&self, session_id: &str) -> usize {
@@ -1797,52 +2225,91 @@ impl WorkbenchService {
         }
         let this = self.clone();
         self.runtime.spawn(async move {
-            let connection = this
-                .live
-                .read()
-                .unwrap()
-                .get(&session_id)
-                .map(|session| (session.client.clone(), session.native_session_id.clone()));
-            if let Some((client, id)) = &connection
-                && let Err(err) = client.configure(id, key, &value).await
-            {
-                this.record_session_error(&session_id, format!("切换配置失败 · {err}"));
-                return;
-            }
-            // ACP may acknowledge the change without echoing a configuration event.
-            this.mutate_session(&session_id, |s| match key {
-                ConfigKey::Model => {
-                    s.config.model = Some(value.clone());
-                    s.record.model_id = Some(value);
-                }
-                ConfigKey::Mode => {
-                    s.config.mode = Some(value.clone());
-                    s.record.mode_id = Some(value);
-                }
-                ConfigKey::ThoughtLevel => {
-                    s.config.thought_level = Some(value.clone());
-                    s.record.thought_level = Some(value);
-                }
-            });
-            this.persist_session_record(&session_id);
-            if key == ConfigKey::Mode
-                && this.is_session_full_access(&session_id)
-                && let Some(pending) =
-                    this.with_session(&session_id, |s| s.pending_permissions.clone())
-            {
-                for req in pending {
-                    if let Some(allow_id) = select_allow_option(&req) {
-                        let _ = this.respond_permission(&session_id, req.request_id, &allow_id);
+            match this.apply_config_option_now(&session_id, key, value).await {
+                Ok(was_connected) => {
+                    if !was_connected {
+                        let _ = this.ensure_connected(&session_id).await;
                     }
                 }
-            }
-            if connection.is_none() {
-                let _ = this.ensure_connected(&session_id).await;
+                Err(err) => {
+                    this.record_session_error(&session_id, format!("切换配置失败 · {err}"));
+                }
             }
         });
     }
 
-    fn is_session_full_access(&self, session_id: &str) -> bool {
+    /// Synchronously applies a config option change to a session (pushing to the live CLI when
+    /// connected, persisting locally, and auto-approving pending permissions when entering
+    /// full-access). Returns `Ok(was_connected)` or an error if the live CLI rejected the change.
+    async fn apply_config_option_now(
+        self: &Arc<Self>,
+        session_id: &str,
+        key: ConfigKey,
+        value: String,
+    ) -> Result<bool> {
+        let connection = self
+            .live
+            .read()
+            .unwrap()
+            .get(session_id)
+            .map(|session| (session.client.clone(), session.native_session_id.clone()));
+        if let Some((client, id)) = &connection {
+            client.configure(id, key, &value).await?;
+        }
+        // ACP may acknowledge the change without echoing a configuration event.
+        self.mutate_session(session_id, |s| match key {
+            ConfigKey::Model => {
+                s.config.model = Some(value.clone());
+                s.record.model_id = Some(value);
+            }
+            ConfigKey::Mode => {
+                s.config.mode = Some(value.clone());
+                s.record.mode_id = Some(value);
+            }
+            ConfigKey::ThoughtLevel => {
+                s.config.thought_level = Some(value.clone());
+                s.record.thought_level = Some(value);
+            }
+        });
+        self.persist_session_record(session_id);
+        if key == ConfigKey::Mode
+            && self.is_session_full_access(session_id)
+            && let Some(pending) = self.with_session(session_id, |s| s.pending_permissions.clone())
+        {
+            for req in pending {
+                if let Some(allow_id) = select_allow_option(&req) {
+                    let _ = self.respond_permission(session_id, req.request_id, &allow_id);
+                }
+            }
+        }
+        Ok(connection.is_some())
+    }
+
+    /// Synchronously applies a permission mode change to a session. Returns `false` if a live CLI
+    /// rejected the mode transition.
+    pub(crate) async fn apply_session_mode_now(
+        self: &Arc<Self>,
+        session_id: &str,
+        mode: String,
+    ) -> bool {
+        match self
+            .apply_config_option_now(session_id, ConfigKey::Mode, mode.clone())
+            .await
+        {
+            Ok(_) => true,
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    session_id = %session_id,
+                    mode = %mode,
+                    "failed to push permission mode to live session"
+                );
+                false
+            }
+        }
+    }
+
+    pub(crate) fn is_session_full_access(&self, session_id: &str) -> bool {
         self.with_session(session_id, |snap| {
             let Some(full_mode) = self.provider(snap.record.agent_kind).full_access_mode() else {
                 return false;
@@ -1857,15 +2324,11 @@ impl WorkbenchService {
         .unwrap_or(false)
     }
 
-    pub fn disconnect_session(&self, session_id: &str) -> Result<()> {
+    fn disconnect_session_inner(&self, session_id: &str) -> Option<LiveSession> {
+        self.remote.mcp_hub.revoke_session(session_id);
         self.in_flight_turns.lock().unwrap().remove(session_id);
         self.cancel_requested_at.lock().unwrap().remove(session_id);
         let live = self.live.write().expect("live lock").remove(session_id);
-        if let Some(live) = live {
-            self.runtime.spawn(async move {
-                live.client.shutdown().await;
-            });
-        }
         self.mutate_session(session_id, |s| {
             s.connected = false;
             s.pending_permissions.clear();
@@ -1879,19 +2342,160 @@ impl WorkbenchService {
             }
         });
         self.persist_session(session_id);
+        live
+    }
+
+    pub fn disconnect_session(&self, session_id: &str) -> Result<()> {
+        if let Some(live) = self.disconnect_session_inner(session_id) {
+            self.runtime.spawn(async move {
+                live.client.shutdown().await;
+            });
+        }
         Ok(())
     }
 
-    pub async fn remove_session(&self, session_id: &str, delete_worktree: bool) -> Result<()> {
+    async fn disconnect_session_and_wait(&self, session_id: &str) {
+        if let Some(live) = self.disconnect_session_inner(session_id) {
+            live.client.shutdown().await;
+        }
+    }
+
+    /// Returns the distinct Agent CLI backends whose native sessions are exclusively bound to
+    /// `session_id` (not referenced by any other AIO session), ordered stably by `AgentKind::ALL`.
+    pub fn session_native_agents(&self, session_id: &str) -> Vec<AgentKind> {
+        let targets = self.collect_unshared_native_threads(session_id);
+        AgentKind::ALL
+            .into_iter()
+            .filter(|kind| targets.iter().any(|(k, _)| k == kind))
+            .collect()
+    }
+
+    /// Collects every `(AgentKind, native_session_id)` owned by `session_id` across both its
+    /// active record and multi-agent `agent_threads` history, skipping any pair still referenced
+    /// by another AIO session so deleting one session never harms another.
+    fn collect_unshared_native_threads(&self, session_id: &str) -> Vec<(AgentKind, String)> {
+        let mut owned: Vec<(AgentKind, String)> = Vec::new();
+        let mut push_unique = |kind: AgentKind, id: &str| {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() && !owned.iter().any(|(k, v)| *k == kind && v == trimmed) {
+                owned.push((kind, trimmed.to_owned()));
+            }
+        };
+
+        // Snapshot owned IDs and other sessions' referenced IDs without nesting locks.
+        let mut other_refs: std::collections::HashSet<(AgentKind, String)> =
+            std::collections::HashSet::new();
+        {
+            let sessions = self.sessions.read().expect("sessions lock");
+            for (sid, snap) in sessions.iter() {
+                if let Some(native_id) = snap.record.native_session_id.as_deref() {
+                    if sid == session_id {
+                        push_unique(snap.record.agent_kind, native_id);
+                    } else if !native_id.trim().is_empty() {
+                        other_refs.insert((snap.record.agent_kind, native_id.trim().to_owned()));
+                    }
+                }
+            }
+        }
+        {
+            let threads = self.agent_threads.read().expect("agent_threads lock");
+            for (sid, by_agent) in threads.iter() {
+                for (&kind, state) in by_agent {
+                    if let Some(native_id) = state.native_session_id.as_deref() {
+                        if sid == session_id {
+                            push_unique(kind, native_id);
+                        } else if !native_id.trim().is_empty() {
+                            other_refs.insert((kind, native_id.trim().to_owned()));
+                        }
+                    }
+                }
+            }
+        }
+
+        owned
+            .into_iter()
+            .filter(|pair| !other_refs.contains(pair))
+            .collect()
+    }
+
+    pub async fn remove_session(
+        &self,
+        session_id: &str,
+        delete_worktree: bool,
+        delete_native: bool,
+    ) -> Result<RemoveSessionReport> {
         let snap = self.session_snapshot(session_id);
         let shared_wt_count = self.worktree_shared_count(session_id);
-        let _ = self.disconnect_session(session_id);
+        let project = snap
+            .as_ref()
+            .and_then(|s| self.get_project(&s.record.project_id));
+        let native_targets = if delete_native {
+            self.collect_unshared_native_threads(session_id)
+        } else {
+            Vec::new()
+        };
+
+        // Always disconnect AND await child CLI shutdown first so Windows file locks on native
+        // stores and git worktrees are released before deletion runs.
+        self.disconnect_session_and_wait(session_id).await;
+
+        let mut report = RemoveSessionReport::default();
+        if delete_native
+            && !native_targets.is_empty()
+            && let Some(snap) = &snap
+        {
+            let env = project
+                .as_ref()
+                .map(|p| p.env.clone())
+                .unwrap_or(ExecutionEnv::Local);
+            // Fall back to project root / env home / "." when the session's original cwd/worktree
+            // has already been moved or removed so `codex app-server` still spawns cleanly.
+            let cleanup_cwd = if env.to_host_path(&snap.record.cwd).is_dir() {
+                snap.record.cwd.clone()
+            } else if let Some(proj) = &project
+                && env.to_host_path(&proj.root_path).is_dir()
+            {
+                proj.root_path.clone()
+            } else {
+                env.home_directory()
+                    .await
+                    .ok()
+                    .filter(|h| !h.trim().is_empty())
+                    .unwrap_or_else(|| ".".to_owned())
+            };
+            for (kind, native_id) in native_targets {
+                let binary = match self.binary_for_cleanup(kind, &env).await {
+                    Ok(b) => b,
+                    Err(err) => {
+                        report.native_failures.push((kind, err.to_string()));
+                        continue;
+                    }
+                };
+                let delete_fut = self
+                    .provider(kind)
+                    .delete_session(self.agent_target(kind, &env, &binary, &cleanup_cwd), &native_id);
+                match tokio::time::timeout(std::time::Duration::from_secs(15), delete_fut).await {
+                    Ok(Ok(())) => report.native_deleted += 1,
+                    Ok(Err(err)) => {
+                        tracing::warn!(%err, ?kind, %native_id, "failed to delete native CLI session");
+                        report.native_failures.push((kind, err.to_string()));
+                    }
+                    Err(_) => {
+                        tracing::warn!(?kind, %native_id, "timed out deleting native CLI session");
+                        report
+                            .native_failures
+                            .push((kind, "底层 CLI 清理超时（15s）".to_owned()));
+                    }
+                }
+            }
+        }
+
         // Only remove the worktree directory when no other session shares the same worktree path.
         if delete_worktree
             && shared_wt_count <= 1
             && let Some(snap) = &snap
             && snap.record.worktree_branch.is_some()
-            && let Some(project) = self.get_project(&snap.record.project_id)
+            && let Some(project) = &project
         {
             let _ = worktree::remove_worktree_auto(
                 &project.env,
@@ -1907,7 +2511,7 @@ impl WorkbenchService {
                 self.evict_session_state(session_id);
             })?;
         let _ = self.events_tx.send(WorkbenchEvent::SessionsChanged);
-        Ok(())
+        Ok(report)
     }
 
     fn evict_session_state(&self, session_id: &str) {
@@ -2033,6 +2637,70 @@ impl WorkbenchService {
         self.persist_session(session_id);
     }
 
+    /// Returns per-day token usage history from the in-memory ledger cache (hydrated from
+    /// SQLite `token_usage_daily` on startup and updated incrementally on `TurnFinished`,
+    /// never locking SQLite on the UI thread).
+    pub fn list_daily_token_usage(
+        &self,
+        agent_kind: Option<AgentKind>,
+    ) -> Vec<DailyTokenUsageRecord> {
+        let guard = self.daily_token_usage.read().unwrap();
+        guard
+            .values()
+            .filter(|rec| agent_kind.is_none_or(|k| rec.agent_kind == k))
+            .cloned()
+            .collect()
+    }
+
+    async fn record_daily_token_usage_async(
+        self: &Arc<Self>,
+        agent_kind: AgentKind,
+        usage: aio_agent::TurnUsage,
+    ) {
+        if usage.input_tokens == 0
+            && usage.output_tokens == 0
+            && usage.thought_tokens == 0
+            && usage.cached_read_tokens == 0
+        {
+            return;
+        }
+        let local_date = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let date_for_db = local_date.clone();
+        let this = Arc::clone(self);
+        let res = tokio::task::spawn_blocking(move || {
+            this.repo
+                .record_daily_token_usage(&date_for_db, agent_kind, &usage)
+        })
+        .await;
+        match res {
+            Ok(Ok(())) => {
+                let mut guard = self.daily_token_usage.write().unwrap();
+                let entry = guard
+                    .entry((local_date.clone(), agent_kind.id()))
+                    .or_insert_with(|| DailyTokenUsageRecord {
+                        local_date,
+                        agent_kind,
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        thought_tokens: 0,
+                        cached_tokens: 0,
+                        turns: 0,
+                    });
+                entry.input_tokens = entry.input_tokens.saturating_add(usage.input_tokens);
+                entry.output_tokens = entry.output_tokens.saturating_add(usage.output_tokens);
+                entry.thought_tokens = entry.thought_tokens.saturating_add(usage.thought_tokens);
+                entry.cached_tokens = entry.cached_tokens.saturating_add(usage.cached_read_tokens);
+                entry.turns = entry.turns.saturating_add(1);
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(%err, ?agent_kind, "failed to persist daily token usage");
+            }
+            Err(join_err) => {
+                tracing::warn!(%join_err, ?agent_kind, "daily token usage persistence task failed");
+            }
+        }
+    }
+
     /// Offloads `persist_session_record` onto Tokio's blocking pool so async worker threads
     /// never block on the global SQLite connection mutex or disk fsync.
     async fn persist_session_record_async(self: &Arc<Self>, session_id: &str) {
@@ -2057,11 +2725,12 @@ impl WorkbenchService {
 
     /// Unified turn-settlement handler shared by `TurnFinished`, `Error`, and `ProcessExited`.
     /// Guarantees `in_flight_turns` cleanup and pending handoff fallback on every terminal event.
-    fn settle_turn(
+    /// Returns `true` when a pending handoff switch consumed this settlement.
+    fn settle_turn_state(
         self: &Arc<Self>,
         session_id: &str,
         settlement: TurnSettlement,
-    ) -> Option<QueuedPrompt> {
+    ) -> bool {
         self.in_flight_turns.lock().unwrap().remove(session_id);
         self.cancel_requested_at.lock().unwrap().remove(session_id);
         match settlement {
@@ -2084,14 +2753,42 @@ impl WorkbenchService {
                 | TurnSettlement::Failed
                 | TurnSettlement::ProcessExited
         );
-        if self.complete_pending_handoff_switch(session_id, fallback) {
+        self.complete_pending_handoff_switch(session_id, fallback)
+    }
+
+    fn next_queued_after_settlement(
+        &self,
+        session_id: &str,
+        settlement: TurnSettlement,
+        handoff_completed: bool,
+    ) -> Option<QueuedPrompt> {
+        if handoff_completed || settlement != TurnSettlement::Completed {
             return None;
         }
-        if settlement == TurnSettlement::Completed {
-            self.pop_next_queued_prompt(session_id)
-        } else {
-            None
+        if self.last_assistant_reply_awaits_choice(session_id) {
+            return None;
         }
+        self.pop_next_queued_prompt(session_id)
+    }
+
+    #[cfg(test)]
+    fn settle_turn(
+        self: &Arc<Self>,
+        session_id: &str,
+        settlement: TurnSettlement,
+    ) -> Option<QueuedPrompt> {
+        let handoff_completed = self.settle_turn_state(session_id, settlement);
+        self.next_queued_after_settlement(session_id, settlement, handoff_completed)
+    }
+
+    /// Returns `true` when the latest assistant reply in the current turn is an interactive
+    /// multiple-choice prompt awaiting a direct user selection.
+    fn last_assistant_reply_awaits_choice(&self, session_id: &str) -> bool {
+        let sessions = self.sessions.read().unwrap();
+        let Some(session) = sessions.get(session_id) else {
+            return false;
+        };
+        crate::last_assistant_reply_awaits_choice(&session.timeline)
     }
 
     /// Persists only `sessions` metadata row through the per-session persistence coordinator.
@@ -2347,7 +3044,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn steer_immediate_bypasses_queue_for_agy_and_prioritizes_for_codex() {
+    async fn steer_immediate_bypasses_queue_for_both_agy_and_codex() {
         let db = Database::open_in_memory().expect("db");
         let svc =
             WorkbenchService::new(db, tokio::runtime::Handle::current(), registry()).expect("svc");
@@ -2355,7 +3052,7 @@ mod tests {
             .add_project("demo".into(), "/tmp/demo".into(), ExecutionEnv::Local)
             .expect("add project");
 
-        // Agy supports live steering: SteerImmediate must NOT queue behind active turn.
+        // Agy supports live steering: SteerImmediate bypasses queue while QueueIfBusy queues.
         let agy_session = svc
             .create_session(&project.id, AgentKind::Agy, None, false, None, Vec::new())
             .await
@@ -2367,13 +3064,15 @@ mod tests {
             .lock()
             .unwrap()
             .insert(agy_session.id.clone(), 1);
-        let outcome = svc.spawn_send_prompt_with_delivery(
-            agy_session.id.clone(),
-            "先只改接口层".into(),
-            Vec::new(),
-            PromptDelivery::SteerImmediate,
+        assert_eq!(
+            svc.spawn_send_prompt_with_delivery(
+                agy_session.id.clone(),
+                "先只改接口层".into(),
+                Vec::new(),
+                PromptDelivery::SteerImmediate,
+            ),
+            PromptDispatchOutcome::Steered
         );
-        assert_eq!(outcome, PromptDispatchOutcome::Steered);
         assert!(
             svc.session_snapshot(&agy_session.id)
                 .expect("snap")
@@ -2381,7 +3080,8 @@ mod tests {
                 .is_empty()
         );
 
-        // Codex does not support concurrent steering: SteerImmediate places at front of queue.
+        // Codex App Server v2 also supports live steering (`turn/steer`): QueueIfBusy queues,
+        // SteerImmediate steers directly without queueing.
         let mut settings = svc.agent_settings();
         settings.agents.get_mut(&AgentKind::Codex).unwrap().enabled = true;
         svc.save_agent_settings(settings).expect("enable codex");
@@ -2399,6 +3099,10 @@ mod tests {
         svc.mutate_session(&codex_session.id, |s| {
             s.record.status = SessionStatus::Running;
         });
+        svc.in_flight_turns
+            .lock()
+            .unwrap()
+            .insert(codex_session.id.clone(), 1);
         assert_eq!(
             svc.spawn_send_prompt_with_delivery(
                 codex_session.id.clone(),
@@ -2411,19 +3115,150 @@ mod tests {
         assert_eq!(
             svc.spawn_send_prompt_with_delivery(
                 codex_session.id.clone(),
-                "优先插队".into(),
+                "运行中直接插话".into(),
                 Vec::new(),
                 PromptDelivery::SteerImmediate,
             ),
-            PromptDispatchOutcome::PrioritizedInQueue
+            PromptDispatchOutcome::Steered
         );
         let queued = svc
             .session_snapshot(&codex_session.id)
             .expect("snap")
             .queued_prompts;
-        assert_eq!(queued.len(), 2);
-        assert_eq!(queued[0].text, "优先插队");
-        assert_eq!(queued[1].text, "普通排队");
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].text, "普通排队");
+    }
+
+    #[tokio::test]
+    async fn reorder_and_steer_specific_queued_prompt() {
+        let db = Database::open_in_memory().expect("db");
+        let svc =
+            WorkbenchService::new(db, tokio::runtime::Handle::current(), registry()).expect("svc");
+        let project = svc
+            .add_project("demo".into(), "/tmp/demo".into(), ExecutionEnv::Local)
+            .expect("add project");
+
+        let agy_session = svc
+            .create_session(&project.id, AgentKind::Agy, None, false, None, Vec::new())
+            .await
+            .expect("create agy");
+        svc.mutate_session(&agy_session.id, |s| {
+            s.record.status = SessionStatus::Running;
+        });
+        svc.in_flight_turns
+            .lock()
+            .unwrap()
+            .insert(agy_session.id.clone(), 1);
+
+        for text in ["A", "B", "C", "D"] {
+            assert_eq!(
+                svc.spawn_send_prompt_with_delivery(
+                    agy_session.id.clone(),
+                    text.into(),
+                    Vec::new(),
+                    PromptDelivery::QueueIfBusy,
+                ),
+                PromptDispatchOutcome::Queued
+            );
+        }
+        let ids: Vec<String> = svc
+            .session_snapshot(&agy_session.id)
+            .expect("snap")
+            .queued_prompts
+            .into_iter()
+            .map(|q| q.id)
+            .collect();
+
+        // Drag #1 (A) onto #3 (C) -> [B, C, A, D]
+        assert!(svc.reorder_queued_prompt(&agy_session.id, &ids[0], &ids[2]));
+        let texts: Vec<String> = svc
+            .session_snapshot(&agy_session.id)
+            .expect("snap")
+            .queued_prompts
+            .into_iter()
+            .map(|q| q.text)
+            .collect();
+        assert_eq!(texts, vec!["B", "C", "A", "D"]);
+
+        // Drag #4 (D) onto #1 (B) -> [D, B, C, A]
+        assert!(svc.reorder_queued_prompt(&agy_session.id, &ids[3], &ids[1]));
+        let texts: Vec<String> = svc
+            .session_snapshot(&agy_session.id)
+            .expect("snap")
+            .queued_prompts
+            .into_iter()
+            .map(|q| q.text)
+            .collect();
+        assert_eq!(texts, vec!["D", "B", "C", "A"]);
+
+        // Same-id or missing-id reorder is a no-op
+        assert!(!svc.reorder_queued_prompt(&agy_session.id, &ids[1], &ids[1]));
+        assert!(!svc.reorder_queued_prompt(&agy_session.id, "missing", &ids[1]));
+
+        // Steer specific middle item C (ids[2]) immediately -> leaves [D, B, A]
+        assert_eq!(
+            svc.steer_queued_prompt(&agy_session.id, &ids[2]),
+            Some(PromptDispatchOutcome::Steered)
+        );
+        let texts: Vec<String> = svc
+            .session_snapshot(&agy_session.id)
+            .expect("snap")
+            .queued_prompts
+            .into_iter()
+            .map(|q| q.text)
+            .collect();
+        assert_eq!(texts, vec!["D", "B", "A"]);
+        assert!(svc.steer_queued_prompt(&agy_session.id, &ids[2]).is_none());
+
+        // Codex also supports live steering via `turn/steer`: steering a later item removes it
+        // from the queue and dispatches immediately while preserving remaining queued items.
+        let mut settings = svc.agent_settings();
+        settings.agents.get_mut(&AgentKind::Codex).unwrap().enabled = true;
+        svc.save_agent_settings(settings).expect("enable codex");
+        let codex_session = svc
+            .create_session(
+                &project.id,
+                AgentKind::Codex,
+                None,
+                false,
+                None,
+                Vec::new(),
+            )
+            .await
+            .expect("create codex");
+        svc.mutate_session(&codex_session.id, |s| {
+            s.record.status = SessionStatus::Running;
+        });
+        svc.in_flight_turns
+            .lock()
+            .unwrap()
+            .insert(codex_session.id.clone(), 1);
+        for text in ["一", "二", "三"] {
+            svc.spawn_send_prompt_with_delivery(
+                codex_session.id.clone(),
+                text.into(),
+                Vec::new(),
+                PromptDelivery::QueueIfBusy,
+            );
+        }
+        let third_id = svc
+            .session_snapshot(&codex_session.id)
+            .expect("snap")
+            .queued_prompts[2]
+            .id
+            .clone();
+        assert_eq!(
+            svc.steer_queued_prompt(&codex_session.id, &third_id),
+            Some(PromptDispatchOutcome::Steered)
+        );
+        let texts: Vec<String> = svc
+            .session_snapshot(&codex_session.id)
+            .expect("snap")
+            .queued_prompts
+            .into_iter()
+            .map(|q| q.text)
+            .collect();
+        assert_eq!(texts, vec!["一", "二"]);
     }
 
     #[test]
@@ -2856,7 +3691,7 @@ mod tests {
         let wts = svc.list_project_worktrees(&project.id);
         assert_eq!(wts.len(), 1);
         assert_eq!(wts[0].session_count, 2);
-        svc.remove_session(&w1.id, true).await.unwrap();
+        svc.remove_session(&w1.id, true, false).await.unwrap();
         assert_eq!(svc.worktree_shared_count(&w2.id), 1);
     }
 
@@ -3083,5 +3918,251 @@ mod tests {
         let snap = svc.session_snapshot(&session.id).expect("snapshot");
         assert_eq!(snap.record.status, SessionStatus::Interrupted);
         assert!(!svc.in_flight_turns.lock().unwrap().contains_key(&session.id));
+    }
+
+    #[tokio::test]
+    async fn pins_and_unpins_projects_with_persistence_and_ordering() {
+        let db = Database::open_in_memory().expect("db");
+        let svc = WorkbenchService::new(db.clone(), tokio::runtime::Handle::current(), registry())
+            .expect("svc");
+        let p1 = svc
+            .add_project("alpha".into(), "/tmp/alpha".into(), ExecutionEnv::Local)
+            .expect("p1");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let p2 = svc
+            .add_project("beta".into(), "/tmp/beta".into(), ExecutionEnv::Local)
+            .expect("p2");
+
+        let initial = svc.list_projects();
+        assert_eq!(initial[0].id, p2.id);
+        assert_eq!(initial[1].id, p1.id);
+
+        let pinned = svc.set_project_pinned(&p1.id, true).expect("pin p1");
+        assert!(pinned.pinned);
+        let ordered = svc.list_projects();
+        assert_eq!(ordered[0].id, p1.id);
+        assert!(ordered[0].pinned);
+
+        // Reloading from SQLite preserves pinned flag and ordering.
+        let reloaded =
+            WorkbenchService::new(db, tokio::runtime::Handle::current(), registry()).expect("reload");
+        let persisted = reloaded.list_projects();
+        assert_eq!(persisted[0].id, p1.id);
+        assert!(persisted[0].pinned);
+
+        // Unpinning returns p1 below newer p2; nonexistent project ID errors cleanly.
+        let unpinned = reloaded.set_project_pinned(&p1.id, false).expect("unpin p1");
+        assert!(!unpinned.pinned);
+        assert_eq!(reloaded.list_projects()[0].id, p2.id);
+        assert!(reloaded.set_project_pinned("missing-id", true).is_err());
+    }
+
+    #[tokio::test]
+    async fn remove_session_cleans_unshared_native_threads_and_reports_failures() {
+        struct RecordingDeleteProvider {
+            kind: AgentKind,
+            deleted: Arc<std::sync::Mutex<Vec<String>>>,
+            fail_id: Option<&'static str>,
+        }
+
+        #[aio_agent::async_trait]
+        impl aio_agent::AgentProvider for RecordingDeleteProvider {
+            fn kind(&self) -> AgentKind {
+                self.kind
+            }
+            fn protocol(&self) -> &'static str {
+                "Fake"
+            }
+            fn options(&self) -> SessionConfigState {
+                SessionConfigState::default()
+            }
+            async fn probe(&self, _: aio_agent::Target<'_>, _: &mut aio_agent::AgentReport) -> Result<()> {
+                Ok(())
+            }
+            async fn list_sessions(&self, _: aio_agent::Target<'_>) -> Result<Vec<NativeSessionSummary>> {
+                Ok(Vec::new())
+            }
+            async fn delete_session(&self, _: aio_agent::Target<'_>, session_id: &str) -> Result<()> {
+                if self.fail_id == Some(session_id) {
+                    bail!("mock cli delete error");
+                }
+                self.deleted.lock().unwrap().push(session_id.to_owned());
+                Ok(())
+            }
+            async fn connect(&self, _: aio_agent::Target<'_>) -> Result<Connection> {
+                bail!("unused")
+            }
+        }
+
+        let agy_deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let codex_deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reg = AgentRegistry::new([
+            Arc::new(RecordingDeleteProvider {
+                kind: AgentKind::Agy,
+                deleted: Arc::clone(&agy_deleted),
+                fail_id: None,
+            }) as Arc<dyn aio_agent::AgentProvider>,
+            Arc::new(RecordingDeleteProvider {
+                kind: AgentKind::Codex,
+                deleted: Arc::clone(&codex_deleted),
+                fail_id: Some("codex-fail"),
+            }),
+        ])
+        .unwrap();
+
+        let db = Database::open_in_memory().expect("db");
+        let svc = WorkbenchService::new(db, tokio::runtime::Handle::current(), reg).expect("svc");
+        // Configure explicit binary paths so `binary_for_cleanup` doesn't depend on host PATH.
+        let mut settings = svc.agent_settings();
+        for kind in AgentKind::ALL {
+            if let Some(cfg) = settings.agents.get_mut(&kind) {
+                cfg.enabled = true;
+                cfg.local_path = Some("/bin/true".into());
+            }
+        }
+        svc.save_agent_settings(settings).unwrap();
+
+        let project = svc
+            .add_project("demo".into(), "/tmp/demo".into(), ExecutionEnv::Local)
+            .expect("project");
+
+        // Session A holds both an exclusive Agy thread, an exclusive Codex thread, and a shared Agy thread won't apply here.
+        let s_keep = svc
+            .create_session(&project.id, AgentKind::Agy, Some("keep".into()), false, None, vec![])
+            .await
+            .unwrap();
+        let s_shared = svc
+            .create_session(&project.id, AgentKind::Agy, Some("shared".into()), false, None, vec![])
+            .await
+            .unwrap();
+        let s_multi = svc
+            .create_session(&project.id, AgentKind::Agy, Some("multi".into()), false, None, vec![])
+            .await
+            .unwrap();
+        let s_fail = svc
+            .create_session(&project.id, AgentKind::Codex, Some("fail".into()), false, None, vec![])
+            .await
+            .unwrap();
+
+        svc.mutate_session(&s_keep.id, |s| {
+            s.record.native_session_id = Some("agy-shared".into());
+        });
+        svc.mutate_session(&s_shared.id, |s| {
+            s.record.native_session_id = Some("agy-shared".into());
+        });
+        svc.mutate_session(&s_multi.id, |s| {
+            s.record.native_session_id = Some("agy-exclusive".into());
+        });
+        svc.agent_threads
+            .write()
+            .unwrap()
+            .entry(s_multi.id.clone())
+            .or_default()
+            .insert(
+                AgentKind::Codex,
+                crate::AgentThreadState {
+                    native_session_id: Some("codex-exclusive".into()),
+                    synced_timeline_len: 2,
+                },
+            );
+        svc.mutate_session(&s_fail.id, |s| {
+            s.record.native_session_id = Some("codex-fail".into());
+        });
+
+        // 1. Shared native ID is excluded from `session_native_agents` and not deleted.
+        assert!(svc.session_native_agents(&s_shared.id).is_empty());
+        let rep_shared = svc.remove_session(&s_shared.id, false, true).await.unwrap();
+        assert_eq!(rep_shared.native_deleted, 0);
+        assert!(agy_deleted.lock().unwrap().is_empty());
+
+        // 2. Unchecked (`delete_native = false`) leaves native threads untouched.
+        assert_eq!(
+            svc.session_native_agents(&s_multi.id),
+            vec![AgentKind::Agy, AgentKind::Codex]
+        );
+        // First test unchecked on s_keep (now exclusive since s_shared was removed).
+        assert_eq!(svc.session_native_agents(&s_keep.id), vec![AgentKind::Agy]);
+        let rep_skip = svc.remove_session(&s_keep.id, false, false).await.unwrap();
+        assert_eq!(rep_skip.native_deleted, 0);
+        assert!(agy_deleted.lock().unwrap().is_empty());
+
+        // 3. Checked (`delete_native = true`) cleans BOTH Agy and Codex native threads on s_multi.
+        let rep_multi = svc.remove_session(&s_multi.id, false, true).await.unwrap();
+        assert_eq!(rep_multi.native_deleted, 2);
+        assert!(rep_multi.native_failures.is_empty());
+        assert_eq!(agy_deleted.lock().unwrap().as_slice(), ["agy-exclusive"]);
+        assert_eq!(codex_deleted.lock().unwrap().as_slice(), ["codex-exclusive"]);
+
+        // 4. Provider failure still deletes the AIO session and reports the exact failure.
+        let rep_fail = svc.remove_session(&s_fail.id, false, true).await.unwrap();
+        assert_eq!(rep_fail.native_deleted, 0);
+        assert_eq!(rep_fail.native_failures.len(), 1);
+        assert_eq!(rep_fail.native_failures[0].0, AgentKind::Codex);
+        assert!(rep_fail.native_failures[0].1.contains("mock cli delete error"));
+        assert!(svc.session_snapshot(&s_fail.id).is_none());
+    }
+
+    #[tokio::test]
+    async fn settle_turn_pauses_queued_prompts_when_agent_awaits_interactive_choice() {
+        let db = Database::open_in_memory().expect("db");
+        let svc = WorkbenchService::new(
+            db,
+            tokio::runtime::Handle::current(),
+            registry(),
+        )
+        .expect("svc");
+        let project = svc
+            .add_project("demo".into(), "/tmp/demo".into(), ExecutionEnv::Local)
+            .expect("project");
+        let session = svc
+            .create_session(&project.id, AgentKind::Agy, Some("choice".into()), false, None, vec![])
+            .await
+            .unwrap();
+
+        svc.mutate_session(&session.id, |s| {
+            s.push_timeline(TimelineItem::AssistantMessage {
+                id: "m-choice".into(),
+                text: "你更倾向哪种方案？\n\n- [1] (Recommended) 方案 A\n- [2] 方案 B".into(),
+                agent_kind: Some(AgentKind::Agy),
+            });
+            s.queued_prompts.push(QueuedPrompt {
+                id: "q-pause".into(),
+                text: "下一条排队消息".into(),
+                wire_text: None,
+                vault_refs: Vec::new(),
+                referenced_session_ids: Vec::new(),
+                image_paths: Vec::new(),
+            });
+        });
+
+        let popped_choice = svc.settle_turn(&session.id, TurnSettlement::Completed);
+        assert!(popped_choice.is_none(), "queue must pause on ask_question");
+        assert_eq!(
+            svc.session_snapshot(&session.id).unwrap().queued_prompts.len(),
+            1
+        );
+
+        // Once the user answers and the assistant finishes a normal reply, the queue resumes.
+        svc.mutate_session(&session.id, |s| {
+            s.push_timeline(TimelineItem::UserMessage {
+                id: "u-ans".into(),
+                text: "1".into(),
+                image_paths: Vec::new(),
+                vault_refs: Vec::new(),
+            });
+            s.push_timeline(TimelineItem::AssistantMessage {
+                id: "m-done".into(),
+                text: "已按方案 A 完成：\n1. 修改了代码\n2. 通过了测试".into(),
+                agent_kind: Some(AgentKind::Agy),
+            });
+        });
+        let popped_normal = svc.settle_turn(&session.id, TurnSettlement::Completed);
+        assert_eq!(popped_normal.unwrap().id, "q-pause");
+        assert!(
+            svc.session_snapshot(&session.id)
+                .unwrap()
+                .queued_prompts
+                .is_empty()
+        );
     }
 }

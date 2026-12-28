@@ -81,6 +81,12 @@ pub const SHORTCUT_CATALOG: &[ShortcutEntry] = &[
     },
     ShortcutEntry {
         category: ShortcutCategory::Global,
+        title: "展开 / 收起待办需求池",
+        description: "在任意工作域右侧打开轻量需求池，支持对话 MCP 自动记录、手动管理与一键开始实现",
+        keys: &["Ctrl+Shift+T"],
+    },
+    ShortcutEntry {
+        category: ShortcutCategory::Global,
         title: "知识库快捷调用",
         description: "随时秒搜密码、常用命令、笔记与链接，直输终端或脱敏引用给 AI",
         keys: &["Ctrl+Shift+K"],
@@ -119,13 +125,13 @@ pub const SHORTCUT_CATALOG: &[ShortcutEntry] = &[
     ShortcutEntry {
         category: ShortcutCategory::Agent,
         title: "发送消息",
-        description: "在提示词输入框中发送当前消息给智能体（执行中按 Enter 加入队列）",
+        description: "发送当前消息给智能体（执行中按默认设置加入队列或立即插话）",
         keys: &["Enter"],
     },
     ShortcutEntry {
         category: ShortcutCategory::Agent,
-        title: "运行中立即插话",
-        description: "智能体执行期间立即插入补充指令，无需等待当前轮次结束",
+        title: "运行中插话 / 切换排队",
+        description: "智能体执行期间执行与 Enter 相反的发送方式（默认立即插话；草稿为空时将队首消息立即插话）",
         keys: &["Alt+M"],
     },
     ShortcutEntry {

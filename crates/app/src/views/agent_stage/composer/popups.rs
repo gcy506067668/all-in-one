@@ -173,6 +173,23 @@ impl AioApp {
     ) -> impl IntoElement {
         let prefix = slot.id_prefix();
         let slot_project_id = self.project_id_for(slot);
+        let has_cross_project_todo = at_suggestions.iter().any(|item| {
+            matches!(
+                item,
+                AtMentionSuggestion::Todo(todo)
+                    if todo.project_id.as_deref().is_some_and(|pid| slot_project_id.as_deref() != Some(pid))
+            )
+        });
+        let todo_project_names: std::collections::HashMap<String, String> =
+            if has_cross_project_todo {
+                self.service
+                    .list_projects()
+                    .into_iter()
+                    .map(|p| (p.id, p.name))
+                    .collect()
+            } else {
+                std::collections::HashMap::new()
+            };
                             div()
                                 .w_full()
                                 .min_w_0()
@@ -195,6 +212,30 @@ impl AioApp {
                                     let item_click = item.clone();
                                     let (row_icon, icon_col, primary_label, secondary_label, badge_text) =
                                         match &item {
+                                            AtMentionSuggestion::Todo(todo) => {
+                                                let mut meta = vec![
+                                                    format!("{}优先级", todo.priority.label()),
+                                                    todo.status.label().to_owned(),
+                                                ];
+                                                if let Some(pid) = &todo.project_id
+                                                    && slot_project_id.as_deref() != Some(pid.as_str())
+                                                    && let Some(name) = todo_project_names.get(pid)
+                                                {
+                                                    meta.push(name.clone());
+                                                }
+                                                let badge = if todo.status.is_open() {
+                                                    "需求".to_owned()
+                                                } else {
+                                                    format!("需求·{}", todo.status.label())
+                                                };
+                                                (
+                                                    IconName::Inbox,
+                                                    ACCENT_BLUE,
+                                                    todo.title.clone(),
+                                                    Some(meta.join(" · ")),
+                                                    Some(badge),
+                                                )
+                                            }
                                             AtMentionSuggestion::Session(sess) => {
                                                 let cross_project = slot_project_id
                                                     .as_deref()

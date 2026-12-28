@@ -64,32 +64,6 @@ impl CodeSnippetRef {
             && self.end_line == other.end_line
     }
 
-    /// Multi-line hover preview displayed in the chip tooltip.
-    pub fn tooltip_preview(&self) -> String {
-        let mut out = self.location_label();
-        let mut preview_lines = Vec::new();
-        let mut chars_left = 480usize;
-        let total_lines = self.content.lines().count();
-        for (idx, line) in self.content.lines().take(8).enumerate() {
-            let trimmed = line.trim_end_matches('\r');
-            let take: String = trimmed.chars().take(chars_left).collect();
-            let used = take.chars().count();
-            chars_left = chars_left.saturating_sub(used);
-            preview_lines.push(take);
-            if chars_left == 0 || idx == 7 {
-                break;
-            }
-        }
-        if !preview_lines.is_empty() {
-            out.push('\n');
-            out.push_str(&preview_lines.join("\n"));
-            if total_lines > preview_lines.len() || self.truncated {
-                out.push_str("\n...");
-            }
-        }
-        out
-    }
-
     /// Formats the snippet into a clean Markdown fenced block for the outgoing Agent prompt.
     pub fn format_for_prompt(&self) -> String {
         let fence = safe_backtick_fence(&self.content);

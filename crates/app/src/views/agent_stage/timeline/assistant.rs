@@ -145,12 +145,12 @@ impl AioApp {
         let rev = rctx.timeline_revision;
 
         {
-            let mut cache = self.assistant_reply_cache.borrow_mut();
+            let cache = self.assistant_reply_cache.borrow();
             // O(1) fast path: unchanged immutable snapshot buffer skips hashing long replies on hover/scroll.
             if let Some(hit) = cache.get(&key).and_then(|entry| {
                 (entry.text_len == text_len
-                    && entry.text_ptr == text_ptr
-                    && entry.timeline_revision == rev
+                    && entry.text_ptr.get() == text_ptr
+                    && entry.timeline_revision.get() == rev
                     && (!allow_interactive_choices || entry.interactive_checked)
                     && (is_streaming || entry.inline_images_checked))
                     .then(|| Rc::clone(entry))
@@ -165,15 +165,10 @@ impl AioApp {
                     && (is_streaming || entry.inline_images_checked))
                     .then(|| Rc::clone(entry))
             }) {
-                // Refresh pointer/revision so subsequent frames hit the O(1) fast path.
-                if hit.text_ptr != text_ptr || hit.timeline_revision != rev {
-                    let mut refreshed = (*hit).clone();
-                    refreshed.text_ptr = text_ptr;
-                    refreshed.timeline_revision = rev;
-                    let updated = Rc::new(refreshed);
-                    cache.insert(key, Rc::clone(&updated));
-                    return updated;
-                }
+                // Refresh pointer/revision in-place via Cell so historical messages never
+                // deep-clone CachedReplyMeta or break normalized_markdown pointer stability.
+                hit.text_ptr.set(text_ptr);
+                hit.timeline_revision.set(rev);
                 return hit;
             }
         }
@@ -228,8 +223,8 @@ impl AioApp {
         };
         let entry = Rc::new(CachedReplyMeta {
             text_len,
-            text_ptr,
-            timeline_revision: rev,
+            text_ptr: std::cell::Cell::new(text_ptr),
+            timeline_revision: std::cell::Cell::new(rev),
             text_hash,
             inline_images,
             inline_images_checked,
@@ -272,6 +267,16 @@ impl AioApp {
         let copy_key = format!("msg-{idx}");
         let is_copied = self.copied_key.as_deref() == Some(copy_key.as_str());
         let copy_sid = session_id.to_owned();
+        let todo_sid = session_id.to_owned();
+        let wiki_sid = session_id.to_owned();
+        let select_sid = session_id.to_owned();
+        let toggle_sid = session_id.to_owned();
+        let is_wiki_session = rctx.is_wiki_session;
+        let is_selecting = self.is_timeline_selecting(session_id);
+        let is_selected = is_selecting && self.timeline_selected_indices.contains(&idx);
+        let can_select_this = !is_streaming && !text.trim().is_empty();
+        let todo_slot = rctx.slot;
+        let wiki_slot = rctx.slot;
         let copy_key_click = copy_key.clone();
         let interactive_prompt = allow_interactive_choices
             .then(|| meta.interactive_prompt.clone())
@@ -291,11 +296,20 @@ impl AioApp {
         let always_show_actions = is_copied || !meta.shell_blocks.is_empty();
 
         // Clean borderless editorial column directly on canvas (ChatTranscript ADE flow)
-        div()
+        let body_col = div()
             .group(msg_group.clone())
-            .w_full()
+            .flex_1()
+            .min_w_0()
             .px_1()
             .py_0p5()
+            .when(is_selected, |col| {
+                col.px_3()
+                    .py_2()
+                    .rounded(px(crate::theme::RADIUS_LG))
+                    .bg(c(crate::theme::ACCENT_BLUE_BG))
+                    .border_1()
+                    .border_color(c(crate::theme::ACCENT_BLUE_BORDER))
+            })
             .flex()
             .flex_col()
             .gap_2p5()
@@ -303,39 +317,95 @@ impl AioApp {
                 col.child(super::render_agent_speaker_header(kind).px_0())
             })
             .when(!markdown_body.trim().is_empty(), |d| {
-                let tv_state = self.cached_timeline_text_view(
-                    rctx,
-                    format!("md-{session_id}-{idx}"),
-                    true,
-                    markdown_body,
-                    || markdown_body.to_owned(),
-                    cx,
-                );
-                d.child(
-                    div()
+                let segments =
+                    crate::views::markdown::split_markdown_mermaid_segments(markdown_body);
+                if segments.len() == 1
+                    && let crate::views::markdown::MarkdownSegment::Prose(prose) = segments[0]
+                {
+                    let tv_state = self.cached_timeline_text_view(
+                        rctx,
+                        format!("md-{session_id}-{idx}"),
+                        true,
+                        prose,
+                        || prose.to_owned(),
+                        cx,
+                    );
+                    d.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .typo_body()
+                            .text_color(c(crate::theme::TEXT_PROSE))
+                            .child(
+                                apply_prose_text_view(TextView::new(&tv_state))
+                                    .selectable(true)
+                                    .on_link_click(move |href, _ev, window, cx| {
+                                        let target = href.to_string();
+                                        if target.starts_with("http://")
+                                            || target.starts_with("https://")
+                                        {
+                                            cx.open_url(&target);
+                                            return;
+                                        }
+                                        if let Some(app) = weak_app.upgrade() {
+                                            app.update(cx, |this, cx| {
+                                                this.open_preview(target, false, window, cx);
+                                            });
+                                        }
+                                    }),
+                            ),
+                    )
+                } else {
+                    let mut md_col = div()
                         .w_full()
                         .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_2p5()
                         .typo_body()
-                        .text_color(c(crate::theme::TEXT_PROSE))
-                        .child(
-                            apply_prose_text_view(TextView::new(&tv_state))
-                                .selectable(true)
-                                .on_link_click(move |href, _ev, window, cx| {
-                                    let target = href.to_string();
-                                    if target.starts_with("http://")
-                                        || target.starts_with("https://")
-                                    {
-                                        cx.open_url(&target);
-                                        return;
-                                    }
-                                    if let Some(app) = weak_app.upgrade() {
-                                        app.update(cx, |this, cx| {
-                                            this.open_preview(target, false, window, cx);
-                                        });
-                                    }
-                                }),
-                        ),
-                )
+                        .text_color(c(crate::theme::TEXT_PROSE));
+                    for (seg_idx, seg) in segments.into_iter().enumerate() {
+                        match seg {
+                            crate::views::markdown::MarkdownSegment::Prose(prose) => {
+                                let tv_state = self.cached_timeline_text_view(
+                                    rctx,
+                                    format!("md-{session_id}-{idx}-p{seg_idx}"),
+                                    true,
+                                    prose,
+                                    || prose.to_owned(),
+                                    cx,
+                                );
+                                let link_app = weak_app.clone();
+                                md_col = md_col.child(
+                                    apply_prose_text_view(TextView::new(&tv_state))
+                                        .selectable(true)
+                                        .on_link_click(move |href, _ev, window, cx| {
+                                            let target = href.to_string();
+                                            if target.starts_with("http://")
+                                                || target.starts_with("https://")
+                                            {
+                                                cx.open_url(&target);
+                                                return;
+                                            }
+                                            if let Some(app) = link_app.upgrade() {
+                                                app.update(cx, |this, cx| {
+                                                    this.open_preview(target, false, window, cx);
+                                                });
+                                            }
+                                        }),
+                                );
+                            }
+                            crate::views::markdown::MarkdownSegment::Mermaid(code) => {
+                                md_col = md_col.child(crate::views::mermaid::render_mermaid_card(
+                                    format!("md-{session_id}-{idx}-m{seg_idx}"),
+                                    code,
+                                    cx,
+                                ));
+                            }
+                        }
+                    }
+                    d.child(md_col)
+                }
             })
             .when_some(interactive_prompt, |d, prompt| {
                 d.child(self.render_interactive_choice_prompt(rctx, idx, prompt, cx))
@@ -385,12 +455,13 @@ impl AioApp {
                         })),
                 )
             })
-            .when(!is_streaming, |d| {
+            .when(!is_streaming && !is_selecting, |d| {
                 d.child(
                     div()
+                        .mt(px(-4.0))
                         .flex()
                         .items_center()
-                        .gap_2()
+                        .gap_0p5()
                         .when(!always_show_actions, |row| {
                             row.opacity(0.0).group_hover(msg_group, |s| s.opacity(1.0))
                         })
@@ -405,8 +476,9 @@ impl AioApp {
                                 )),
                                 false,
                             )
-                            .h(px(26.0))
-                            .px_2()
+                            .h(px(22.0))
+                            .px_1p5()
+                            .gap_1()
                             .rounded(px(crate::theme::RADIUS_SM))
                             .text_size(crate::theme::text_caption())
                             .text_color(if is_copied {
@@ -436,7 +508,7 @@ impl AioApp {
                                     } else {
                                         IconName::Copy
                                     },
-                                    12.0,
+                                    11.5,
                                 )
                                 .text_color(if is_copied {
                                     c(ACCENT_GREEN)
@@ -445,10 +517,123 @@ impl AioApp {
                                 }),
                             )
                             .child(if is_copied { "已复制" } else { "复制" }),
-                        ),
+                        )
+                        .child(
+                            crate::ui::ghost_pill_trigger(
+                                SharedString::from(format!(
+                                    "{}-select-btn-{idx}",
+                                    rctx.slot.id_prefix()
+                                )),
+                                false,
+                            )
+                            .h(px(22.0))
+                            .px_1p5()
+                            .gap_1()
+                            .rounded(px(crate::theme::RADIUS_SM))
+                            .text_size(crate::theme::text_caption())
+                            .text_color(c(TEXT_MUTED))
+                            .tooltip(tip("进入多选模式，勾选多轮问答综合转需求或知识库"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.enter_timeline_selection(&select_sid, Some(idx), cx);
+                            }))
+                            .child(icon(IconName::Square, 11.5).text_color(c(TEXT_MUTED)))
+                            .child("多选"),
+                        )
+                        .child(
+                            crate::ui::ghost_pill_trigger(
+                                SharedString::from(format!(
+                                    "{}-todo-btn-{idx}",
+                                    rctx.slot.id_prefix()
+                                )),
+                                false,
+                            )
+                            .h(px(22.0))
+                            .px_1p5()
+                            .gap_1()
+                            .rounded(px(crate::theme::RADIUS_SM))
+                            .text_size(crate::theme::text_caption())
+                            .text_color(c(TEXT_MUTED))
+                            .tooltip(tip("让当前智能体重写整理该轮问答并写入需求池"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.convert_reply_to_todo_for(todo_slot, &todo_sid, idx, cx);
+                            }))
+                            .child(icon(IconName::Inbox, 11.5).text_color(c(TEXT_MUTED)))
+                            .child("转需求"),
+                        )
+                        .when(!is_wiki_session, |row| {
+                            row.child(
+                                crate::ui::ghost_pill_trigger(
+                                    SharedString::from(format!(
+                                        "{}-wiki-btn-{idx}",
+                                        rctx.slot.id_prefix()
+                                    )),
+                                    false,
+                                )
+                                .h(px(22.0))
+                                .px_1p5()
+                                .gap_1()
+                                .rounded(px(crate::theme::RADIUS_SM))
+                                .text_size(crate::theme::text_caption())
+                                .text_color(c(TEXT_MUTED))
+                                .tooltip(tip("让当前智能体重写整理该轮问答并自动聚类到知识库"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.convert_reply_to_wiki_for(wiki_slot, &wiki_sid, idx, cx);
+                                }))
+                                .child(icon(IconName::BookOpen, 11.5).text_color(c(TEXT_MUTED)))
+                                .child("转知识库"),
+                            )
+                        }),
                 )
-            })
-            .into_any_element()
+            });
+
+        if is_selecting && can_select_this {
+            div()
+                .w_full()
+                .flex()
+                .items_start()
+                .gap_3()
+                .child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "{}-assist-chk-{idx}",
+                            rctx.slot.id_prefix()
+                        )))
+                        .mt(px(4.0))
+                        .size(px(16.0))
+                        .flex_shrink_0()
+                        .rounded(px(4.0))
+                        .border_1()
+                        .border_color(c(if is_selected {
+                            crate::theme::ACCENT_BLUE
+                        } else {
+                            BORDER_STRONG
+                        }))
+                        .bg(c(if is_selected {
+                            crate::theme::ACCENT_BLUE
+                        } else {
+                            crate::theme::BG_INPUT
+                        }))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .tooltip(tip(if is_selected {
+                            "取消选中此条回复"
+                        } else {
+                            "勾选此条回复"
+                        }))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_timeline_message_selected(&toggle_sid, idx, cx);
+                        }))
+                        .when(is_selected, |d| {
+                            d.child(icon(IconName::Check, 11.0).text_color(c(crate::theme::CTA_FG)))
+                        }),
+                )
+                .child(body_col)
+                .into_any_element()
+        } else {
+            body_col.w_full().into_any_element()
+        }
     }
 
     fn render_interactive_choice_prompt(
@@ -970,8 +1155,8 @@ mod tests {
 
         let meta_a = CachedReplyMeta {
             text_len: a.len(),
-            text_ptr: a.as_ptr() as usize,
-            timeline_revision: 1,
+            text_ptr: std::cell::Cell::new(a.as_ptr() as usize),
+            timeline_revision: std::cell::Cell::new(1),
             text_hash: hash_reply_text(a),
             inline_images: Vec::new(),
             inline_images_checked: true,

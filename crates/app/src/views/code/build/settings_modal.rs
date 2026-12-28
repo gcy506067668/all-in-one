@@ -614,8 +614,25 @@ impl CodeWorkbenchView {
                             ),
                     ),
             )
-            // Body: current path + filter bar
-            .child(
+            // Body: current path + filter bar (+ Windows drive strip on Local)
+            .child({
+                let weak_view = cx.entity().downgrade();
+                let drive_strip = (!picker.env.is_wsl())
+                    .then(|| {
+                        crate::ui::windows_drive_strip(
+                            "code-build-picker",
+                            &picker.local_drives,
+                            &picker.current_dir,
+                            move |drive, window, cx| {
+                                if let Some(view) = weak_view.upgrade() {
+                                    view.update(cx, |this, cx| {
+                                        this.browse_build_path_picker(Some(drive), window, cx);
+                                    });
+                                }
+                            },
+                        )
+                    })
+                    .flatten();
                 div()
                     .px_5()
                     .pt_4()
@@ -623,52 +640,62 @@ impl CodeWorkbenchView {
                     .flex_shrink_0()
                     .bg(c(BG_CANVAS))
                     .flex()
-                    .items_center()
-                    .gap_2()
+                    .flex_col()
+                    .gap_2p5()
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .h(px(34.0))
-                            .px_3()
-                            .rounded(px(RADIUS_MD))
-                            .bg(c(BG_INPUT))
-                            .border_1()
-                            .border_color(c(BORDER_SUBTLE))
-                            .shadow(control_inset_shadow())
                             .flex()
                             .items_center()
                             .gap_2()
                             .child(
-                                icon(IconName::Folder, 13.5)
-                                    .flex_shrink_0()
-                                    .text_color(c(ACCENT_BLUE)),
-                            )
-                            .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .truncate()
-                                    .font_family("JetBrains Mono")
-                                    .text_size(crate::theme::text_caption())
-                                    .text_color(c(TEXT_PRIMARY))
-                                    .child(if picker.current_dir.is_empty() {
-                                        "正在定位目录...".to_owned()
-                                    } else {
-                                        picker.current_dir.clone()
-                                    }),
+                                    .h(px(34.0))
+                                    .px_3()
+                                    .rounded(px(RADIUS_MD))
+                                    .bg(c(BG_INPUT))
+                                    .border_1()
+                                    .border_color(c(BORDER_SUBTLE))
+                                    .shadow(control_inset_shadow())
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        icon(IconName::Folder, 13.5)
+                                            .flex_shrink_0()
+                                            .text_color(c(ACCENT_BLUE)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_family("JetBrains Mono")
+                                            .text_size(crate::theme::text_caption())
+                                            .text_color(c(TEXT_PRIMARY))
+                                            .child(if picker.current_dir.is_empty() {
+                                                "正在定位目录...".to_owned()
+                                            } else {
+                                                picker.current_dir.clone()
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w(px(210.0))
+                                    .flex_shrink_0()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .child(form_input(
+                                        &self.build.path_picker_filter_input,
+                                        false,
+                                    )),
                             ),
                     )
-                    .child(
-                        div()
-                            .w(px(210.0))
-                            .flex_shrink_0()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                            })
-                            .child(form_input(&self.build.path_picker_filter_input, false)),
-                    ),
-            )
+                    .when_some(drive_strip, |col, strip| col.child(strip))
+            })
             // Scrollable directory / file list card
             .child(
                 div()

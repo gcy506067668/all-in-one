@@ -1004,9 +1004,8 @@ impl AioApp {
                                         crate::ui::toolbar_group_item(ids.header_expand, false)
                                             .w(px(26.0))
                                             .tooltip(tip("切换到完整智能体视图"))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.domain = DomainTab::Agent;
-                                                cx.notify();
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.select_domain(DomainTab::Agent, window, cx);
                                             }))
                                             .child(icon(IconName::Maximize2, 14.0)),
                                     )

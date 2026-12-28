@@ -1,13 +1,37 @@
-use std::sync::Weak;
+use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
+use super::McpTokenRegistry;
 use super::protocol::dispatch_mcp_http_payload;
 use crate::service::WorkbenchService;
 
 const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
+const MAX_CHUNK_LINE_BYTES: usize = 64;
+const MAX_CHUNK_TRAILER_BYTES: usize = 4096;
+const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Reads a single `\n`-terminated line capped at `max_bytes` so malformed clients cannot trigger
+/// unbounded memory allocation before a newline arrives.
+async fn read_bounded_line(
+    reader: &mut BufReader<TcpStream>,
+    max_bytes: usize,
+    buf: &mut Vec<u8>,
+) -> Result<usize> {
+    buf.clear();
+    let n = (&mut *reader)
+        .take((max_bytes + 1) as u64)
+        .read_until(b'\n', buf)
+        .await?;
+    if n > max_bytes || (n == max_bytes && !buf.ends_with(b"\n")) {
+        bail!("HTTP line exceeded limit of {max_bytes} bytes");
+    }
+    Ok(n)
+}
 
 /// Tiny WSL-local HTTP/1.1 → stdin/stdout JSON-RPC relay so WSL CLIs talk to WSL `127.0.0.1`
 /// while AIO handles every MCP call in-process on Windows (immune to NAT/Firewall).
@@ -84,29 +108,45 @@ srv.serve_forever()
 "#;
 
 pub(super) async fn handle_http_connection(
-    mut stream: TcpStream,
-    expected_token: &str,
+    stream: TcpStream,
+    registry: Arc<McpTokenRegistry>,
     weak_svc: Weak<WorkbenchService>,
 ) -> Result<()> {
-    let mut header_buf = Vec::with_capacity(4096);
-    let mut byte = [0u8; 1];
-    let header_end = loop {
-        if header_buf.len() >= 16 * 1024 {
-            write_http_response(&mut stream, 431, "").await?;
-            return Ok(());
-        }
-        let n = stream.read(&mut byte).await?;
-        if n == 0 {
-            return Ok(());
-        }
-        header_buf.push(byte[0]);
-        if header_buf.ends_with(b"\r\n\r\n") {
-            break header_buf.len();
-        }
-    };
+    let mut reader = BufReader::with_capacity(8192, stream);
+    let mut header_buf = Vec::with_capacity(2048);
+    let mut line_buf = Vec::with_capacity(256);
 
-    let header_str = String::from_utf8_lossy(&header_buf[..header_end]);
-    let mut lines = header_str.split("\r\n");
+    let header_read_res = tokio::time::timeout(HTTP_IO_TIMEOUT, async {
+        loop {
+            let remaining = MAX_HTTP_HEADER_BYTES.saturating_sub(header_buf.len());
+            if remaining == 0 {
+                return Ok::<bool, anyhow::Error>(false);
+            }
+            let n = match read_bounded_line(&mut reader, remaining, &mut line_buf).await {
+                Ok(n) => n,
+                Err(_) => return Ok(false),
+            };
+            if n == 0 {
+                return Ok(true);
+            }
+            header_buf.extend_from_slice(&line_buf);
+            if line_buf == b"\r\n" || line_buf == b"\n" {
+                return Ok(true);
+            }
+        }
+    })
+    .await
+    .context("HTTP header read timed out")??;
+    if !header_read_res {
+        write_http_response(reader.get_mut(), 431, "").await?;
+        return Ok(());
+    }
+    if header_buf.is_empty() {
+        return Ok(());
+    }
+
+    let header_str = String::from_utf8_lossy(&header_buf);
+    let mut lines = header_str.lines();
     let request_line = lines.next().unwrap_or_default();
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or_default();
@@ -132,60 +172,57 @@ pub(super) async fn handle_http_connection(
     }
 
     if path != "/mcp" {
-        write_http_response(&mut stream, 404, "").await?;
+        write_http_response(reader.get_mut(), 404, "").await?;
         return Ok(());
     }
     if method == "GET" {
-        write_http_response(&mut stream, 405, "").await?;
+        write_http_response(reader.get_mut(), 405, "").await?;
         return Ok(());
     }
     if method == "DELETE" {
-        write_http_response(&mut stream, 204, "").await?;
+        write_http_response(reader.get_mut(), 204, "").await?;
         return Ok(());
     }
     if method != "POST" {
-        write_http_response(&mut stream, 405, "").await?;
+        write_http_response(reader.get_mut(), 405, "").await?;
         return Ok(());
     }
 
     let body_bytes = if is_chunked {
-        read_chunked_body(&mut stream).await?
+        tokio::time::timeout(HTTP_IO_TIMEOUT, read_chunked_body(&mut reader))
+            .await
+            .context("HTTP chunked body read timed out")??
     } else {
         if content_length > MAX_HTTP_BODY_BYTES {
-            write_http_response(&mut stream, 413, "").await?;
+            write_http_response(reader.get_mut(), 413, "").await?;
             return Ok(());
         }
         let mut buf = vec![0u8; content_length];
         if content_length > 0 {
-            stream.read_exact(&mut buf).await?;
+            tokio::time::timeout(HTTP_IO_TIMEOUT, reader.read_exact(&mut buf))
+                .await
+                .context("HTTP body read timed out")??;
         }
         buf
     };
     let body = String::from_utf8_lossy(&body_bytes);
     let (status, resp_body) =
-        dispatch_mcp_http_payload(&auth_header, &body, expected_token, &weak_svc).await;
-    write_http_response(&mut stream, status, &resp_body).await?;
+        dispatch_mcp_http_payload(&auth_header, &body, &registry, &weak_svc).await;
+    write_http_response(reader.get_mut(), status, &resp_body).await?;
     Ok(())
 }
 
-async fn read_chunked_body(stream: &mut TcpStream) -> Result<Vec<u8>> {
+async fn read_chunked_body(reader: &mut BufReader<TcpStream>) -> Result<Vec<u8>> {
     let mut out = Vec::new();
+    let mut line = Vec::with_capacity(64);
     loop {
-        let mut size_line = Vec::new();
-        let mut b = [0u8; 1];
-        loop {
-            if stream.read(&mut b).await? == 0 {
-                bail!("unexpected EOF in chunked body");
-            }
-            size_line.push(b[0]);
-            if size_line.ends_with(b"\r\n") {
-                break;
-            }
-            if size_line.len() > 64 {
-                bail!("invalid chunk size header");
-            }
+        let n = read_bounded_line(reader, MAX_CHUNK_LINE_BYTES, &mut line)
+            .await
+            .context("invalid chunk size header")?;
+        if n == 0 {
+            bail!("unexpected EOF in chunked body");
         }
-        let size_str = String::from_utf8_lossy(&size_line)
+        let size_str = String::from_utf8_lossy(&line)
             .trim()
             .split(';')
             .next()
@@ -193,8 +230,19 @@ async fn read_chunked_body(stream: &mut TcpStream) -> Result<Vec<u8>> {
             .to_owned();
         let chunk_len = usize::from_str_radix(&size_str, 16).context("invalid hex chunk size")?;
         if chunk_len == 0 {
-            let mut crlf = [0u8; 2];
-            let _ = stream.read_exact(&mut crlf).await;
+            // Drain any optional RFC 9112 trailer lines until the terminating empty line.
+            let mut trailer_bytes = 0usize;
+            loop {
+                let remaining = MAX_CHUNK_TRAILER_BYTES.saturating_sub(trailer_bytes);
+                if remaining == 0 {
+                    bail!("chunked trailers exceeded limit");
+                }
+                let tn = read_bounded_line(reader, remaining, &mut line).await?;
+                if tn == 0 || line == b"\r\n" || line == b"\n" {
+                    break;
+                }
+                trailer_bytes += tn;
+            }
             break;
         }
         if out.len() + chunk_len > MAX_HTTP_BODY_BYTES {
@@ -202,9 +250,13 @@ async fn read_chunked_body(stream: &mut TcpStream) -> Result<Vec<u8>> {
         }
         let start = out.len();
         out.resize(start + chunk_len, 0);
-        stream.read_exact(&mut out[start..]).await?;
-        let mut crlf = [0u8; 2];
-        stream.read_exact(&mut crlf).await?;
+        reader.read_exact(&mut out[start..]).await?;
+        let term_n = read_bounded_line(reader, 2, &mut line)
+            .await
+            .context("invalid chunk payload terminator")?;
+        if term_n == 0 || (line != b"\r\n" && line != b"\n") {
+            bail!("invalid chunk payload terminator");
+        }
     }
     Ok(out)
 }

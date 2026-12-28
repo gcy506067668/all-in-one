@@ -482,6 +482,11 @@ impl CodeWorkbenchView {
         // Overlay navigation takes priority when a popup is open.
         if let Some(overlay) = &self.overlay {
             if key == "escape" {
+                if matches!(overlay, CodeOverlay::AddWorkspace)
+                    && self.workspace_browser.update(cx, |b, cx| b.handle_escape(cx))
+                {
+                    return CodeKeyOutcome::Handled;
+                }
                 if matches!(overlay, CodeOverlay::BuildSettings) {
                     if self.build.open_settings_dropdown.is_some() {
                         self.build.open_settings_dropdown = None;

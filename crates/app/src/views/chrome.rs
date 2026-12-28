@@ -21,10 +21,15 @@ impl AioApp {
     pub fn render_titlebar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_maximized = window.is_maximized();
         let is_macos = cfg!(target_os = "macos");
+        let is_windows = cfg!(target_os = "windows");
         let macos_traffic_light_pad = is_macos && !window.is_fullscreen();
         let radii = window_corner_radii(window, cx);
         let light = is_light_theme();
 
+        // Keep `WindowControlArea::Drag` strictly on the sibling content strip rather than the
+        // outer titlebar wrapper: GPUI evaluates `window_control_hitboxes` in paint (parent-first)
+        // order, so placing `Drag` on a parent shadows child `Min` / `Max` / `Close` hitboxes into
+        // `HTCAPTION` and breaks single-click window controls on Windows.
         div()
             .id("aio-titlebar")
             .h(px(TITLEBAR_HEIGHT))
@@ -37,67 +42,87 @@ impl AioApp {
             .px_4()
             .flex()
             .items_center()
-            .justify_between()
-            .gap_3()
-            .window_control_area(WindowControlArea::Drag)
-            .on_mouse_down(MouseButton::Left, |ev, window, _cx| {
-                if ev.click_count >= 2 {
-                    window.zoom_window();
-                } else {
-                    window.start_window_move();
-                }
-            })
+            .gap_2()
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .flex_shrink_0()
-                    .when(macos_traffic_light_pad, |d| d.pl(px(68.0)))
-                    .child(self.render_titlebar_brand(light, cx))
-                    .when(!self.onboarding.visible, |left| {
-                        left.child(self.render_titlebar_sidebar_toggle(is_macos, cx))
-                            .child(self.render_titlebar_domain_nav(is_macos, light, cx))
-                    }),
-            )
-            // Contextual middle slot (Code domain: Project + Branch + Pull/Push/Log);
-            // surrounding empty space stays draggable via parent WindowControlArea::Drag.
-            .child(
-                div()
+                    .id("aio-titlebar-drag")
                     .flex_1()
                     .min_w_0()
+                    .h_full()
                     .flex()
                     .items_center()
-                    .justify_start()
-                    .overflow_hidden()
-                    .when(
-                        !self.onboarding.visible && self.domain == DomainTab::Code,
-                        |slot| {
-                            slot.child(
-                                self.code
-                                    .read(cx)
-                                    .render_titlebar_context(self.code.clone()),
-                            )
-                        },
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap_2()
-                    .flex_shrink_0()
-                    .when(!self.onboarding.visible, |row| {
-                        row.child(self.render_titlebar_actions(is_macos, light, cx))
-                            .when(!is_macos, |row| {
-                                row.child(div().w_px().h(px(14.0)).bg(c(BORDER_SUBTLE)))
-                            })
+                    .justify_between()
+                    .gap_3()
+                    .window_control_area(WindowControlArea::Drag)
+                    // On Windows, `WindowControlArea::Drag` maps to `HTCAPTION` so DefWindowProc
+                    // natively handles dragging, Aero Snap, and double-click maximize/restore;
+                    // intercepting mouse_down here would swallow `HTCAPTION` and `zoom_window()`
+                    // on Windows unconditionally calls `SW_MAXIMIZE` without restoring.
+                    .when(!is_windows, |bar| {
+                        bar.on_mouse_down(MouseButton::Left, move |ev, window, _cx| {
+                            if ev.click_count >= 2 {
+                                if is_macos {
+                                    window.titlebar_double_click();
+                                } else {
+                                    window.zoom_window();
+                                }
+                            } else {
+                                window.start_window_move();
+                            }
+                        })
                     })
-                    .when(!is_macos, |row| {
-                        row.child(render_window_controls(is_maximized))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .flex_shrink_0()
+                            .when(macos_traffic_light_pad, |d| d.pl(px(68.0)))
+                            .child(self.render_titlebar_brand(light, cx))
+                            .when(!self.onboarding.visible, |left| {
+                                left.child(self.render_titlebar_sidebar_toggle(is_macos, cx))
+                                    .child(self.render_titlebar_domain_nav(is_macos, light, cx))
+                            }),
+                    )
+                    // Contextual middle slot (Code domain: Project + Branch + Pull/Push/Log);
+                    // surrounding empty space stays draggable via parent WindowControlArea::Drag.
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .justify_start()
+                            .overflow_hidden()
+                            .when(
+                                !self.onboarding.visible && self.domain == DomainTab::Code,
+                                |slot| {
+                                    slot.child(
+                                        self.code
+                                            .read(cx)
+                                            .render_titlebar_context(self.code.clone()),
+                                    )
+                                },
+                            ),
+                    )
+                    .when(!self.onboarding.visible, |bar| {
+                        bar.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap_2()
+                                .flex_shrink_0()
+                                .child(self.render_titlebar_actions(is_macos, light, cx))
+                                .when(!is_macos, |row| {
+                                    row.child(div().w_px().h(px(14.0)).bg(c(BORDER_SUBTLE)))
+                                }),
+                        )
                     }),
             )
+            .when(!is_macos, |bar| {
+                bar.child(render_window_controls(is_maximized))
+            })
     }
 
     fn render_titlebar_brand(&self, light: bool, cx: &mut Context<Self>) -> impl IntoElement {
@@ -347,6 +372,8 @@ impl AioApp {
             aio_workbench::WeixinRemoteIndicator::None => None,
         };
         let bot_active = self.bot_dock_open;
+        let todo_active = self.todo_drawer.open;
+        let open_todos = self.service.open_todo_count();
         let settings_active = self.domain == DomainTab::Settings;
         let kbd_label = if is_macos { "⌘K" } else { "Ctrl K" };
 
@@ -386,6 +413,71 @@ impl AioApp {
                     }))
                     .child("命令面板")
                     .child(kbd_hint(kbd_label)),
+            )
+            .child(
+                div()
+                    .id("titlebar-todo-drawer-btn")
+                    .h(px(30.0))
+                    .px_2p5()
+                    .rounded(px(RADIUS_MD))
+                    .bg(if todo_active { c(BG_ACTIVE) } else { c(BG_INPUT) })
+                    .border_1()
+                    .border_color(if todo_active {
+                        c(BORDER_STRONG)
+                    } else {
+                        c(BORDER_SUBTLE)
+                    })
+                    .shadow(control_inset_shadow())
+                    .cursor_pointer()
+                    .hover(|s| {
+                        s.bg(if todo_active {
+                            c(BG_ACTIVE)
+                        } else {
+                            c(BG_CONTROL_HOVER)
+                        })
+                        .border_color(c(BORDER_STRONG))
+                        .text_color(c(TEXT_PRIMARY))
+                    })
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_size(crate::theme::text_caption())
+                    .text_color(c(if todo_active {
+                        TEXT_PRIMARY
+                    } else {
+                        TEXT_SECONDARY
+                    }))
+                    .tooltip(tip(if is_macos {
+                        "展开 / 收起待办需求池 (⌘⇧T)"
+                    } else {
+                        "展开 / 收起待办需求池 (Ctrl+Shift+T)"
+                    }))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_todo_drawer(window, cx);
+                    }))
+                    .child(
+                        icon(IconName::Inbox, 13.0).text_color(if todo_active {
+                            c(TEXT_PRIMARY)
+                        } else {
+                            c(TEXT_SECONDARY)
+                        }),
+                    )
+                    .child("需求池")
+                    .when(open_todos > 0, |d| {
+                        d.child(
+                            div()
+                                .px_1p5()
+                                .rounded_full()
+                                .bg(c(BG_CARD))
+                                .border_1()
+                                .border_color(c(BORDER_SUBTLE))
+                                .font_family("JetBrains Mono")
+                                .text_size(crate::theme::text_micro())
+                                .text_color(c(TEXT_SECONDARY))
+                                .child(open_todos.to_string()),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -526,6 +618,11 @@ impl AioApp {
 }
 
 fn render_window_controls(is_maximized: bool) -> Div {
+    let is_windows = cfg!(target_os = "windows");
+    // On Windows, `WindowControlArea::{Min, Max, Close}` maps to Win32 `HTMINBUTTON` /
+    // `HTMAXBUTTON` / `HTCLOSE`, and `gpui_platform_windows` natively toggles `SW_NORMAL` /
+    // `SW_MAXIMIZE` (plus Windows 11 Snap Layouts) ONLY when GPUI does not swallow the NC mouse
+    // events via `stop_propagation()` / `on_click()`.
     div()
         .flex()
         .items_center()
@@ -545,10 +642,12 @@ fn render_window_controls(is_maximized: bool) -> Div {
                 .text_color(c(TEXT_SECONDARY))
                 .window_control_area(WindowControlArea::Min)
                 .tooltip(tip("最小化"))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
+                .when(!is_windows, |btn| {
+                    btn.on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(|_, window, _| window.minimize_window())
                 })
-                .on_click(|_, window, _| window.minimize_window())
                 .child(icon(IconName::Minus, 14.0)),
         )
         .child(
@@ -565,10 +664,12 @@ fn render_window_controls(is_maximized: bool) -> Div {
                 .text_color(c(TEXT_SECONDARY))
                 .window_control_area(WindowControlArea::Max)
                 .tooltip(tip(if is_maximized { "还原" } else { "最大化" }))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
+                .when(!is_windows, |btn| {
+                    btn.on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(|_, window, _| window.zoom_window())
                 })
-                .on_click(|_, window, _| window.zoom_window())
                 .child(icon(
                     if is_maximized {
                         IconName::Copy
@@ -592,10 +693,12 @@ fn render_window_controls(is_maximized: bool) -> Div {
                 .text_color(c(TEXT_SECONDARY))
                 .window_control_area(WindowControlArea::Close)
                 .tooltip(tip("关闭"))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
+                .when(!is_windows, |btn| {
+                    btn.on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(|_, window, _| window.remove_window())
                 })
-                .on_click(|_, window, _| window.remove_window())
                 .child(icon(IconName::X, 14.0)),
         )
 }

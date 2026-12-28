@@ -1,9 +1,11 @@
 mod attach_image;
+mod context_preview;
 mod diagnostics;
 mod image_preview;
 mod palette;
 mod project;
 mod session;
+mod todo;
 pub mod vault_picker;
 
 pub use diagnostics::UsageActivityCache;
@@ -76,6 +78,18 @@ impl AioApp {
             ActiveModal::ConfirmProdVaultForAgent { entry } => self
                 .render_confirm_prod_vault_modal(*entry, cx)
                 .into_any_element(),
+            ActiveModal::TodoEditor { editing_id } => self
+                .render_todo_editor_modal(editing_id, cx)
+                .into_any_element(),
+            ActiveModal::TodoDetail { todo_id } => self
+                .render_todo_detail_modal(&todo_id, cx)
+                .into_any_element(),
+            ActiveModal::ContextRefPreview(kind) => self
+                .render_context_ref_preview_modal(&kind, cx)
+                .into_any_element(),
+            ActiveModal::ExtensionEditor => self
+                .render_extension_editor_modal(cx)
+                .into_any_element(),
         };
 
         let secondary_modal = if is_vault_picker {
@@ -105,13 +119,14 @@ impl AioApp {
             .into_any_element()
     }
 
-    pub(super) fn render_modal_header(
+    pub(crate) fn render_modal_header(
         &self,
-        title: &'static str,
+        title: impl Into<gpui::SharedString>,
         subtitle: Option<String>,
         close_id: &'static str,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
+    ) -> gpui::Div {
+        let title = title.into();
         div()
             .px_5()
             .py_3p5()
@@ -214,7 +229,11 @@ pub(in crate::views) fn form_textarea(
         )
 }
 
-pub(super) fn field_label(label: &'static str, hint: Option<&'static str>, required: bool) -> impl IntoElement {
+pub(in crate::views) fn field_label(
+    label: &'static str,
+    hint: Option<&'static str>,
+    required: bool,
+) -> impl IntoElement {
     field_label_with_error(label, hint, required, None)
 }
 
@@ -255,7 +274,7 @@ pub(super) fn field_label_with_error(
         })
 }
 
-pub(super) fn inline_error(err: Option<String>) -> impl IntoElement {
+pub(in crate::views) fn inline_error(err: Option<String>) -> impl IntoElement {
     div()
         .flex_1()
         .min_w_0()
@@ -399,6 +418,8 @@ pub(in crate::views) fn modal_footer() -> Div {
         .flex_shrink_0()
         .flex()
         .items_center()
+        .justify_end()
+        .gap_2()
 }
 
 pub(in crate::views) fn modal_shadow() -> Vec<BoxShadow> {

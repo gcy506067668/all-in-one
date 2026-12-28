@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use aio_platform::ExecutionEnv;
+use aio_platform::{EnvOverlay, ExecutionEnv};
 use anyhow::{Context, Result, anyhow};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdout};
@@ -44,7 +44,24 @@ impl StdioProcess {
         cwd: &str,
         extra_env: &[(&str, &str)],
     ) -> Result<(Arc<Self>, Lines<BufReader<ChildStdout>>)> {
-        let mut child = env.spawn_stdio_with_env(binary, args, cwd, extra_env)?.child;
+        let mut overlay = EnvOverlay::default();
+        for &(k, v) in extra_env {
+            overlay.set.push((k.to_owned(), v.to_owned()));
+        }
+        Self::spawn_with_overlay(env, binary, args, cwd, &overlay)
+    }
+
+    /// Same as [`Self::spawn`] with an explicit [`EnvOverlay`] (set and/or unset vars).
+    pub fn spawn_with_overlay(
+        env: &ExecutionEnv,
+        binary: &str,
+        args: &[&str],
+        cwd: &str,
+        overlay: &EnvOverlay,
+    ) -> Result<(Arc<Self>, Lines<BufReader<ChildStdout>>)> {
+        let mut child = env
+            .spawn_stdio_with_overlay(binary, args, cwd, overlay)?
+            .child;
         let stdin = child.stdin.take().context("agent child missing stdin")?;
         let stdout = child.stdout.take().context("agent child missing stdout")?;
         let stderr = child.stderr.take().context("agent child missing stderr")?;

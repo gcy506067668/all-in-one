@@ -22,6 +22,13 @@ impl AioApp {
             cx.notify();
             return true;
         }
+        if keystroke.key == "escape"
+            && self.active_modal.is_none()
+            && self.timeline_select_session_id.is_some()
+        {
+            self.exit_timeline_selection(cx);
+            return true;
+        }
         if (keystroke.modifiers.control || keystroke.modifiers.platform)
             && keystroke.modifiers.shift
             && !keystroke.modifiers.alt
@@ -43,6 +50,17 @@ impl AioApp {
             && !self.onboarding.visible
         {
             self.toggle_bot_dock(window, cx);
+            return true;
+        }
+        // Global Ctrl+Shift+T toggles the right-side To-Do / backlog pool drawer from any domain.
+        if (keystroke.modifiers.control || keystroke.modifiers.platform)
+            && keystroke.modifiers.shift
+            && !keystroke.modifiers.alt
+            && keystroke.key.eq_ignore_ascii_case("t")
+            && self.active_modal.is_none()
+            && !self.onboarding.visible
+        {
+            self.toggle_todo_drawer(window, cx);
             return true;
         }
         if self.active_modal.is_none()
@@ -127,6 +145,12 @@ impl AioApp {
             self.open_shortcuts_modal(window, cx);
             return true;
         }
+        if matches!(self.active_modal, Some(ActiveModal::AddProject))
+            && keystroke.key == "escape"
+            && self.project_browser.update(cx, |b, cx| b.handle_escape(cx))
+        {
+            return true;
+        }
         if matches!(
             self.active_modal,
             Some(ActiveModal::Shortcuts | ActiveModal::ImagePreview { .. })
@@ -169,6 +193,56 @@ impl AioApp {
             }
             if keystroke.key == "escape" {
                 self.close_bot_dock(cx);
+                return true;
+            }
+            return false;
+        }
+        if matches!(
+            self.active_modal,
+            Some(ActiveModal::TodoDetail { .. } | ActiveModal::ContextRefPreview(_))
+        ) {
+            if keystroke.key == "escape" {
+                self.close_modal(cx);
+                return true;
+            }
+            if keystroke.key == "c"
+                && (keystroke.modifiers.control || keystroke.modifiers.platform)
+                && !keystroke.modifiers.shift
+                && self.try_copy_window_selection(window, cx)
+            {
+                return true;
+            }
+            return false;
+        }
+        if matches!(self.active_modal, Some(ActiveModal::TodoEditor { .. })) {
+            if keystroke.key == "escape" {
+                self.close_modal(cx);
+                return true;
+            }
+            if keystroke.key == "enter"
+                && (keystroke.modifiers.control || keystroke.modifiers.platform)
+                && !keystroke.modifiers.alt
+            {
+                self.confirm_todo_editor(window, cx);
+                return true;
+            }
+            if keystroke.key == "c"
+                && (keystroke.modifiers.control || keystroke.modifiers.platform)
+                && !keystroke.modifiers.shift
+                && self.todo_drawer.editor_mode == crate::views::markdown_editor::MarkdownEditorMode::Preview
+                && self.try_copy_window_selection(window, cx)
+            {
+                return true;
+            }
+            return false;
+        }
+        if matches!(self.active_modal, Some(ActiveModal::ExtensionEditor)) {
+            if keystroke.key == "c"
+                && (keystroke.modifiers.control || keystroke.modifiers.platform)
+                && !keystroke.modifiers.shift
+                && self.extensions.is_skill_preview_active()
+                && self.try_copy_window_selection(window, cx)
+            {
                 return true;
             }
             return false;

@@ -253,13 +253,6 @@ pub(super) struct PreviewSelectionState {
     pub anchor: (f32, f32),
 }
 
-#[derive(Debug, Clone)]
-pub(super) struct DirBrowseItem {
-    pub name: String,
-    pub path: PathBuf,
-    pub is_git_repo: bool,
-}
-
 pub type SharedEndpointIndex = Arc<RwLock<Option<Arc<EndpointIndex>>>>;
 
 pub(super) struct EditorPaneState {
@@ -336,13 +329,7 @@ pub struct CodeWorkbenchView {
     pub(super) failed_install_tool: Option<(String, String)>,
 
     pub(super) overlay: Option<CodeOverlay>,
-    pub(super) workspace_path_input: Entity<InputState>,
-    pub(super) browse_env: ExecutionEnv,
-    pub(super) browse_dir: PathBuf,
-    pub(super) browse_show_hidden: bool,
-    pub(super) browse_loading: bool,
-    pub(super) browse_seq: u64,
-    pub(super) browse_entries: Vec<DirBrowseItem>,
+    pub(super) workspace_browser: Entity<crate::views::dir_browser_view::DirBrowserView>,
     pub(super) wsl_distros: Vec<String>,
     pub(super) search_input: Entity<InputState>,
     pub(super) search_tab: SearchEverywhereTab,
@@ -397,8 +384,19 @@ impl CodeWorkbenchView {
             expanded_dirs.insert(ws.id.clone(), set);
         }
 
-        let workspace_path_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("输入本地代码目录路径，例如 /home/user/workspace")
+        let workspace_browser = cx.new(|cx| {
+            crate::views::dir_browser_view::DirBrowserView::new(
+                crate::views::dir_browser_view::DirBrowserConfig {
+                    id_prefix: "code-open-ws-browser",
+                    path_label: "工作空间目录",
+                    path_required: true,
+                    path_placeholder: "输入本地代码目录路径，例如 /home/user/workspace",
+                    list_height: 268.0,
+                },
+                runtime.clone(),
+                window,
+                cx,
+            )
         });
         let search_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -412,23 +410,21 @@ impl CodeWorkbenchView {
         });
 
         let sub_ws = cx.subscribe_in(
-            &workspace_path_input,
+            &workspace_browser,
             window,
-            |this, state, ev: &InputEvent, window, cx| match ev {
-                InputEvent::Change => {
-                    this.overlay_error = None;
-                    let raw = state.read(cx).value().to_string();
-                    let p = this.resolve_workspace_input_path(raw.trim());
-                    if p.is_dir() && p != this.browse_dir {
-                        this.browse_dir = p;
-                        this.refresh_browse_entries(cx);
+            |this, _state, ev: &crate::views::dir_browser_view::DirBrowserEvent, window, cx| {
+                match ev {
+                    crate::views::dir_browser_view::DirBrowserEvent::Changed => {
+                        this.overlay_error = None;
+                        cx.notify();
                     }
-                    cx.notify();
+                    crate::views::dir_browser_view::DirBrowserEvent::Submit => {
+                        this.confirm_add_workspace(window, cx);
+                    }
+                    crate::views::dir_browser_view::DirBrowserEvent::Toast(msg) => {
+                        this.set_transient_notice(msg.clone(), 3, cx);
+                    }
                 }
-                InputEvent::PressEnter { .. } => {
-                    this.confirm_add_workspace(window, cx);
-                }
-                _ => {}
             },
         );
         let sub_search = cx.subscribe_in(
@@ -564,7 +560,6 @@ impl CodeWorkbenchView {
             },
         );
 
-        let browse_dir = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
         let mut view = Self {
             db,
             runtime,
@@ -592,13 +587,7 @@ impl CodeWorkbenchView {
             auto_install_attempted: HashSet::new(),
             failed_install_tool: None,
             overlay: None,
-            workspace_path_input,
-            browse_env: ExecutionEnv::Local,
-            browse_dir,
-            browse_show_hidden: false,
-            browse_loading: false,
-            browse_seq: 0,
-            browse_entries: Vec::new(),
+            workspace_browser,
             wsl_distros: Vec::new(),
             search_input,
             search_tab: SearchEverywhereTab::All,

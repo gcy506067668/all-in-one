@@ -115,6 +115,7 @@ impl AioApp {
     pub fn toggle_bot_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.bot_dock_open = !self.bot_dock_open;
         if self.bot_dock_open {
+            self.close_other_right_splits(crate::app_view::RightSplitSlot::BotDock, cx);
             let _ = self.ensure_bot_session_ready(cx);
             self.sync_bot_dock_seen();
             self.bot_slot.timeline_list_state.set_follow_mode(FollowMode::Tail);

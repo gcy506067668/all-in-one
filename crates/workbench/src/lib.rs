@@ -1,6 +1,20 @@
 pub mod agents;
 pub use agents::{
-    AgentConfig, AgentRegistry, AgentSettings, QUOTA_POLL_INTERVAL_SECS, QuotaState,
+    AgentConfig, AgentProxyOverride, AgentProxyPolicy, AgentProxySettings, AgentRegistry,
+    AgentSettings, ProxyMode, QUOTA_POLL_INTERVAL_SECS, QuotaState, ResolvedAgentProxy,
+    redact_proxy_url, validate_proxy_url,
+};
+pub mod choices;
+pub use choices::{
+    ChoiceOption, ChoiceQuestion, InteractiveChoicePrompt, last_assistant_reply_awaits_choice,
+    parse_interactive_choices,
+};
+pub mod extensions;
+pub use extensions::{
+    ExtensionScope, ExtensionsSnapshot, McpServerDraft, McpServerEntry, McpTransport, SkillDraft,
+    SkillEntry, delete_mcp_server, delete_skill, format_args_text, format_env_lines,
+    format_header_lines, load_extensions_snapshot, parse_args_text, parse_env_lines,
+    parse_header_lines, parse_mcp_json_snippet, save_mcp_server, save_skill,
 };
 pub mod handoff;
 pub mod installer;
@@ -9,15 +23,17 @@ pub mod remote;
 pub mod repo;
 pub mod service;
 pub mod terminal;
+pub mod todo;
 pub mod vault;
 pub mod wiki;
 
 pub use aio_agent::AgentKind;
 pub use installer::{
     AgentInstallEvent, AgentInstallOutcome, AgentInstallSpec, AgentLoginEvent, AgentQuickProbe,
-    MAX_INSTALL_LOG_LINES, extract_first_https_url, format_login_command, install_spec_for,
-    install_spec_for_platform, push_install_log_line, quick_probe_agent, run_agent_install,
-    run_agent_login, sanitize_install_log_line, should_auto_show_onboarding,
+    MAX_INSTALL_LOG_LINES, extract_first_https_url, format_login_command,
+    format_login_command_with_proxy, install_spec_for, install_spec_for_platform,
+    push_install_log_line, quick_probe_agent, run_agent_install, run_agent_login,
+    sanitize_install_log_line, should_auto_show_onboarding,
 };
 pub use handoff::{
     AUTO_SUMMARIZE_TURN_THRESHOLD_DEFAULT, AUTO_SUMMARIZE_TURN_THRESHOLD_MAX,
@@ -34,8 +50,12 @@ pub use remote::{
 };
 pub use service::{
     CommandOutcome, ExistingWorktreeInfo, PromptDelivery, PromptDispatchOutcome, PromptRequest,
-    SessionCommand, SessionWorkdirSpec, SwitchAgentOutcome, WorkbenchService, is_image_path,
-    list_workspace_files, normalize_image_payload,
+    RemoveSessionReport, SessionCommand, SessionWorkdirSpec, SwitchAgentOutcome, WorkbenchService,
+    is_image_path, list_workspace_files, normalize_image_payload,
+};
+pub use todo::{
+    NewTodoInput, TodoItem, TodoPatch, TodoPriority, TodoStatus, build_todo_session_prompt,
+    build_todos_session_prompt,
 };
 pub use vault::{
     VaultEntry, VaultEntryDraft, VaultEntryKind, VaultEnv, VaultSecretField, VaultSecretPayload,
@@ -44,11 +64,12 @@ pub use vault::{
     rank_terminal_secret_candidates, render_command_template, score_vault_entry,
 };
 pub use wiki::{
-    DiffLineKind, WIKI_PROJECT_ID, WikiAiStreamEvent, WikiAiTaskKind, WikiChangeKind,
-    WikiChangeProposal, WikiDiffLine, WikiDocument, WikiDocumentSummary, WikiLinkRef,
-    WikiSearchHit, WikiSection, append_log_entry, apply_proposal, build_wiki_ai_prompt,
-    collect_staging_proposals, compute_line_diff, create_raw_capture, delete_wiki_document,
-    ensure_wiki_layout, extract_secret_refs, extract_wikilinks, list_wiki_documents,
-    normalize_wiki_rel_path, parse_frontmatter, prepare_staging_mirror, read_wiki_document,
-    resolve_wikilink_path, scan_plaintext_secrets, search_wiki, write_wiki_document,
+    WIKI_PROJECT_ID, WikiAiTaskKind, WikiDocument, WikiDocumentSummary, WikiLinkRef, WikiSearchHit,
+    WikiSection, build_wiki_ai_prompt, build_wiki_auto_cluster_prompt,
+    compose_wiki_document_with_title, create_raw_capture, decode_wiki_href_display,
+    delete_wiki_document, ensure_wiki_layout, extract_secret_refs, extract_wiki_body_without_title,
+    extract_wikilinks, list_wiki_documents, normalize_wiki_rel_path, parse_frontmatter,
+    parse_secret_href, read_wiki_document, render_wiki_markdown_links, resolve_wiki_href,
+    resolve_wikilink_path, sanitize_wiki_title, scan_plaintext_secrets, search_wiki,
+    write_wiki_document,
 };

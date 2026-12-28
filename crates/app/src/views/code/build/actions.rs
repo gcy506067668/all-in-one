@@ -259,17 +259,37 @@ impl CodeWorkbenchView {
         self.build
             .path_picker_filter_input
             .update(cx, |st, cx| st.set_value("", window, cx));
+        let is_local = !env.is_wsl();
         self.build.path_picker = Some(super::BuildPathPicker {
             field,
             env,
             current_dir: start_hint.clone().unwrap_or_default(),
             selected_path: initial_selected,
             entries: Vec::new(),
+            local_drives: Vec::new(),
             show_hidden: true,
             loading: true,
             error: None,
             req_seq: 0,
         });
+        if cfg!(windows) && is_local {
+            let runtime = self.runtime.clone();
+            cx.spawn(async move |this, cx| {
+                let drives = runtime
+                    .spawn_blocking(aio_platform::env::list_windows_drives)
+                    .await
+                    .unwrap_or_default();
+                let _ = this.update(cx, |view, cx| {
+                    if let Some(picker) = view.build.path_picker.as_mut()
+                        && picker.local_drives != drives
+                    {
+                        picker.local_drives = drives;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
         self.browse_build_path_picker(start_hint, window, cx);
     }
 
