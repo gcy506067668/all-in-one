@@ -35,8 +35,8 @@ pub use remote::{
 };
 pub use service::{
     CommandOutcome, ExistingWorktreeInfo, PromptDelivery, PromptDispatchOutcome, PromptRequest,
-    SessionCommand, SessionWorkdirSpec, SwitchAgentOutcome, WorkbenchService, is_image_path,
-    list_workspace_files, normalize_image_payload,
+    RemoveSessionReport, SessionCommand, SessionWorkdirSpec, SwitchAgentOutcome, WorkbenchService,
+    is_image_path, list_workspace_files, normalize_image_payload,
 };
 pub use todo::{
     NewTodoInput, TodoItem, TodoPatch, TodoPriority, TodoStatus, build_todo_session_prompt,

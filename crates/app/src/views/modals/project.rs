@@ -237,7 +237,15 @@ impl AioApp {
             .unwrap_or_else(|| "该会话".to_string());
         let branch = snap.as_ref().and_then(|s| s.record.worktree_branch.clone());
         let shared_wt_count = self.service.worktree_shared_count(session_id);
+        let native_agents = self.service.session_native_agents(session_id);
+        let has_native = !native_agents.is_empty();
+        let native_agents_label = native_agents
+            .iter()
+            .map(|k| k.name())
+            .collect::<Vec<_>>()
+            .join(" / ");
         let sid = session_id.to_string();
+        let cleanup_native = has_native && self.delete_native_on_remove;
         let cleanup_wt = self.delete_worktree_on_remove && shared_wt_count <= 1;
 
         modal_shell(ModalSize::Sm.width_px())
@@ -251,10 +259,23 @@ impl AioApp {
                     .gap_3()
                     .child(
                         div()
-                            .text_size(crate::theme::text_caption()).line_height(crate::theme::lh_caption())
+                            .text_size(crate::theme::text_caption())
+                            .line_height(crate::theme::lh_caption())
                             .text_color(c(TEXT_PRIMARY))
                             .child(format!("确认删除会话「{title}」吗？")),
                     )
+                    .when(has_native, |d| {
+                        d.child(delete_option_checkbox_card(
+                            "toggle-cleanup-native-session",
+                            cleanup_native,
+                            format!("同时删除底层 {native_agents_label} 原生会话"),
+                            "同步清理底层 CLI 磁盘记录以释放空间（不可恢复）；若仅为导入的历史会话可取消勾选",
+                            cx.listener(|this, _, _, cx| {
+                                this.delete_native_on_remove = !this.delete_native_on_remove;
+                                cx.notify();
+                            }),
+                        ))
+                    })
                     .when(has_worktree && shared_wt_count > 1, |d| {
                         d.child(
                             div()
@@ -263,7 +284,8 @@ impl AioApp {
                                 .bg(c(BG_CHROME))
                                 .border_1()
                                 .border_color(c(BORDER_SUBTLE))
-                                .text_size(crate::theme::text_caption()).line_height(crate::theme::lh_caption())
+                                .text_size(crate::theme::text_caption())
+                                .line_height(crate::theme::lh_caption())
                                 .text_color(c(TEXT_SECONDARY))
                                 .child(format!(
                                     "当前还有其他 {} 个会话共用此 Worktree，删除本会话将自动保留工作目录与分支。",
@@ -272,81 +294,22 @@ impl AioApp {
                         )
                     })
                     .when(has_worktree && shared_wt_count <= 1, |d| {
-                        d.child(
-                            div()
-                                .id("toggle-cleanup-worktree")
-                                .p_3()
-                                .rounded_lg()
-                                .bg(c(BG_CHROME))
-                                .border_1()
-                                .border_color(if cleanup_wt {
-                                    c(ACCENT_AMBER)
-                                } else {
-                                    c(BORDER_SUBTLE)
-                                })
-                                .cursor_pointer()
-                                .flex()
-                                .items_start()
-                                .gap_2p5()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.delete_worktree_on_remove =
-                                        !this.delete_worktree_on_remove;
-                                    cx.notify();
-                                }))
-                                .child(
-                                    div()
-                                        .mt_0p5()
-                                        .w(px(15.0))
-                                        .h(px(15.0))
-                                        .rounded_sm()
-                                        .bg(if cleanup_wt {
-                                            c(ACCENT_AMBER)
-                                        } else {
-                                            c(BG_PANEL)
-                                        })
-                                        .border_1()
-                                        .border_color(if cleanup_wt {
-                                            c(ACCENT_AMBER)
-                                        } else {
-                                            c(BORDER_STRONG)
-                                        })
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .when(cleanup_wt, |cbox| {
-                                            cbox.child(
-                                                icon(IconName::Check, 11.0)
-                                                    .text_color(c(BG_CANVAS)),
-                                            )
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_0p5()
-                                        .child(
-                                            div()
-                                                .text_size(crate::theme::text_caption()).line_height(crate::theme::lh_caption())
-                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(c(TEXT_PRIMARY))
-                                                .child(format!(
-                                                    "同时删除 Git Worktree 目录与分支{}",
-                                                    branch
-                                                        .as_deref()
-                                                        .map(|b| format!(" ({b})"))
-                                                        .unwrap_or_default()
-                                                )),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(crate::theme::text_caption())
-                                                .text_color(c(TEXT_MUTED))
-                                                .child("默认不勾选以防丢失未提交改动；勾选后将强制清理工作目录"),
-                                        ),
-                                ),
-                        )
+                        d.child(delete_option_checkbox_card(
+                            "toggle-cleanup-worktree",
+                            cleanup_wt,
+                            format!(
+                                "同时删除 Git Worktree 目录与分支{}",
+                                branch
+                                    .as_deref()
+                                    .map(|b| format!(" ({b})"))
+                                    .unwrap_or_default()
+                            ),
+                            "默认不勾选以防丢失未提交改动；勾选后将强制清理工作目录",
+                            cx.listener(|this, _, _, cx| {
+                                this.delete_worktree_on_remove = !this.delete_worktree_on_remove;
+                                cx.notify();
+                            }),
+                        ))
                     }),
             )
             .child(
@@ -357,16 +320,84 @@ impl AioApp {
                             .on_click(cx.listener(|this, _, _, cx| this.close_modal(cx))),
                     )
                     .child(
-                        action_button("modal-confirm-del-sess").danger()
+                        action_button("modal-confirm-del-sess")
+                            .danger()
                             .label("确认删除")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let del_wt = has_worktree
                                     && shared_wt_count <= 1
                                     && this.delete_worktree_on_remove;
+                                let del_native = has_native && this.delete_native_on_remove;
                                 this.close_modal(cx);
-                                this.delete_session(sid.clone(), del_wt, cx);
+                                this.delete_session(sid.clone(), del_wt, del_native, cx);
                             })),
                     ),
             )
     }
+}
+
+fn delete_option_checkbox_card(
+    id: &'static str,
+    checked: bool,
+    title: String,
+    subtitle: &'static str,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .p_3()
+        .rounded_lg()
+        .bg(c(BG_CHROME))
+        .border_1()
+        .border_color(if checked {
+            c(ACCENT_AMBER)
+        } else {
+            c(BORDER_SUBTLE)
+        })
+        .cursor_pointer()
+        .flex()
+        .items_start()
+        .gap_2p5()
+        .on_click(on_click)
+        .child(
+            div()
+                .mt_0p5()
+                .w(px(15.0))
+                .h(px(15.0))
+                .rounded_sm()
+                .bg(if checked { c(ACCENT_AMBER) } else { c(BG_PANEL) })
+                .border_1()
+                .border_color(if checked {
+                    c(ACCENT_AMBER)
+                } else {
+                    c(BORDER_STRONG)
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(checked, |cbox| {
+                    cbox.child(icon(IconName::Check, 11.0).text_color(c(BG_CANVAS)))
+                }),
+        )
+        .child(
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_size(crate::theme::text_caption())
+                        .line_height(crate::theme::lh_caption())
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(c(TEXT_PRIMARY))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(crate::theme::text_caption())
+                        .text_color(c(TEXT_MUTED))
+                        .child(subtitle),
+                ),
+        )
 }

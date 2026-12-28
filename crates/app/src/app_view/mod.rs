@@ -253,6 +253,7 @@ pub struct AioApp {
     multi_wt_status_seq: u64,
     pub selected_worktree_repos: HashSet<String>,
     pub delete_worktree_on_remove: bool,
+    pub delete_native_on_remove: bool,
     pub native_sessions: Vec<NativeSessionSummary>,
     pub native_loading: bool,
     pub session_agent: AgentKind,
@@ -1184,6 +1185,7 @@ impl AioApp {
             multi_wt_status_seq: 0,
             selected_worktree_repos: HashSet::new(),
             delete_worktree_on_remove: false,
+            delete_native_on_remove: true,
             native_sessions: Vec::new(),
             native_loading: false,
             pending_code_refs: Vec::new(),
@@ -1696,6 +1698,7 @@ impl AioApp {
     ) {
         self.modal_error = None;
         self.delete_worktree_on_remove = false;
+        self.delete_native_on_remove = true;
         self.active_modal = Some(ActiveModal::ConfirmDeleteSession {
             session_id,
             has_worktree,
@@ -2764,7 +2767,13 @@ impl AioApp {
         cx.notify();
     }
 
-    pub fn delete_session(&mut self, sid: String, has_wt: bool, cx: &mut Context<Self>) {
+    pub fn delete_session(
+        &mut self,
+        sid: String,
+        has_wt: bool,
+        delete_native: bool,
+        cx: &mut Context<Self>,
+    ) {
         let svc = Arc::clone(&self.service);
         if self.selected_session_id.as_deref() == Some(&sid) {
             self.close_terminal_dock(cx);
@@ -2772,10 +2781,38 @@ impl AioApp {
         }
         cx.spawn(async move |this, cx| {
             let rt = svc.runtime().clone();
-            let _ = rt
-                .spawn(async move { svc.remove_session(&sid, has_wt).await })
+            let outcome = rt
+                .spawn(async move { svc.remove_session(&sid, has_wt, delete_native).await })
                 .await;
-            let _ = this.update(cx, |_app, cx| cx.notify());
+            let _ = this.update(cx, |app, cx| {
+                match outcome {
+                    Ok(Ok(report)) => {
+                        if !report.native_failures.is_empty() {
+                            let details: Vec<String> = report
+                                .native_failures
+                                .iter()
+                                .map(|(kind, reason)| format!("{}（{reason}）", kind.name()))
+                                .collect();
+                            app.show_toast(
+                                format!(
+                                    "已从 AIO 删除会话，但底层原生会话清理失败：{}",
+                                    details.join("；")
+                                ),
+                                cx,
+                            );
+                        } else if report.native_deleted > 0 {
+                            app.show_toast("已删除会话并清理底层原生记录", cx);
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        app.show_toast(format!("删除会话失败：{err}"), cx);
+                    }
+                    Err(err) => {
+                        app.show_toast(format!("删除会话异常：{err}"), cx);
+                    }
+                }
+                cx.notify();
+            });
         })
         .detach();
     }

@@ -146,6 +146,35 @@ impl AgentProvider for Agy {
         client.shutdown().await;
         sessions
     }
+
+    async fn delete_session(&self, target: Target<'_>, session_id: &str) -> Result<()> {
+        let id = session_id.trim();
+        ensure!(!id.is_empty(), "Agy 原生会话 ID 不能为空");
+        let out = target
+            .env
+            .exec(
+                target.binary,
+                &["conversations", "clean", "--yes", id],
+                None,
+            )
+            .await?;
+        if out.success() {
+            return Ok(());
+        }
+        let combined = format!("{} {}", out.stdout, out.stderr);
+        let lower = combined.to_ascii_lowercase();
+        if lower.contains("not found")
+            || lower.contains("no such")
+            || lower.contains("does not exist")
+        {
+            return Ok(());
+        }
+        anyhow::bail!(
+            "agy conversations clean 失败 (code {:?}): {}",
+            out.status_code,
+            combined.trim()
+        )
+    }
 }
 
 // Launch arguments, URLs and environment values can all contain credentials.

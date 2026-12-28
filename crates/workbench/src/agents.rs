@@ -590,6 +590,28 @@ impl WorkbenchService {
             .await
     }
 
+    /// Resolves a CLI binary for maintenance/cleanup (e.g. deleting a native session) without
+    /// requiring the agent to still be enabled in settings.
+    pub(crate) async fn binary_for_cleanup(
+        &self,
+        kind: AgentKind,
+        env: &ExecutionEnv,
+    ) -> Result<String> {
+        let configured = self
+            .agents
+            .settings
+            .read()
+            .unwrap()
+            .agents
+            .get(&kind)
+            .and_then(|c| c.path(env).map(str::to_owned));
+        if let Some(path) = configured {
+            return Ok(path);
+        }
+        env.resolve_binary(self.provider(kind).default_binary())
+            .await
+    }
+
     pub(crate) fn set_tier(&self, kind: AgentKind, project_id: &str, tier: String) {
         let mut reports = self.agents.reports.write().unwrap();
         let health = &mut reports

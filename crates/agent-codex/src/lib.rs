@@ -116,6 +116,29 @@ impl AgentProvider for Codex {
             .collect()
     }
 
+    async fn delete_session(&self, target: Target<'_>, session_id: &str) -> Result<()> {
+        let id = session_id.trim();
+        ensure!(!id.is_empty(), "Codex 原生线程 ID 不能为空");
+        let (rpc, _) = Rpc::open(&target).await?;
+        let res = rpc.call("thread/delete", json!({ "threadId": id })).await;
+        rpc.shutdown().await;
+        match res {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                let lower = err.to_string().to_ascii_lowercase();
+                if lower.contains("not found")
+                    || lower.contains("does not exist")
+                    || lower.contains("no such")
+                    || lower.contains("no rollout")
+                {
+                    Ok(())
+                } else {
+                    Err(err)
+                }
+            }
+        }
+    }
+
     async fn connect(&self, target: Target<'_>) -> Result<Connection> {
         let (rpc, events) = Rpc::open(&target).await?;
         let client = Arc::new(Client {

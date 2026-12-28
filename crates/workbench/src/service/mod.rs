@@ -52,6 +52,13 @@ pub enum PromptDispatchOutcome {
     PrioritizedInQueue,
 }
 
+/// Summary of native CLI session cleanup performed during [`WorkbenchService::remove_session`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemoveSessionReport {
+    pub native_deleted: usize,
+    pub native_failures: Vec<(AgentKind, String)>,
+}
+
 /// Summary of an active Git Worktree already present in a project, reusable by additional sessions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExistingWorktreeInfo {
@@ -2306,16 +2313,126 @@ impl WorkbenchService {
         Ok(())
     }
 
-    pub async fn remove_session(&self, session_id: &str, delete_worktree: bool) -> Result<()> {
+    /// Returns the distinct Agent CLI backends whose native sessions are exclusively bound to
+    /// `session_id` (not referenced by any other AIO session), ordered stably by `AgentKind::ALL`.
+    pub fn session_native_agents(&self, session_id: &str) -> Vec<AgentKind> {
+        let targets = self.collect_unshared_native_threads(session_id);
+        AgentKind::ALL
+            .into_iter()
+            .filter(|kind| targets.iter().any(|(k, _)| k == kind))
+            .collect()
+    }
+
+    /// Collects every `(AgentKind, native_session_id)` owned by `session_id` across both its
+    /// active record and multi-agent `agent_threads` history, skipping any pair still referenced
+    /// by another AIO session so deleting one session never harms another.
+    fn collect_unshared_native_threads(&self, session_id: &str) -> Vec<(AgentKind, String)> {
+        let mut owned: Vec<(AgentKind, String)> = Vec::new();
+        let mut push_unique = |kind: AgentKind, id: &str| {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() && !owned.iter().any(|(k, v)| *k == kind && v == trimmed) {
+                owned.push((kind, trimmed.to_owned()));
+            }
+        };
+
+        // Snapshot owned IDs and other sessions' referenced IDs without nesting locks.
+        let mut other_refs: std::collections::HashSet<(AgentKind, String)> =
+            std::collections::HashSet::new();
+        {
+            let sessions = self.sessions.read().expect("sessions lock");
+            for (sid, snap) in sessions.iter() {
+                if let Some(native_id) = snap.record.native_session_id.as_deref() {
+                    if sid == session_id {
+                        push_unique(snap.record.agent_kind, native_id);
+                    } else if !native_id.trim().is_empty() {
+                        other_refs.insert((snap.record.agent_kind, native_id.trim().to_owned()));
+                    }
+                }
+            }
+        }
+        {
+            let threads = self.agent_threads.read().expect("agent_threads lock");
+            for (sid, by_agent) in threads.iter() {
+                for (&kind, state) in by_agent {
+                    if let Some(native_id) = state.native_session_id.as_deref() {
+                        if sid == session_id {
+                            push_unique(kind, native_id);
+                        } else if !native_id.trim().is_empty() {
+                            other_refs.insert((kind, native_id.trim().to_owned()));
+                        }
+                    }
+                }
+            }
+        }
+
+        owned
+            .into_iter()
+            .filter(|pair| !other_refs.contains(pair))
+            .collect()
+    }
+
+    pub async fn remove_session(
+        &self,
+        session_id: &str,
+        delete_worktree: bool,
+        delete_native: bool,
+    ) -> Result<RemoveSessionReport> {
         let snap = self.session_snapshot(session_id);
         let shared_wt_count = self.worktree_shared_count(session_id);
+        let project = snap
+            .as_ref()
+            .and_then(|s| self.get_project(&s.record.project_id));
+        let native_targets = if delete_native {
+            self.collect_unshared_native_threads(session_id)
+        } else {
+            Vec::new()
+        };
+
+        // Always disconnect first so child CLI processes release any file locks on native stores.
         let _ = self.disconnect_session(session_id);
+
+        let mut report = RemoveSessionReport::default();
+        if delete_native
+            && !native_targets.is_empty()
+            && let Some(snap) = &snap
+        {
+            let env = project
+                .as_ref()
+                .map(|p| p.env.clone())
+                .unwrap_or(ExecutionEnv::Local);
+            for (kind, native_id) in native_targets {
+                let binary = match self.binary_for_cleanup(kind, &env).await {
+                    Ok(b) => b,
+                    Err(err) => {
+                        report.native_failures.push((kind, err.to_string()));
+                        continue;
+                    }
+                };
+                let delete_fut = self
+                    .provider(kind)
+                    .delete_session(Target::new(&env, &binary, &snap.record.cwd), &native_id);
+                match tokio::time::timeout(std::time::Duration::from_secs(15), delete_fut).await {
+                    Ok(Ok(())) => report.native_deleted += 1,
+                    Ok(Err(err)) => {
+                        tracing::warn!(%err, ?kind, %native_id, "failed to delete native CLI session");
+                        report.native_failures.push((kind, err.to_string()));
+                    }
+                    Err(_) => {
+                        tracing::warn!(?kind, %native_id, "timed out deleting native CLI session");
+                        report
+                            .native_failures
+                            .push((kind, "底层 CLI 清理超时（15s）".to_owned()));
+                    }
+                }
+            }
+        }
+
         // Only remove the worktree directory when no other session shares the same worktree path.
         if delete_worktree
             && shared_wt_count <= 1
             && let Some(snap) = &snap
             && snap.record.worktree_branch.is_some()
-            && let Some(project) = self.get_project(&snap.record.project_id)
+            && let Some(project) = &project
         {
             let _ = worktree::remove_worktree_auto(
                 &project.env,
@@ -2331,7 +2448,7 @@ impl WorkbenchService {
                 self.evict_session_state(session_id);
             })?;
         let _ = self.events_tx.send(WorkbenchEvent::SessionsChanged);
-        Ok(())
+        Ok(report)
     }
 
     fn evict_session_state(&self, session_id: &str) {
@@ -3418,7 +3535,7 @@ mod tests {
         let wts = svc.list_project_worktrees(&project.id);
         assert_eq!(wts.len(), 1);
         assert_eq!(wts[0].session_count, 2);
-        svc.remove_session(&w1.id, true).await.unwrap();
+        svc.remove_session(&w1.id, true, false).await.unwrap();
         assert_eq!(svc.worktree_shared_count(&w2.id), 1);
     }
 
@@ -3682,5 +3799,150 @@ mod tests {
         assert!(!unpinned.pinned);
         assert_eq!(reloaded.list_projects()[0].id, p2.id);
         assert!(reloaded.set_project_pinned("missing-id", true).is_err());
+    }
+
+    #[tokio::test]
+    async fn remove_session_cleans_unshared_native_threads_and_reports_failures() {
+        struct RecordingDeleteProvider {
+            kind: AgentKind,
+            deleted: Arc<std::sync::Mutex<Vec<String>>>,
+            fail_id: Option<&'static str>,
+        }
+
+        #[aio_agent::async_trait]
+        impl aio_agent::AgentProvider for RecordingDeleteProvider {
+            fn kind(&self) -> AgentKind {
+                self.kind
+            }
+            fn protocol(&self) -> &'static str {
+                "Fake"
+            }
+            fn options(&self) -> SessionConfigState {
+                SessionConfigState::default()
+            }
+            async fn probe(&self, _: Target<'_>, _: &mut aio_agent::AgentReport) -> Result<()> {
+                Ok(())
+            }
+            async fn list_sessions(&self, _: Target<'_>) -> Result<Vec<NativeSessionSummary>> {
+                Ok(Vec::new())
+            }
+            async fn delete_session(&self, _: Target<'_>, session_id: &str) -> Result<()> {
+                if self.fail_id == Some(session_id) {
+                    bail!("mock cli delete error");
+                }
+                self.deleted.lock().unwrap().push(session_id.to_owned());
+                Ok(())
+            }
+            async fn connect(&self, _: Target<'_>) -> Result<Connection> {
+                bail!("unused")
+            }
+        }
+
+        let agy_deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let codex_deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reg = AgentRegistry::new([
+            Arc::new(RecordingDeleteProvider {
+                kind: AgentKind::Agy,
+                deleted: Arc::clone(&agy_deleted),
+                fail_id: None,
+            }) as Arc<dyn aio_agent::AgentProvider>,
+            Arc::new(RecordingDeleteProvider {
+                kind: AgentKind::Codex,
+                deleted: Arc::clone(&codex_deleted),
+                fail_id: Some("codex-fail"),
+            }),
+        ])
+        .unwrap();
+
+        let db = Database::open_in_memory().expect("db");
+        let svc = WorkbenchService::new(db, tokio::runtime::Handle::current(), reg).expect("svc");
+        // Configure explicit binary paths so `binary_for_cleanup` doesn't depend on host PATH.
+        let mut settings = svc.agent_settings();
+        for kind in AgentKind::ALL {
+            if let Some(cfg) = settings.agents.get_mut(&kind) {
+                cfg.enabled = true;
+                cfg.local_path = Some("/bin/true".into());
+            }
+        }
+        svc.save_agent_settings(settings).unwrap();
+
+        let project = svc
+            .add_project("demo".into(), "/tmp/demo".into(), ExecutionEnv::Local)
+            .expect("project");
+
+        // Session A holds both an exclusive Agy thread, an exclusive Codex thread, and a shared Agy thread won't apply here.
+        let s_keep = svc
+            .create_session(&project.id, AgentKind::Agy, Some("keep".into()), false, None, vec![])
+            .await
+            .unwrap();
+        let s_shared = svc
+            .create_session(&project.id, AgentKind::Agy, Some("shared".into()), false, None, vec![])
+            .await
+            .unwrap();
+        let s_multi = svc
+            .create_session(&project.id, AgentKind::Agy, Some("multi".into()), false, None, vec![])
+            .await
+            .unwrap();
+        let s_fail = svc
+            .create_session(&project.id, AgentKind::Codex, Some("fail".into()), false, None, vec![])
+            .await
+            .unwrap();
+
+        svc.mutate_session(&s_keep.id, |s| {
+            s.record.native_session_id = Some("agy-shared".into());
+        });
+        svc.mutate_session(&s_shared.id, |s| {
+            s.record.native_session_id = Some("agy-shared".into());
+        });
+        svc.mutate_session(&s_multi.id, |s| {
+            s.record.native_session_id = Some("agy-exclusive".into());
+        });
+        svc.agent_threads
+            .write()
+            .unwrap()
+            .entry(s_multi.id.clone())
+            .or_default()
+            .insert(
+                AgentKind::Codex,
+                crate::AgentThreadState {
+                    native_session_id: Some("codex-exclusive".into()),
+                    synced_timeline_len: 2,
+                },
+            );
+        svc.mutate_session(&s_fail.id, |s| {
+            s.record.native_session_id = Some("codex-fail".into());
+        });
+
+        // 1. Shared native ID is excluded from `session_native_agents` and not deleted.
+        assert!(svc.session_native_agents(&s_shared.id).is_empty());
+        let rep_shared = svc.remove_session(&s_shared.id, false, true).await.unwrap();
+        assert_eq!(rep_shared.native_deleted, 0);
+        assert!(agy_deleted.lock().unwrap().is_empty());
+
+        // 2. Unchecked (`delete_native = false`) leaves native threads untouched.
+        assert_eq!(
+            svc.session_native_agents(&s_multi.id),
+            vec![AgentKind::Agy, AgentKind::Codex]
+        );
+        // First test unchecked on s_keep (now exclusive since s_shared was removed).
+        assert_eq!(svc.session_native_agents(&s_keep.id), vec![AgentKind::Agy]);
+        let rep_skip = svc.remove_session(&s_keep.id, false, false).await.unwrap();
+        assert_eq!(rep_skip.native_deleted, 0);
+        assert!(agy_deleted.lock().unwrap().is_empty());
+
+        // 3. Checked (`delete_native = true`) cleans BOTH Agy and Codex native threads on s_multi.
+        let rep_multi = svc.remove_session(&s_multi.id, false, true).await.unwrap();
+        assert_eq!(rep_multi.native_deleted, 2);
+        assert!(rep_multi.native_failures.is_empty());
+        assert_eq!(agy_deleted.lock().unwrap().as_slice(), ["agy-exclusive"]);
+        assert_eq!(codex_deleted.lock().unwrap().as_slice(), ["codex-exclusive"]);
+
+        // 4. Provider failure still deletes the AIO session and reports the exact failure.
+        let rep_fail = svc.remove_session(&s_fail.id, false, true).await.unwrap();
+        assert_eq!(rep_fail.native_deleted, 0);
+        assert_eq!(rep_fail.native_failures.len(), 1);
+        assert_eq!(rep_fail.native_failures[0].0, AgentKind::Codex);
+        assert!(rep_fail.native_failures[0].1.contains("mock cli delete error"));
+        assert!(svc.session_snapshot(&s_fail.id).is_none());
     }
 }

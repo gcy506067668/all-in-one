@@ -6,8 +6,8 @@ pub mod types;
 pub use types::*;
 
 use aio_platform::ExecutionEnv;
+pub use async_trait::async_trait;
 use anyhow::Result;
-use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -153,6 +153,11 @@ pub trait AgentProvider: Send + Sync {
         Ok(None)
     }
     async fn list_sessions(&self, target: Target<'_>) -> Result<Vec<NativeSessionSummary>>;
+    /// Permanently deletes a native session on the underlying CLI harness to reclaim disk space.
+    /// Implementations should treat an already-missing session as `Ok(())` (idempotent).
+    async fn delete_session(&self, _target: Target<'_>, _session_id: &str) -> Result<()> {
+        Ok(())
+    }
     async fn connect(&self, target: Target<'_>) -> Result<Connection>;
 }
 

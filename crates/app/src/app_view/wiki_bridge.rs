@@ -129,11 +129,35 @@ impl AioApp {
         let svc = Arc::clone(&self.service);
         cx.spawn(async move |this, cx| {
             let rt = svc.runtime().clone();
-            let _ = rt
-                .spawn(async move { svc.remove_session(&sid, false).await })
+            let outcome = rt
+                .spawn(async move { svc.remove_session(&sid, false, true).await })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                app.show_toast("已删除知识库会话", cx);
+                match outcome {
+                    Ok(Ok(report)) if !report.native_failures.is_empty() => {
+                        let details: Vec<String> = report
+                            .native_failures
+                            .iter()
+                            .map(|(kind, reason)| format!("{}（{reason}）", kind.name()))
+                            .collect();
+                        app.show_toast(
+                            format!(
+                                "已删除知识库会话，但底层原生会话清理失败：{}",
+                                details.join("；")
+                            ),
+                            cx,
+                        );
+                    }
+                    Ok(Ok(_)) => {
+                        app.show_toast("已删除知识库会话", cx);
+                    }
+                    Ok(Err(err)) => {
+                        app.show_toast(format!("删除知识库会话失败：{err}"), cx);
+                    }
+                    Err(err) => {
+                        app.show_toast(format!("删除知识库会话异常：{err}"), cx);
+                    }
+                }
                 cx.notify();
             });
         })
