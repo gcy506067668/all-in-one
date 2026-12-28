@@ -41,6 +41,8 @@ use crate::ui::{
 use crate::views::markdown::{MarkdownTextViewCache, render_markdown_with_mermaid};
 use crate::views::modals::{form_input, modal_footer, modal_shell};
 
+const EXTENSION_MODAL_HEIGHT: f32 = 620.0;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ExtensionsSubTab {
     #[default]
@@ -142,7 +144,7 @@ impl ExtensionsEditorState {
             }),
             mcp_json_input: cx.new(|cx| {
                 TextareaState::new(window, cx)
-                    .rows(7)
+                    .rows(14)
                     .placeholder(
                         "{\n  \"mcpServers\": {\n    \"fs\": { \"command\": \"npx\", \"args\": [\"-y\", \"@modelcontextprotocol/server-filesystem\", \"/work\"] }\n  }\n}",
                     )
@@ -1017,23 +1019,29 @@ impl AioApp {
         });
 
         let render_mcp_add_mode_tabs = |is_json: bool, cx: &mut Context<Self>| {
-            div().flex().items_center().child(
-                segmented_track()
-                    .child(
-                        segmented_item("ext-mcp-mode-form", !is_json)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.switch_new_mcp_mode(false, window, cx);
-                            }))
-                            .child("表单配置"),
-                    )
-                    .child(
-                        segmented_item("ext-mcp-mode-json", is_json)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.switch_new_mcp_mode(true, window, cx);
-                            }))
-                            .child("JSON 导入"),
-                    ),
-            )
+            div()
+                .flex_shrink_0()
+                .px_5()
+                .pt_4()
+                .flex()
+                .items_center()
+                .child(
+                    segmented_track()
+                        .child(
+                            segmented_item("ext-mcp-mode-form", !is_json)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.switch_new_mcp_mode(false, window, cx);
+                                }))
+                                .child("表单配置"),
+                        )
+                        .child(
+                            segmented_item("ext-mcp-mode-json", is_json)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.switch_new_mcp_mode(true, window, cx);
+                                }))
+                                .child("JSON 导入"),
+                        ),
+                )
         };
 
         match editor {
@@ -1096,6 +1104,8 @@ impl AioApp {
                     }));
 
                 modal_shell(ModalSize::Md.width_px())
+                    .h(px(EXTENSION_MODAL_HEIGHT))
+                    .max_h_full()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(self.render_modal_header(
                         title,
@@ -1103,18 +1113,21 @@ impl AioApp {
                         "ext-modal-close-mcp",
                         cx,
                     ))
+                    .when(!is_edit, |shell| {
+                        shell.child(render_mcp_add_mode_tabs(false, cx))
+                    })
                     .child(
                         div()
                             .id("ext-mcp-modal-scroll")
-                            .max_h(px(520.0))
+                            .flex_1()
+                            .min_h_0()
                             .overflow_y_scroll()
-                            .p_5()
+                            .px_5()
+                            .pt(px(if is_edit { 20.0 } else { 12.0 }))
+                            .pb_5()
                             .flex()
                             .flex_col()
                             .gap_3()
-                            .when(!is_edit, |col| {
-                                col.child(render_mcp_add_mode_tabs(false, cx))
-                            })
                             .when_some(error_banner, |col, b| col.child(b))
                             .child(
                                 surface_card()
@@ -1247,6 +1260,8 @@ impl AioApp {
             }
             ActiveExtensionEditor::McpJsonImport { targets } => {
                 modal_shell(ModalSize::Md.width_px())
+                    .h(px(EXTENSION_MODAL_HEIGHT))
+                    .max_h_full()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(self.render_modal_header(
                         "添加 MCP 服务",
@@ -1254,16 +1269,19 @@ impl AioApp {
                         "ext-modal-close-json",
                         cx,
                     ))
+                    .child(render_mcp_add_mode_tabs(true, cx))
                     .child(
                         div()
                             .id("ext-mcp-json-modal-scroll")
-                            .max_h(px(520.0))
+                            .flex_1()
+                            .min_h_0()
                             .overflow_y_scroll()
-                            .p_5()
+                            .px_5()
+                            .pt_3()
+                            .pb_5()
                             .flex()
                             .flex_col()
                             .gap_3()
-                            .child(render_mcp_add_mode_tabs(true, cx))
                             .when_some(error_banner, |col, b| col.child(b))
                             .child(
                                 surface_card()
@@ -1342,6 +1360,8 @@ impl AioApp {
                 };
 
                 modal_shell(ModalSize::Lg.width_px())
+                    .h(px(EXTENSION_MODAL_HEIGHT))
+                    .max_h_full()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(self.render_modal_header(
                         title,
@@ -1352,7 +1372,8 @@ impl AioApp {
                     .child(
                         div()
                             .id("ext-skill-modal-scroll")
-                            .max_h(px(560.0))
+                            .flex_1()
+                            .min_h_0()
                             .overflow_y_scroll()
                             .p_5()
                             .flex()
