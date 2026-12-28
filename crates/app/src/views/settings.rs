@@ -45,20 +45,14 @@ pub struct AgentEditor {
 
 impl AgentEditor {
     pub fn new(kind: AgentKind, window: &mut Window, cx: &mut Context<AioApp>) -> Self {
-        let agent_proxy_url_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("例如 http://127.0.0.1:7897 或 socks5://127.0.0.1:7897")
-        });
-        let global_proxy_url_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("例如 http://127.0.0.1:7897 或 socks5://127.0.0.1:7897")
-        });
-        let global_proxy_wsl_url_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("留空则共用上方地址（NAT 模式可填宿主机 IP）")
-        });
-        let global_proxy_no_proxy_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("可选，如 .corp.local,10.0.0.0/8")
-        });
+        let agent_proxy_url_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("http://127.0.0.1:7897"));
+        let global_proxy_url_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("http://127.0.0.1:7897"));
+        let global_proxy_wsl_url_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("留空则共用上方地址"));
+        let global_proxy_no_proxy_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("可选，如 .corp.local"));
         let mut subs = Vec::with_capacity(4);
         for input in [
             &agent_proxy_url_input,

@@ -14,7 +14,6 @@ use gpui::{
 use gpui_component::{
     ActiveTheme as _, Sizable,
     button::{Button, ButtonVariants},
-    input::Input,
     menu::PopupMenuItem,
     switch::Switch,
 };
@@ -25,6 +24,7 @@ use crate::theme::*;
 use crate::ui::{
     BadgeTone, badge, control_inset_shadow, surface_card, surface_shadow, tactile_shadow,
 };
+use crate::views::modals::form_input;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Choice {
@@ -1091,6 +1091,8 @@ impl AioApp {
             .and_then(|r| r.as_ref().err())
             .cloned();
 
+        let has_proxy_error = error_msg.is_some();
+
         surface_card()
             .child(setting_row(
                 "全局网络代理",
@@ -1098,80 +1100,68 @@ impl AioApp {
                     div()
                         .text_size(text_micro())
                         .text_color(c(TEXT_MUTED))
-                        .child("统一作用于所有智能体的对话、探测、安装与登录（可在上方单智能体中单独覆盖）")
+                        .child("作用于智能体对话、探测、安装与登录")
                         .into_any_element(),
                 ),
                 mode_switcher,
             ))
             .when(mode == ProxyMode::Custom, |card| {
+                let detect_action = Button::new("detect-system-proxy")
+                    .xsmall()
+                    .ghost()
+                    .label(if self.editor.proxy_detecting {
+                        "读取中…"
+                    } else {
+                        "读取系统代理"
+                    })
+                    .loading(self.editor.proxy_detecting)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.detect_system_proxy_into_editor(window, cx);
+                    }))
+                    .into_any_element();
+
                 card.child(row_divider())
                     .child(setting_row(
                         "代理地址",
-                        Some(
-                            div()
-                                .text_size(text_micro())
-                                .text_color(c(TEXT_MUTED))
-                                .child("支持 http://、https://、socks5://，同时注入 HTTP/HTTPS/ALL 代理变量")
-                                .into_any_element(),
-                        ),
+                        Some(detect_action),
                         div()
-                            .w(px(340.))
+                            .w(px(280.))
                             .max_w_full()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(Input::new(&self.editor.global_proxy_url_input).small()),
-                            )
-                            .child(
-                                compact_button("detect-system-proxy")
-                                    .px_2p5()
-                                    .label(if self.editor.proxy_detecting {
-                                        "读取中…"
-                                    } else {
-                                        "读取系统"
-                                    })
-                                    .loading(self.editor.proxy_detecting)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.detect_system_proxy_into_editor(window, cx);
-                                    })),
-                            ),
+                            .child(form_input(
+                                &self.editor.global_proxy_url_input,
+                                has_proxy_error,
+                            )),
                     ))
                     .when_some(wsl_distro.clone(), |c_inner, distro| {
                         c_inner.child(row_divider()).child(setting_row(
-                            "WSL 独立代理地址",
+                            "WSL 独立地址",
                             Some(
                                 div()
                                     .text_size(text_micro())
                                     .text_color(c(TEXT_MUTED))
-                                    .child(format!(
-                                        "当前环境：{distro} · Mirrored 模式留空即可共用上方地址，NAT 模式可填宿主机 IP"
-                                    ))
+                                    .child(format!("仅覆盖 {distro}，留空共用上方地址"))
                                     .into_any_element(),
                             ),
                             div()
-                                .w(px(340.))
+                                .w(px(280.))
                                 .max_w_full()
-                                .child(Input::new(&self.editor.global_proxy_wsl_url_input).small()),
+                                .child(form_input(&self.editor.global_proxy_wsl_url_input, false)),
                         ))
                     })
                     .child(row_divider())
                     .child(setting_row(
-                        "免代理列表 (NO_PROXY)",
+                        "免代理列表",
                         Some(
                             div()
                                 .text_size(text_micro())
                                 .text_color(c(TEXT_MUTED))
-                                .child("已自动排除 localhost / 127.0.0.1 / ::1，保障本地 MCP 通信不受影响")
+                                .child("已自动排除本机回环地址")
                                 .into_any_element(),
                         ),
                         div()
-                            .w(px(340.))
+                            .w(px(280.))
                             .max_w_full()
-                            .child(Input::new(&self.editor.global_proxy_no_proxy_input).small()),
+                            .child(form_input(&self.editor.global_proxy_no_proxy_input, false)),
                     ))
             })
             .when_some(error_msg, |card, err| {
@@ -1209,7 +1199,7 @@ impl AioApp {
                                     ACCENT_GREEN
                                 }))
                                 .child(if dirty {
-                                    "有未保存的代理配置更改，保存后空闲会话将自动按新代理重连"
+                                    "有未保存的代理更改"
                                 } else {
                                     "已保存代理配置"
                                 }),
@@ -1614,24 +1604,15 @@ impl AioApp {
                 )),
             ))
             .child(row_divider())
-            .child(setting_row(
-                "网络代理",
-                Some(
-                    div()
-                        .text_size(text_micro())
-                        .text_color(c(TEXT_MUTED))
-                        .child("默认继承下方全局代理配置，仅需差异化走法时单独覆盖")
-                        .into_any_element(),
-                ),
-                agent_proxy_switcher,
-            ))
+            .child(setting_row("网络代理", None, agent_proxy_switcher))
             .when(self.editor.agent_proxy_policy == AgentProxyPolicy::Custom, |d| {
                 d.child(row_divider()).child(setting_row(
                     "独立代理地址",
                     None,
                     div()
                         .w(px(280.))
-                        .child(Input::new(&self.editor.agent_proxy_url_input).small()),
+                        .max_w_full()
+                        .child(form_input(&self.editor.agent_proxy_url_input, false)),
                 ))
             })
             .when(dirty || matches!(self.editor.feedback, Some(Ok(_))), |d| {
