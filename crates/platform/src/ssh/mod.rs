@@ -1,6 +1,7 @@
 //! Profiles are safe to persist. A secret only crosses the OS keyring / askpass boundary.
 mod config;
 mod credentials;
+pub mod exec;
 pub mod metrics;
 mod once;
 pub mod sftp;
@@ -8,6 +9,7 @@ pub mod sftp;
 mod wsl_credentials;
 pub use config::{Import, discover};
 pub use credentials::{ASKPASS_ID, answer_askpass, forget, read_secret, remember};
+pub use exec::RemoteExecOutput;
 pub use once::OneTimeCredential;
 
 use crate::ExecutionEnv;

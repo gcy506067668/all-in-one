@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
-use aio_agent::AgentKind;
+use aio_agent::{AgentKind, McpServerInjection, McpServerInjectionTransport};
 use aio_platform::ExecutionEnv;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -1283,6 +1283,80 @@ fn load_extensions_snapshot_sync(
     })
 }
 
+/// Loads enabled project-scoped MCP server definitions for `kind` under `root_path` so
+/// `WorkbenchService::open_session` can inject them directly into Agy ACP (`session/new` &
+/// `session/load` `mcpServers`) and Codex (`-c mcp_servers.*`), guaranteeing project MCPs
+/// work even though `agy` does not auto-discover `<project>/.gemini/mcp_config.json`, Codex
+/// may not trust worktree paths yet, and worktree sessions run in a different `cwd`.
+pub async fn load_project_mcp_injections(
+    env: &ExecutionEnv,
+    root_path: &str,
+    kind: AgentKind,
+) -> Vec<McpServerInjection> {
+    if ensure_supported_fs_access(env).is_err() || root_path.trim().is_empty() {
+        return Vec::new();
+    }
+    let env_cloned = env.clone();
+    let root = root_path.to_owned();
+    tokio::task::spawn_blocking(move || load_project_mcp_injections_sync(&env_cloned, &root, kind))
+        .await
+        .unwrap_or_default()
+}
+
+fn load_project_mcp_injections_sync(
+    env: &ExecutionEnv,
+    root_path: &str,
+    kind: AgentKind,
+) -> Vec<McpServerInjection> {
+    let _guard = EXTENSIONS_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let scope = ExtensionScope::Project {
+        project_id: String::new(),
+        project_name: String::new(),
+        root_path: root_path.to_owned(),
+    };
+    let mut seen: HashMap<String, (McpTransport, bool)> = HashMap::new();
+    match kind {
+        AgentKind::Agy => {
+            for env_path in agy_mcp_read_paths("", &scope) {
+                let host_path = env.to_host_path(&env_path);
+                if let Ok(list) = read_agy_mcp_file(&host_path) {
+                    for (name, transport, enabled) in list {
+                        seen.entry(name).or_insert((transport, enabled));
+                    }
+                }
+            }
+        }
+        AgentKind::Codex => {
+            let codex_path = codex_config_path("", &scope);
+            if let Ok(list) = read_codex_mcp_file(&env.to_host_path(&codex_path)) {
+                for (name, transport, enabled) in list {
+                    seen.entry(name).or_insert((transport, enabled));
+                }
+            }
+        }
+    }
+    let mut out: Vec<McpServerInjection> = seen
+        .into_iter()
+        .filter(|(_, (_, enabled))| *enabled)
+        .map(|(name, (transport, _))| McpServerInjection {
+            name,
+            transport: match transport {
+                McpTransport::Http { url, headers } => McpServerInjectionTransport::Http {
+                    url,
+                    headers: headers.into_iter().collect(),
+                },
+                McpTransport::Stdio { command, args, env } => McpServerInjectionTransport::Stdio {
+                    command,
+                    args,
+                    env: env.into_iter().collect(),
+                },
+            },
+        })
+        .collect();
+    out.sort_by_key(|a| a.name.to_lowercase());
+    out
+}
+
 /// Saves (creates or updates) an MCP server across the selected target agents, removing it
 /// from any agent unchecked during editing.
 pub async fn save_mcp_server(
@@ -1774,5 +1848,74 @@ enabled_tools = ["search"]
         let summary = transport.safe_summary();
         assert!(!summary.contains("secret"));
         assert!(summary.contains("--token=***"));
+    }
+
+    #[test]
+    fn loads_enabled_project_mcp_injections_for_agy_and_codex() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("workhub");
+        std::fs::create_dir_all(proj.join(".gemini")).unwrap();
+        std::fs::create_dir_all(proj.join(".codex")).unwrap();
+
+        std::fs::write(
+            proj.join(".gemini/mcp_config.json"),
+            r#"{
+              "mcpServers": {
+                "workhub_api": {
+                  "serverUrl": "http://127.0.0.1:8080/mcp",
+                  "headers": { "Authorization": "Bearer abc" }
+                },
+                "disabled_srv": {
+                  "command": "npx",
+                  "args": ["-y", "foo"],
+                  "disabled": true
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join(".mcp.json"),
+            r#"{
+              "mcpServers": {
+                "workhub_api": {
+                  "command": "should-not-override"
+                },
+                "fallback_stdio": {
+                  "command": "node",
+                  "args": ["server.js"],
+                  "env": { "MODE": "dev" }
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join(".codex/config.toml"),
+            r#"
+[mcp_servers.codex_enabled]
+url = "https://mcp.local/rpc"
+
+[mcp_servers.codex_disabled]
+command = "npx"
+enabled = false
+"#,
+        )
+        .unwrap();
+
+        let root_str = proj.to_string_lossy().into_owned();
+        let agy_injs =
+            load_project_mcp_injections_sync(&ExecutionEnv::Local, &root_str, AgentKind::Agy);
+        assert_eq!(agy_injs.len(), 2);
+        assert!(agy_injs.iter().any(|s| s.name == "workhub_api"
+            && matches!(&s.transport, aio_agent::McpServerInjectionTransport::Http { url, .. } if url == "http://127.0.0.1:8080/mcp")));
+        assert!(agy_injs.iter().any(|s| s.name == "fallback_stdio"
+            && matches!(&s.transport, aio_agent::McpServerInjectionTransport::Stdio { command, .. } if command == "node")));
+        assert!(!agy_injs.iter().any(|s| s.name == "disabled_srv"));
+
+        let codex_injs =
+            load_project_mcp_injections_sync(&ExecutionEnv::Local, &root_str, AgentKind::Codex);
+        assert_eq!(codex_injs.len(), 1);
+        assert_eq!(codex_injs[0].name, "codex_enabled");
     }
 }

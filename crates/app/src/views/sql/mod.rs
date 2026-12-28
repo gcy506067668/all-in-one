@@ -783,16 +783,6 @@ impl SqlWorkbenchView {
         out
     }
 
-    /// Reads a database connection's saved password strictly in-memory for Agent wire injection.
-    pub fn load_source_password(&self, source_id: &str) -> Option<String> {
-        self.kernel
-            .secrets()
-            .load(source_id)
-            .ok()
-            .flatten()
-            .map(|pw| pw.to_string())
-    }
-
     /// Hydrates both AIO's WSL-safe saved DB password and any linked AIO SSH Host secret
     /// strictly in-memory into `DbManager` before connecting or querying.
     async fn sync_linked_ssh_secret(

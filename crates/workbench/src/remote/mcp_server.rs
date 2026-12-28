@@ -12,12 +12,13 @@
 //! - Credential lookups strictly block production-tagged/named targets (`VaultEnv::Prod`,
 //!   `prod`, `production`, `生产`, `线上`).
 
+mod broker;
 mod policy;
 mod protocol;
 mod tools;
 mod transport;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -58,10 +59,21 @@ impl McpTokenScope {
     }
 }
 
-/// Thread-safe registry mapping active Bearer tokens to their [`McpTokenScope`].
+/// Explicitly user-authorized credential target granted to a specific session when the user
+/// attaches `@主机`, `@数据库`, or `@密钥库` in the composer.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum AuthorizedCredentialRef {
+    Host(Uuid),
+    Database(String),
+    Vault(String),
+}
+
+/// Thread-safe registry mapping active Bearer tokens to their [`McpTokenScope`] and tracking
+/// per-session explicitly authorized credential IDs.
 pub(crate) struct McpTokenRegistry {
     bot_token: String,
     session_tokens: std::sync::RwLock<HashMap<String, McpTokenScope>>,
+    session_credentials: std::sync::RwLock<HashMap<String, HashSet<AuthorizedCredentialRef>>>,
 }
 
 impl McpTokenRegistry {
@@ -69,7 +81,45 @@ impl McpTokenRegistry {
         Self {
             bot_token,
             session_tokens: std::sync::RwLock::new(HashMap::new()),
+            session_credentials: std::sync::RwLock::new(HashMap::new()),
         }
+    }
+
+    pub fn authorize_session_credentials(
+        &self,
+        session_id: &str,
+        creds: &[AuthorizedCredentialRef],
+    ) {
+        if creds.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .session_credentials
+            .write()
+            .expect("mcp session_credentials lock");
+        let entry = guard.entry(session_id.to_owned()).or_default();
+        for cred in creds {
+            entry.insert(cred.clone());
+        }
+    }
+
+    pub fn is_credential_authorized(
+        &self,
+        session_id: &str,
+        cred: &AuthorizedCredentialRef,
+    ) -> bool {
+        self.session_credentials
+            .read()
+            .expect("mcp session_credentials lock")
+            .get(session_id)
+            .is_some_and(|set| set.contains(cred))
+    }
+
+    pub fn clear_session_credentials(&self, session_id: &str) {
+        self.session_credentials
+            .write()
+            .expect("mcp session_credentials lock")
+            .remove(session_id);
     }
 
     pub fn resolve(&self, token: &str) -> Option<McpTokenScope> {
@@ -157,11 +207,11 @@ impl BotMcpHub {
         service: &Arc<WorkbenchService>,
     ) -> Result<McpServerInjection> {
         let port = self.ensure_endpoint_port(env, service).await?;
-        Ok(McpServerInjection {
-            name: BOT_MCP_SERVER_NAME.to_owned(),
-            url: format!("http://127.0.0.1:{port}/mcp"),
-            bearer_token: self.bot_token.clone(),
-        })
+        Ok(McpServerInjection::bearer_http(
+            BOT_MCP_SERVER_NAME,
+            format!("http://127.0.0.1:{port}/mcp"),
+            self.bot_token.clone(),
+        ))
     }
 
     pub async fn injection_for_session_todo(
@@ -173,15 +223,28 @@ impl BotMcpHub {
     ) -> Result<McpServerInjection> {
         let port = self.ensure_endpoint_port(env, service).await?;
         let token = self.registry.issue_session_todo(session_id, project_id);
-        Ok(McpServerInjection {
-            name: SESSION_TODO_MCP_SERVER_NAME.to_owned(),
-            url: format!("http://127.0.0.1:{port}/mcp"),
-            bearer_token: token,
-        })
+        Ok(McpServerInjection::bearer_http(
+            SESSION_TODO_MCP_SERVER_NAME,
+            format!("http://127.0.0.1:{port}/mcp"),
+            token,
+        ))
     }
 
     pub fn revoke_session(&self, session_id: &str) {
         self.registry.revoke_session(session_id);
+    }
+
+    pub fn authorize_session_credentials(
+        &self,
+        session_id: &str,
+        creds: &[AuthorizedCredentialRef],
+    ) {
+        self.registry
+            .authorize_session_credentials(session_id, creds);
+    }
+
+    pub fn clear_session_credentials(&self, session_id: &str) {
+        self.registry.clear_session_credentials(session_id);
     }
 
     async fn ensure_endpoint_port(
@@ -374,14 +437,17 @@ mod tests {
         assert_eq!(status, 200);
         let v: Value = serde_json::from_str(&body).unwrap();
         let tools = v["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 19);
+        assert_eq!(tools.len(), 22);
         assert!(tools.iter().any(|t| t["name"] == "aio_list_workspaces"));
         assert!(tools.iter().any(|t| t["name"] == "aio_send_weixin_image"));
         assert!(tools.iter().any(|t| t["name"] == "aio_wiki_search"));
         assert!(tools.iter().any(|t| t["name"] == "aio_get_secret"));
         assert!(tools.iter().any(|t| t["name"] == "aio_todo_add"));
+        assert!(tools.iter().any(|t| t["name"] == "aio_ssh_exec"));
+        assert!(tools.iter().any(|t| t["name"] == "aio_db_query"));
+        assert!(tools.iter().any(|t| t["name"] == "aio_exec_with_secrets"));
 
-        // Session todo token gets strictly the 3 todo tools and `aio_todo` server name.
+        // Session token gets todo tools, wiki save raw, and the 3 zero-plaintext broker tools.
         let auth_sess = format!("Bearer {session_tok}");
         let (status, body) = dispatch_mcp_http_payload(
             &auth_sess,
@@ -404,10 +470,17 @@ mod tests {
         assert_eq!(status, 200);
         let v: Value = serde_json::from_str(&body).unwrap();
         let sess_tools = v["result"]["tools"].as_array().unwrap();
-        assert_eq!(sess_tools.len(), 4);
+        assert_eq!(sess_tools.len(), 7);
         assert!(sess_tools.iter().all(|t| {
             let name = t["name"].as_str().unwrap();
-            name.starts_with("aio_todo_") || name == "aio_wiki_save_raw"
+            name.starts_with("aio_todo_")
+                || matches!(
+                    name,
+                    "aio_wiki_save_raw"
+                        | "aio_ssh_exec"
+                        | "aio_db_query"
+                        | "aio_exec_with_secrets"
+                )
         }));
 
         // Revoking the session invalidates its Bearer token immediately.
@@ -548,5 +621,54 @@ mod tests {
                 "expected strict rejection for tool={tool}, body={body}"
             );
         }
+
+        // Disabling todo_mcp_enabled hides aio_todo_* from SessionTodo while keeping broker & wiki tools.
+        let mut settings = svc.agent_settings();
+        settings.todo_mcp_enabled = false;
+        svc.save_agent_settings(settings).unwrap();
+
+        let (status, list_body) = dispatch_mcp_http_payload(
+            &auth_sess,
+            r#"{"jsonrpc":"2.0","id":101,"method":"tools/list","params":{}}"#,
+            &registry,
+            &weak,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let listed: Value = serde_json::from_str(&list_body).unwrap();
+        let names: Vec<&str> = listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(!names.contains(&"aio_todo_add"));
+        assert!(names.contains(&"aio_wiki_save_raw"));
+        assert!(names.contains(&"aio_ssh_exec"));
+        assert!(names.contains(&"aio_db_query"));
+        assert!(names.contains(&"aio_exec_with_secrets"));
+
+        let (status, call_body) = dispatch_mcp_http_payload(
+            &auth_sess,
+            r#"{"jsonrpc":"2.0","id":102,"method":"tools/call","params":{"name":"aio_todo_add","arguments":{"title":"should fail"}}}"#,
+            &registry,
+            &weak,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let v: Value = serde_json::from_str(&call_body).unwrap();
+        assert_eq!(v["result"]["isError"], true);
+
+        // Unauthorized session broker call is rejected cleanly.
+        let (status, broker_body) = dispatch_mcp_http_payload(
+            &auth_sess,
+            r#"{"jsonrpc":"2.0","id":103,"method":"tools/call","params":{"name":"aio_exec_with_secrets","arguments":{"command":"echo hi","env_bindings":{"MY_KEY":"vault:nonexistent"}}}}"#,
+            &registry,
+            &weak,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let v: Value = serde_json::from_str(&broker_body).unwrap();
+        assert_eq!(v["result"]["isError"], true);
     }
 }

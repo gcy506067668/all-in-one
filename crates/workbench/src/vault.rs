@@ -358,12 +358,12 @@ pub fn format_vault_ref_badge(entry: &VaultEntry) -> String {
     }
 }
 
-/// Formats an entry (including resolved secret payload when applicable) for in-memory
-/// delivery to the AI Agent runtime. Never persisted to SQLite chat history.
-pub fn format_vault_entry_for_agent(
-    entry: &VaultEntry,
-    secret: Option<&VaultSecretPayload>,
-) -> String {
+/// Formats a Vault entry into a zero-plaintext Agent wire context block.
+///
+/// For `VaultEntryKind::Secret`, plaintext passwords and extra field values are NEVER placed into
+/// the prompt; instead, opaque `vault_id` / field label references and local MCP broker usage
+/// instructions (`aio_exec_with_secrets`) are provided so secrets stay strictly on the local machine.
+pub fn format_vault_entry_for_agent(entry: &VaultEntry) -> String {
     let mut lines = Vec::new();
     let env_part = entry
         .env
@@ -375,6 +375,9 @@ pub fn format_vault_entry_for_agent(
         entry.title,
         env_part
     ));
+    if entry.kind == VaultEntryKind::Secret {
+        lines.push(format!("vault_id: {}", entry.id));
+    }
     if !entry.target.trim().is_empty() {
         let label = match entry.kind {
             VaultEntryKind::Link => "URL",
@@ -385,15 +388,26 @@ pub fn format_vault_entry_for_agent(
     if !entry.username.trim().is_empty() {
         lines.push(format!("账号: {}", entry.username.trim()));
     }
-    if let Some(sec) = secret {
-        if !sec.primary.is_empty() {
-            lines.push(format!("密码/密钥: {}", sec.primary));
+    if entry.kind == VaultEntryKind::Secret {
+        let mut refs = Vec::new();
+        if entry.has_secret {
+            refs.push(format!("主密文 -> `vault:{}`", entry.id));
         }
-        for field in &sec.extras {
-            if !field.label.trim().is_empty() && !field.value.is_empty() {
-                lines.push(format!("{}: {}", field.label.trim(), field.value));
+        for label in &entry.extra_secret_labels {
+            let trimmed = label.trim();
+            if !trimmed.is_empty() {
+                refs.push(format!("附加字段 {trimmed} -> `vault:{}:{trimmed}`", entry.id));
             }
         }
+        if !refs.is_empty() {
+            lines.push(format!("可用托管密文引用: {}", refs.join("；")));
+        } else {
+            lines.push("托管密文状态: 当前条目未保存密文".to_owned());
+        }
+        lines.push(format!(
+            "安全执行说明: 密文由 AIO 本地托管且不向模型暴露明文；如需在命令或脚本中使用，请调用 MCP 工具 `aio_exec_with_secrets(command=\"...\", env_bindings={{\"SECRET_VAL\": \"vault:{}\"}})` 通过子进程内存环境变量注入。",
+            entry.id
+        ));
     }
     if !entry.content.trim().is_empty() {
         if entry.kind == VaultEntryKind::Command {
@@ -488,20 +502,16 @@ mod tests {
     }
 
     #[test]
-    fn badge_never_contains_secret_and_agent_payload_includes_fields() {
-        let entry = sample_secret("s1", "测试库 MySQL", None);
-        let secret = VaultSecretPayload {
-            primary: "MySuperSecret!123".to_owned(),
-            extras: vec![VaultSecretField {
-                label: "Token".to_owned(),
-                value: "tok_999".to_owned(),
-            }],
-        };
+    fn badge_and_agent_payload_never_leak_plaintext_secrets_and_expose_broker_refs() {
+        let mut entry = sample_secret("s1", "测试库 MySQL", None);
+        entry.extra_secret_labels = vec!["Token".to_owned()];
         let badge = format_vault_ref_badge(&entry);
         assert!(!badge.contains("MySuperSecret"));
-        assert!(!badge.contains("tok_999"));
-        let agent_text = format_vault_entry_for_agent(&entry, Some(&secret));
-        assert!(agent_text.contains("MySuperSecret!123"));
-        assert!(agent_text.contains("Token: tok_999"));
+        let agent_text = format_vault_entry_for_agent(&entry);
+        assert!(agent_text.contains("vault_id: s1"));
+        assert!(agent_text.contains("vault:s1"));
+        assert!(agent_text.contains("vault:s1:Token"));
+        assert!(agent_text.contains("aio_exec_with_secrets"));
+        assert!(!agent_text.contains("密码/密钥:"));
     }
 }

@@ -5,7 +5,8 @@ pub mod stdio_rpc;
 pub mod types;
 pub use types::*;
 
-use aio_platform::{EnvOverlay, ExecutionEnv};
+pub use aio_platform::EnvOverlay;
+use aio_platform::ExecutionEnv;
 pub use async_trait::async_trait;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -85,13 +86,47 @@ impl AgentReport {
     }
 }
 
-/// Per-session HTTP MCP server descriptor injected exclusively into privileged internal sessions
-/// (such as AIO's global Bot) without touching any user-global or project MCP config files.
+/// Transport payload for a per-session injected MCP server (built-in AIO tools or project-scoped
+/// user MCP servers injected dynamically at session start).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpServerInjectionTransport {
+    Http {
+        url: String,
+        headers: Vec<(String, String)>,
+    },
+    Stdio {
+        command: String,
+        args: Vec<String>,
+        env: Vec<(String, String)>,
+    },
+}
+
+/// Per-session MCP server descriptor injected into Agent CLI connections (`agy --acp`
+/// `session/new` & `session/load` `mcpServers`, or `codex -c mcp_servers.*`) without mutating
+/// global CLI config files.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpServerInjection {
     pub name: String,
-    pub url: String,
-    pub bearer_token: String,
+    pub transport: McpServerInjectionTransport,
+}
+
+impl McpServerInjection {
+    pub fn bearer_http(
+        name: impl Into<String>,
+        url: impl Into<String>,
+        bearer_token: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            transport: McpServerInjectionTransport::Http {
+                url: url.into(),
+                headers: vec![(
+                    "Authorization".to_owned(),
+                    format!("Bearer {}", bearer_token.into()),
+                )],
+            },
+        }
+    }
 }
 
 pub struct Target<'a> {

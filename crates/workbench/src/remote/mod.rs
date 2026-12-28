@@ -37,6 +37,7 @@ pub use ilink::{
     DEFAULT_ILINK_BASE_URL, IlinkClient, IlinkError, QrCodeTicket, QrMatrix, QrPollStatus,
     WeixinBindingCredentials, encode_qr_matrix,
 };
+pub use mcp_server::AuthorizedCredentialRef;
 pub use orchestrator::{
     InspectDetailLevel, WECHAT_DIRECT_REPLY_THRESHOLD, build_l0_workspace_index, compact_excerpt,
     extract_session_content_for_bot,

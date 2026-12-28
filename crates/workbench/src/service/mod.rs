@@ -1439,14 +1439,18 @@ impl WorkbenchService {
         let project = self.get_project(&record.project_id).context("项目不存在")?;
         let kind = record.agent_kind;
         let binary = self.binary(kind, &project.env).await?;
-        let injected_mcp = if record.project_id == crate::remote::BOT_PROJECT_ID {
+        let mut injected_mcp = if record.project_id == crate::remote::BOT_PROJECT_ID {
             vec![
                 self.remote
                     .mcp_hub
                     .injection_for_env(&project.env, self)
                     .await?,
             ]
-        } else if self.agent_settings().todo_mcp_enabled {
+        } else {
+            // Always mount the per-session local MCP server so zero-plaintext credential broker
+            // tools (`aio_ssh_exec`, `aio_db_query`, `aio_exec_with_secrets`) and `aio_wiki_save_raw`
+            // are available on every coding/wiki session; `aio_todo_*` tools remain gated by
+            // `AgentSettings::todo_mcp_enabled` inside the MCP server.
             match self
                 .remote
                 .mcp_hub
@@ -1458,14 +1462,28 @@ impl WorkbenchService {
                     tracing::warn!(
                         session_id = %record.id,
                         %err,
-                        "failed to mount session todo MCP; continuing without todo tools"
+                        "failed to mount session local MCP; continuing without built-in tools"
                     );
                     Vec::new()
                 }
             }
-        } else {
-            Vec::new()
         };
+        if !crate::remote::is_internal_project_id(&record.project_id) {
+            let mut candidate_roots = Vec::with_capacity(2);
+            if !record.cwd.trim().is_empty() && record.cwd != project.root_path {
+                candidate_roots.push(record.cwd.as_str());
+            }
+            candidate_roots.push(project.root_path.as_str());
+            for root in candidate_roots {
+                let project_mcps =
+                    crate::extensions::load_project_mcp_injections(&project.env, root, kind).await;
+                for srv in project_mcps {
+                    if !injected_mcp.iter().any(|existing| existing.name == srv.name) {
+                        injected_mcp.push(srv);
+                    }
+                }
+            }
+        }
         let target = self
             .agent_target(kind, &project.env, &binary, &record.cwd)
             .with_mcp_servers(&injected_mcp);
@@ -2324,6 +2342,29 @@ impl WorkbenchService {
         .unwrap_or(false)
     }
 
+    /// Explicitly authorizes the given credential references (`@主机` / `@数据库` / `@密钥库`)
+    /// for use by zero-plaintext local MCP broker tools inside `session_id`.
+    pub fn authorize_session_credentials(
+        &self,
+        session_id: &str,
+        creds: &[crate::remote::AuthorizedCredentialRef],
+    ) {
+        if creds.is_empty() {
+            return;
+        }
+        self.remote
+            .mcp_hub
+            .authorize_session_credentials(session_id, creds);
+        if self
+            .session_record(session_id)
+            .is_some_and(|r| r.project_id == crate::remote::BOT_PROJECT_ID)
+        {
+            self.remote
+                .mcp_hub
+                .authorize_session_credentials(crate::remote::BOT_PROJECT_ID, creds);
+        }
+    }
+
     fn disconnect_session_inner(&self, session_id: &str) -> Option<LiveSession> {
         self.remote.mcp_hub.revoke_session(session_id);
         self.in_flight_turns.lock().unwrap().remove(session_id);
@@ -2343,6 +2384,54 @@ impl WorkbenchService {
         });
         self.persist_session(session_id);
         live
+    }
+
+    /// Disconnects idle live sessions matching `(env, scope)` after MCP/Skill config changes so
+    /// their next prompt automatically reconnects with the updated MCP servers. Active running
+    /// sessions are left untouched; returns `(disconnected_idle_count, active_running_count)`.
+    pub fn disconnect_idle_sessions_for_extension_scope(
+        &self,
+        env: &ExecutionEnv,
+        scope: &crate::extensions::ExtensionScope,
+    ) -> (usize, usize) {
+        let live_ids: Vec<String> = self
+            .live
+            .read()
+            .expect("live lock")
+            .keys()
+            .cloned()
+            .collect();
+        let mut to_disconnect = Vec::new();
+        let mut active_running = 0usize;
+        for sid in live_ids {
+            let Some(snap) = self.session_snapshot(&sid) else {
+                continue;
+            };
+            let matches_scope = match scope {
+                crate::extensions::ExtensionScope::Global => self
+                    .get_project(&snap.record.project_id)
+                    .is_some_and(|p| p.env == *env),
+                crate::extensions::ExtensionScope::Project { project_id, .. } => {
+                    snap.record.project_id == *project_id
+                }
+            };
+            if !matches_scope {
+                continue;
+            }
+            if matches!(
+                snap.record.status,
+                SessionStatus::Running | SessionStatus::Connecting | SessionStatus::WaitingPermission
+            ) {
+                active_running += 1;
+            } else {
+                to_disconnect.push(sid);
+            }
+        }
+        let disconnected = to_disconnect.len();
+        for sid in to_disconnect {
+            let _ = self.disconnect_session(&sid);
+        }
+        (disconnected, active_running)
     }
 
     pub fn disconnect_session(&self, session_id: &str) -> Result<()> {
@@ -2438,6 +2527,7 @@ impl WorkbenchService {
         // Always disconnect AND await child CLI shutdown first so Windows file locks on native
         // stores and git worktrees are released before deletion runs.
         self.disconnect_session_and_wait(session_id).await;
+        self.remote.mcp_hub.clear_session_credentials(session_id);
 
         let mut report = RemoveSessionReport::default();
         if delete_native

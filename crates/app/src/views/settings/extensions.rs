@@ -954,6 +954,9 @@ impl AioApp {
         env: &ExecutionEnv,
         scope: &ExtensionScope,
     ) {
+        let _ = self
+            .service
+            .disconnect_idle_sessions_for_extension_scope(env, scope);
         let scope_project = match scope {
             ExtensionScope::Global => self.current_scope().1,
             ExtensionScope::Project { project_id, .. } => Some(project_id.clone()),

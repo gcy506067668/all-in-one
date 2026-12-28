@@ -2,9 +2,10 @@ use std::collections::HashSet;
 
 use aio_agent::{ConfigKey, RpcId, SlashCommandInfo};
 use aio_workbench::{
-    PromptDelivery, PromptDispatchOutcome, TodoItem, TodoPatch, TodoStatus, WikiAiTaskKind,
-    build_wiki_ai_prompt, format_vault_entry_for_agent, format_vault_ref_badge,
-    is_internal_project_id, list_workspace_files,
+    AuthorizedCredentialRef, PromptDelivery, PromptDispatchOutcome, TodoItem, TodoPatch,
+    TodoStatus, VaultEntryKind, WikiAiTaskKind, build_wiki_ai_prompt,
+    format_vault_entry_for_agent, format_vault_ref_badge, is_internal_project_id,
+    list_workspace_files,
 };
 use gpui::{Context, Window};
 
@@ -159,9 +160,12 @@ impl AioApp {
         let mut wire_blocks = Vec::with_capacity(vault_refs.len() + context_refs.len() + 1);
         let mut referenced_session_ids = Vec::new();
         let mut attached_todos: Vec<TodoItem> = Vec::new();
+        let mut authorized_creds: Vec<AuthorizedCredentialRef> = Vec::new();
         for entry in &vault_refs {
-            let secret = self.service.load_vault_secret(&entry.id).ok().flatten();
-            wire_blocks.push(format_vault_entry_for_agent(entry, secret.as_ref()));
+            if entry.kind == VaultEntryKind::Secret {
+                authorized_creds.push(AuthorizedCredentialRef::Vault(entry.id.clone()));
+            }
+            wire_blocks.push(format_vault_entry_for_agent(entry));
             vault_badges.push(format_vault_ref_badge(entry));
             self.service.record_vault_use(&entry.id);
         }
@@ -183,27 +187,18 @@ impl AioApp {
                         }
                     }
                     PendingContextRef::Host(host) => {
-                        let secret = aio_platform::ssh::read_secret(host).ok().flatten();
-                        wire_blocks.push(format_host_for_agent(
-                            host,
-                            secret.as_ref().map(|s| s.as_str()),
-                        ));
+                        authorized_creds.push(AuthorizedCredentialRef::Host(host.id));
+                        wire_blocks.push(format_host_for_agent(host));
                     }
                     PendingContextRef::Database(db) => {
-                        let password = self.sql.read(cx).load_source_password(&db.id);
+                        authorized_creds.push(AuthorizedCredentialRef::Database(db.id.clone()));
                         let linked_host = db
                             .ssh_host_id
                             .and_then(|hid| all_hosts.iter().find(|h| h.id == hid));
-                        let linked_secret = linked_host
-                            .and_then(|h| aio_platform::ssh::read_secret(h).ok().flatten());
-                        let linked = linked_host.map(|h| {
-                            (h, linked_secret.as_ref().map(|s| s.as_str()))
-                        });
-                        wire_blocks.push(format_database_for_agent(
-                            db,
-                            password.as_deref(),
-                            linked,
-                        ));
+                        if let Some(h) = linked_host {
+                            authorized_creds.push(AuthorizedCredentialRef::Host(h.id));
+                        }
+                        wire_blocks.push(format_database_for_agent(db, linked_host));
                     }
                     PendingContextRef::Terminal(payload) => {
                         wire_blocks.push(
@@ -212,6 +207,10 @@ impl AioApp {
                     }
                 }
             }
+        }
+        if !authorized_creds.is_empty() {
+            self.service
+                .authorize_session_credentials(&sid, &authorized_creds);
         }
         if !attached_todos.is_empty() {
             let has_user_text = !display_text.trim().is_empty();

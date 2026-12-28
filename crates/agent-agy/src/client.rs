@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 
-use aio_agent::McpServerInjection;
+use aio_agent::{McpServerInjection, McpServerInjectionTransport};
 use aio_agent::stdio_rpc::StdioProcess;
 use aio_platform::ExecutionEnv;
 use anyhow::{Context, Result, anyhow, bail};
@@ -262,22 +262,7 @@ impl AgyAcpClient {
     }
 
     fn mcp_servers_payload(&self) -> Vec<Value> {
-        self.mcp_servers
-            .iter()
-            .map(|srv| {
-                json!({
-                    "type": "http",
-                    "name": srv.name,
-                    "url": srv.url,
-                    "headers": [
-                        {
-                            "name": "Authorization",
-                            "value": format!("Bearer {}", srv.bearer_token),
-                        }
-                    ]
-                })
-            })
-            .collect()
+        serialize_mcp_servers_payload(&self.mcp_servers)
     }
 
     pub async fn new_session(&self, cwd: &str) -> Result<SessionStartResult> {
@@ -627,5 +612,70 @@ fn send_rpc_error(stdin_tx: &mpsc::UnboundedSender<String>, id: RpcId, code: i64
     };
     if let Ok(line) = serde_json::to_string(&resp) {
         let _ = stdin_tx.send(line);
+    }
+}
+
+fn serialize_mcp_servers_payload(servers: &[McpServerInjection]) -> Vec<Value> {
+    servers
+        .iter()
+        .map(|srv| match &srv.transport {
+            McpServerInjectionTransport::Http { url, headers } => {
+                let header_items: Vec<Value> = headers
+                    .iter()
+                    .map(|(k, v)| json!({ "name": k, "value": v }))
+                    .collect();
+                json!({
+                    "type": "http",
+                    "name": srv.name,
+                    "url": url,
+                    "headers": header_items,
+                })
+            }
+            McpServerInjectionTransport::Stdio { command, args, env } => {
+                let env_items: Vec<Value> = env
+                    .iter()
+                    .map(|(k, v)| json!({ "name": k, "value": v }))
+                    .collect();
+                json!({
+                    "name": srv.name,
+                    "command": command,
+                    "args": args,
+                    "env": env_items,
+                })
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serializes_http_and_stdio_mcp_injections_for_acp() {
+        let servers = vec![
+            McpServerInjection::bearer_http("aio_todo", "http://127.0.0.1:9999/mcp", "tok-1"),
+            McpServerInjection {
+                name: "my-stdio".into(),
+                transport: McpServerInjectionTransport::Stdio {
+                    command: "npx".into(),
+                    args: vec!["-y".into(), "@scope/mcp".into()],
+                    env: vec![("API_KEY".into(), "secret-k".into())],
+                },
+            },
+        ];
+        let payload = serialize_mcp_servers_payload(&servers);
+        assert_eq!(payload.len(), 2);
+        assert_eq!(payload[0]["type"], "http");
+        assert_eq!(payload[0]["name"], "aio_todo");
+        assert_eq!(payload[0]["headers"][0]["name"], "Authorization");
+        assert_eq!(payload[0]["headers"][0]["value"], "Bearer tok-1");
+
+        assert_eq!(payload[1]["name"], "my-stdio");
+        assert_eq!(payload[1]["command"], "npx");
+        assert_eq!(payload[1]["args"], json!(["-y", "@scope/mcp"]));
+        assert_eq!(payload[1]["env"][0]["name"], "API_KEY");
+        assert_eq!(payload[1]["env"][0]["value"], "secret-k");
+        assert!(payload[1].get("type").is_none());
     }
 }

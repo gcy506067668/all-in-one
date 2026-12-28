@@ -6,10 +6,11 @@ use aio_platform::ssh::Host;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-use super::McpTokenScope;
+use super::broker::{broker_tool_definitions, execute_broker_tool, is_broker_tool};
 use super::policy::{
     is_production_label, is_vault_entry_prod, resolve_non_prod_secret, shared_db_kernel,
 };
+use super::{McpTokenRegistry, McpTokenScope};
 use crate::models::SessionStatus;
 use crate::remote::orchestrator::{InspectDetailLevel, extract_session_content_for_bot};
 use crate::service::{SwitchAgentOutcome, WorkbenchService};
@@ -117,15 +118,20 @@ fn wiki_capture_tool_definition() -> Value {
     })
 }
 
-pub(crate) fn tool_definitions(scope: &McpTokenScope) -> Value {
+pub(crate) fn tool_definitions(scope: &McpTokenScope, todo_mcp_enabled: bool) -> Value {
     if matches!(scope, McpTokenScope::SessionTodo { .. }) {
-        let mut tools = todo_tool_definitions();
+        let mut tools = Vec::new();
+        if todo_mcp_enabled {
+            tools.extend(todo_tool_definitions());
+        }
         tools.push(wiki_capture_tool_definition());
+        tools.extend(broker_tool_definitions());
         return Value::Array(tools);
     }
     let mut tools = bot_tool_definitions();
     tools.extend(todo_tool_definitions());
     tools.push(wiki_capture_tool_definition());
+    tools.extend(broker_tool_definitions());
     Value::Array(tools)
 }
 
@@ -310,11 +316,17 @@ fn bot_tool_definitions() -> Vec<Value> {
 
 pub(super) async fn execute_mcp_tool(
     service: &Arc<WorkbenchService>,
+    registry: &McpTokenRegistry,
     scope: &McpTokenScope,
     tool_name: &str,
     args: &Value,
 ) -> Result<String> {
     if matches!(tool_name, "aio_todo_add" | "aio_todo_list" | "aio_todo_update") {
+        if matches!(scope, McpTokenScope::SessionTodo { .. })
+            && !service.agent_settings().todo_mcp_enabled
+        {
+            bail!("当前已在设置中关闭需求池 MCP 工具（aio_todo_*）");
+        }
         let svc = Arc::clone(service);
         let scope = scope.clone();
         let name = tool_name.to_owned();
@@ -334,8 +346,11 @@ pub(super) async fn execute_mcp_tool(
             .await
             .context("执行知识库保存 MCP 工具任务失败")?;
     }
+    if is_broker_tool(tool_name) {
+        return execute_broker_tool(service, registry, scope, tool_name, args).await;
+    }
     if matches!(scope, McpTokenScope::SessionTodo { .. }) {
-        bail!("当前会话 MCP 仅开放需求池（aio_todo_*）与知识归档（aio_wiki_save_raw）工具，无权调用：{tool_name}");
+        bail!("当前会话 MCP 仅开放需求池、知识归档与凭据托管工具，无权调用：{tool_name}");
     }
     if let Some(res) = try_execute_workspace_tool(service, tool_name, args).await {
         return res;

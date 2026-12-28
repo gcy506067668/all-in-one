@@ -6,7 +6,7 @@ use std::sync::{
 use std::time::Duration;
 
 use aio_agent::stdio_rpc::StdioProcess;
-use aio_agent::{AgentEvent, Target};
+use aio_agent::{AgentEvent, EnvOverlay, McpServerInjection, McpServerInjectionTransport, Target};
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
@@ -29,24 +29,7 @@ impl Rpc {
     ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<AgentEvent>)> {
         let mut owned_args: Vec<String> = Vec::new();
         let mut overlay = target.env_overlay.clone();
-        for (idx, srv) in target.mcp_servers.iter().enumerate() {
-            let safe_name: String = srv
-                .name
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
-                .collect();
-            let env_var = format!("AIO_MCP_TOKEN_{idx}");
-            owned_args.push("-c".to_owned());
-            owned_args.push(format!(
-                "mcp_servers.{safe_name}.url={}",
-                serde_json::to_string(&srv.url).unwrap_or_else(|_| format!("\"{}\"", srv.url))
-            ));
-            owned_args.push("-c".to_owned());
-            owned_args.push(format!(
-                "mcp_servers.{safe_name}.bearer_token_env_var=\"{env_var}\""
-            ));
-            overlay.set.push((env_var, srv.bearer_token.clone()));
-        }
+        append_codex_mcp_args(target.mcp_servers, &mut owned_args, &mut overlay);
         owned_args.push("app-server".to_owned());
         owned_args.push("--stdio".to_owned());
 
@@ -177,5 +160,131 @@ impl Rpc {
 
     pub async fn shutdown(&self) {
         self.process.shutdown().await;
+    }
+}
+
+fn append_codex_mcp_args(
+    servers: &[McpServerInjection],
+    owned_args: &mut Vec<String>,
+    overlay: &mut EnvOverlay,
+) {
+    for (idx, srv) in servers.iter().enumerate() {
+        let safe_name: String = srv
+            .name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        if safe_name.is_empty() {
+            continue;
+        }
+        match &srv.transport {
+            McpServerInjectionTransport::Http { url, headers } => {
+                owned_args.push("-c".to_owned());
+                owned_args.push(format!(
+                    "mcp_servers.{safe_name}.url={}",
+                    serde_json::to_string(url).unwrap_or_else(|_| format!("\"{url}\""))
+                ));
+                for (hidx, (k, v)) in headers.iter().enumerate() {
+                    if k.eq_ignore_ascii_case("authorization")
+                        && let Some(token) = v
+                            .strip_prefix("Bearer ")
+                            .or_else(|| v.strip_prefix("bearer "))
+                    {
+                        let env_var = format!("AIO_MCP_TOKEN_{idx}");
+                        owned_args.push("-c".to_owned());
+                        owned_args.push(format!(
+                            "mcp_servers.{safe_name}.bearer_token_env_var=\"{env_var}\""
+                        ));
+                        overlay.set.push((env_var, token.to_owned()));
+                    } else {
+                        let env_var = format!("AIO_MCP_HDR_{idx}_{hidx}");
+                        let key_lit =
+                            serde_json::to_string(k).unwrap_or_else(|_| format!("\"{k}\""));
+                        owned_args.push("-c".to_owned());
+                        owned_args.push(format!(
+                            "mcp_servers.{safe_name}.env_http_headers.{key_lit}=\"{env_var}\""
+                        ));
+                        overlay.set.push((env_var, v.clone()));
+                    }
+                }
+            }
+            McpServerInjectionTransport::Stdio { command, args, env } => {
+                owned_args.push("-c".to_owned());
+                owned_args.push(format!(
+                    "mcp_servers.{safe_name}.command={}",
+                    serde_json::to_string(command).unwrap_or_else(|_| format!("\"{command}\""))
+                ));
+                if !args.is_empty() {
+                    owned_args.push("-c".to_owned());
+                    owned_args.push(format!(
+                        "mcp_servers.{safe_name}.args={}",
+                        serde_json::to_string(args).unwrap_or_else(|_| "[]".to_owned())
+                    ));
+                }
+                if !env.is_empty() {
+                    let env_keys: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
+                    owned_args.push("-c".to_owned());
+                    owned_args.push(format!(
+                        "mcp_servers.{safe_name}.env_vars={}",
+                        serde_json::to_string(&env_keys).unwrap_or_else(|_| "[]".to_owned())
+                    ));
+                    for (k, v) in env {
+                        overlay.set.push((k.clone(), v.clone()));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codex_mcp_injection_keeps_secrets_out_of_cli_args() {
+        let servers = vec![
+            McpServerInjection {
+                name: "workhub-http".into(),
+                transport: McpServerInjectionTransport::Http {
+                    url: "https://mcp.example.com/sse".into(),
+                    headers: vec![
+                        ("Authorization".into(), "Bearer super-bearer-secret".into()),
+                        ("X-Api-Key".into(), "custom-header-secret".into()),
+                    ],
+                },
+            },
+            McpServerInjection {
+                name: "local-stdio".into(),
+                transport: McpServerInjectionTransport::Stdio {
+                    command: "uvx".into(),
+                    args: vec!["mcp-tool".into()],
+                    env: vec![("TOOL_TOKEN".into(), "stdio-env-secret".into())],
+                },
+            },
+        ];
+        let mut args = Vec::new();
+        let mut overlay = EnvOverlay::default();
+        append_codex_mcp_args(&servers, &mut args, &mut overlay);
+
+        let joined_args = args.join(" ");
+        assert!(!joined_args.contains("super-bearer-secret"));
+        assert!(!joined_args.contains("custom-header-secret"));
+        assert!(!joined_args.contains("stdio-env-secret"));
+
+        assert!(joined_args.contains("mcp_servers.workhub-http.bearer_token_env_var=\"AIO_MCP_TOKEN_0\""));
+        assert!(joined_args.contains("mcp_servers.workhub-http.env_http_headers.\"X-Api-Key\"=\"AIO_MCP_HDR_0_1\""));
+        assert!(joined_args.contains("mcp_servers.local-stdio.command=\"uvx\""));
+        assert!(joined_args.contains("mcp_servers.local-stdio.env_vars=[\"TOOL_TOKEN\"]"));
+
+        assert!(overlay.set.iter().any(|(k, v)| k == "AIO_MCP_TOKEN_0" && v == "super-bearer-secret"));
+        assert!(overlay.set.iter().any(|(k, v)| k == "AIO_MCP_HDR_0_1" && v == "custom-header-secret"));
+        assert!(overlay.set.iter().any(|(k, v)| k == "TOOL_TOKEN" && v == "stdio-env-secret"));
     }
 }
