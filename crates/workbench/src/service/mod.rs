@@ -42,9 +42,8 @@ pub(super) fn resolve_wiki_root(raw: Option<&str>) -> PathBuf {
 }
 
 fn cmp_project_order(a: &ProjectRecord, b: &ProjectRecord) -> std::cmp::Ordering {
-    b.pinned
-        .cmp(&a.pinned)
-        .then_with(|| a.sort_order.cmp(&b.sort_order))
+    a.sort_order
+        .cmp(&b.sort_order)
         .then_with(|| b.updated_at.cmp(&a.updated_at))
         .then_with(|| a.id.cmp(&b.id))
 }
@@ -779,7 +778,7 @@ impl WorkbenchService {
             let guard = self.projects.read().expect("projects lock");
             guard
                 .iter()
-                .filter(|p| !p.pinned && !crate::remote::is_internal_project_id(&p.id))
+                .filter(|p| !crate::remote::is_internal_project_id(&p.id))
                 .map(|p| p.sort_order)
                 .min()
                 .map(|min_order| min_order.saturating_sub(1))
@@ -790,7 +789,6 @@ impl WorkbenchService {
             name,
             root_path,
             env,
-            pinned: false,
             sort_order: next_sort_order,
             created_at: now.clone(),
             updated_at: now,
@@ -825,24 +823,8 @@ impl WorkbenchService {
         Ok(updated)
     }
 
-    pub fn set_project_pinned(&self, project_id: &str, pinned: bool) -> Result<ProjectRecord> {
-        let updated = {
-            let mut guard = self.projects.write().expect("projects lock");
-            let proj = guard
-                .iter_mut()
-                .find(|p| p.id == project_id)
-                .ok_or_else(|| anyhow!("项目不存在"))?;
-            proj.pinned = pinned;
-            proj.clone()
-        };
-        self.repo.upsert_project(&updated)?;
-        let _ = self.events_tx.send(WorkbenchEvent::ProjectsChanged);
-        Ok(updated)
-    }
-
-    /// Moves `from_project_id` to `target_project_id`'s position within the same pin group
-    /// (`pinned` or unpinned) and persists contiguous `sort_order` values to SQLite.
-    /// Returns `Ok(true)` when the order changed, or `Ok(false)` for no-ops and cross-group drops.
+    /// Moves `from_project_id` to `target_project_id`'s position and persists contiguous
+    /// `sort_order` values to SQLite. Returns `Ok(true)` when the order actually changed.
     pub fn reorder_project(&self, from_project_id: &str, target_project_id: &str) -> Result<bool> {
         if from_project_id == target_project_id
             || crate::remote::is_internal_project_id(from_project_id)
@@ -858,7 +840,7 @@ impl WorkbenchService {
         let Some(target_idx) = ordered.iter().position(|p| p.id == target_project_id) else {
             return Ok(false);
         };
-        if from_idx == target_idx || ordered[from_idx].pinned != ordered[target_idx].pinned {
+        if from_idx == target_idx {
             return Ok(false);
         }
 
@@ -888,7 +870,7 @@ impl WorkbenchService {
         Ok(true)
     }
 
-    /// Moves `project_id` one slot up or down within its pin group (`pinned` or unpinned).
+    /// Moves `project_id` one slot up or down in the project list.
     pub fn move_project(&self, project_id: &str, move_up: bool) -> Result<bool> {
         if crate::remote::is_internal_project_id(project_id) {
             return Ok(false);
@@ -905,10 +887,19 @@ impl WorkbenchService {
         let Some(neighbor_idx) = neighbor_idx else {
             return Ok(false);
         };
-        if ordered[neighbor_idx].pinned != ordered[idx].pinned {
+        self.reorder_project(project_id, &ordered[neighbor_idx].id)
+    }
+
+    /// Moves `project_id` directly to the top of the project list.
+    pub fn move_project_to_top(&self, project_id: &str) -> Result<bool> {
+        if crate::remote::is_internal_project_id(project_id) {
             return Ok(false);
         }
-        self.reorder_project(project_id, &ordered[neighbor_idx].id)
+        let ordered = self.list_projects();
+        let Some(first) = ordered.first() else {
+            return Ok(false);
+        };
+        self.reorder_project(project_id, &first.id)
     }
 
     pub fn delete_project(&self, project_id: &str) -> Result<()> {
@@ -1498,7 +1489,6 @@ impl WorkbenchService {
                     name: name.to_owned(),
                     root_path,
                     env,
-                    pinned: false,
                     sort_order: 0,
                     created_at: now.clone(),
                     updated_at: now,
@@ -4464,44 +4454,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pins_and_unpins_projects_with_persistence_and_ordering() {
-        let db = Database::open_in_memory().expect("db");
-        let svc = WorkbenchService::new(db.clone(), tokio::runtime::Handle::current(), registry())
-            .expect("svc");
-        let p1 = svc
-            .add_project("alpha".into(), "/tmp/alpha".into(), ExecutionEnv::Local)
-            .expect("p1");
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        let p2 = svc
-            .add_project("beta".into(), "/tmp/beta".into(), ExecutionEnv::Local)
-            .expect("p2");
-
-        let initial = svc.list_projects();
-        assert_eq!(initial[0].id, p2.id);
-        assert_eq!(initial[1].id, p1.id);
-
-        let pinned = svc.set_project_pinned(&p1.id, true).expect("pin p1");
-        assert!(pinned.pinned);
-        let ordered = svc.list_projects();
-        assert_eq!(ordered[0].id, p1.id);
-        assert!(ordered[0].pinned);
-
-        // Reloading from SQLite preserves pinned flag and ordering.
-        let reloaded =
-            WorkbenchService::new(db, tokio::runtime::Handle::current(), registry()).expect("reload");
-        let persisted = reloaded.list_projects();
-        assert_eq!(persisted[0].id, p1.id);
-        assert!(persisted[0].pinned);
-
-        // Unpinning returns p1 below newer p2; nonexistent project ID errors cleanly.
-        let unpinned = reloaded.set_project_pinned(&p1.id, false).expect("unpin p1");
-        assert!(!unpinned.pinned);
-        assert_eq!(reloaded.list_projects()[0].id, p2.id);
-        assert!(reloaded.set_project_pinned("missing-id", true).is_err());
-    }
-
-    #[tokio::test]
-    async fn reorders_and_moves_projects_with_persistence_and_pin_group_isolation() {
+    async fn reorders_and_moves_projects_freely_with_persistence() {
         let db = Database::open_in_memory().expect("db");
         let svc = WorkbenchService::new(db.clone(), tokio::runtime::Handle::current(), registry())
             .expect("svc");
@@ -4543,7 +4496,7 @@ mod tests {
             vec![p3.id.clone(), p2.id.clone(), p1.id.clone()]
         );
 
-        // Move up/down within unpinned group and check group boundaries.
+        // Move up/down and move-to-top respect list boundaries.
         assert!(!reloaded.move_project(&p3.id, true).expect("already top"));
         assert!(!reloaded.move_project(&p1.id, false).expect("already bottom"));
         assert!(reloaded.move_project(&p2.id, true).expect("move p2 up"));
@@ -4551,33 +4504,19 @@ mod tests {
             ids(&reloaded),
             vec![p2.id.clone(), p3.id.clone(), p1.id.clone()]
         );
-
-        // Pin p3 and p1 -> pinned group [p3, p1], unpinned [p2].
-        reloaded.set_project_pinned(&p3.id, true).expect("pin p3");
-        reloaded.set_project_pinned(&p1.id, true).expect("pin p1");
+        assert!(reloaded.move_project_to_top(&p1.id).expect("move p1 top"));
         assert_eq!(
             ids(&reloaded),
-            vec![p3.id.clone(), p1.id.clone(), p2.id.clone()]
+            vec![p1.id.clone(), p2.id.clone(), p3.id.clone()]
         );
+        assert!(!reloaded.move_project_to_top(&p1.id).expect("already top"));
 
-        // Cross-group drag and cross-group move are strict no-ops.
-        assert!(!reloaded.reorder_project(&p2.id, &p3.id).expect("cross up"));
-        assert!(!reloaded.reorder_project(&p1.id, &p2.id).expect("cross down"));
-        assert!(!reloaded.move_project(&p1.id, false).expect("pinned bottom"));
-        assert!(!reloaded.move_project(&p2.id, true).expect("unpinned top"));
-
-        // Reordering within pinned group persists cleanly across reload.
-        assert!(reloaded.reorder_project(&p1.id, &p3.id).expect("reorder pinned"));
-        assert_eq!(
-            ids(&reloaded),
-            vec![p1.id.clone(), p3.id.clone(), p2.id.clone()]
-        );
         let reloaded_again =
             WorkbenchService::new(db, tokio::runtime::Handle::current(), registry())
                 .expect("reload2");
         assert_eq!(
             ids(&reloaded_again),
-            vec![p1.id.clone(), p3.id.clone(), p2.id.clone()]
+            vec![p1.id.clone(), p2.id.clone(), p3.id.clone()]
         );
 
         // Same-id, missing-id, and internal project IDs are safe no-ops.
