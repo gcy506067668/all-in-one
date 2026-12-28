@@ -21,11 +21,12 @@ use crate::views::commands::CommandDialog;
 
 impl AioApp {
     pub fn submit_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.submit_prompt_for(TimelineSlot::Main, PromptDelivery::QueueIfBusy, window, cx);
+        self.submit_prompt_for(TimelineSlot::Main, self.busy_submit_delivery, window, cx);
     }
 
-    /// `Alt+M` live steer / interject: injects the current draft (or next queued prompt when the
-    /// composer is empty) directly into the running turn without waiting for completion.
+    /// `Alt+M` alternate busy-turn submit: executes the opposite delivery mode of `Enter`
+    /// (`SteerImmediate` when default is Queue, or `QueueIfBusy` when default is Steer),
+    /// and steers the next queued prompt immediately when the composer draft is empty.
     pub(crate) fn submit_steer_prompt_for(
         &mut self,
         slot: TimelineSlot,
@@ -48,7 +49,8 @@ impl AioApp {
             }
             return;
         }
-        self.submit_prompt_for(slot, PromptDelivery::SteerImmediate, window, cx);
+        let delivery = self.busy_submit_delivery.opposite();
+        self.submit_prompt_for(slot, delivery, window, cx);
     }
 
     pub(crate) fn submit_prompt_for(
@@ -343,7 +345,12 @@ impl AioApp {
                 self.show_toast("已立即插话到当前执行轮次", cx);
             }
             PromptDispatchOutcome::Queued => {
-                self.show_toast("已加入待发送队列（Alt+M 可立即插话）", cx);
+                let msg = if self.busy_submit_delivery == PromptDelivery::QueueIfBusy {
+                    "已加入待发送队列（Alt+M 可立即插话）"
+                } else {
+                    "已加入待发送队列"
+                };
+                self.show_toast(msg, cx);
             }
             PromptDispatchOutcome::PrioritizedInQueue => {
                 self.show_toast("当前 Agent 暂不支持运行中直接插话，已置顶待发送队列", cx);

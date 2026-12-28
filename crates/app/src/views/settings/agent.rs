@@ -1003,6 +1003,21 @@ impl AioApp {
                 cx.notify();
             }));
 
+        let busy_delivery = self.busy_submit_delivery;
+        let busy_delivery_switcher = crate::ui::segmented_track().children(
+            aio_workbench::PromptDelivery::ALL.into_iter().map(|mode| {
+                let selected = mode == busy_delivery;
+                crate::ui::segmented_item(
+                    SharedString::from(format!("settings-busy-delivery-{mode:?}")),
+                    selected,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_busy_submit_delivery(mode, cx);
+                }))
+                .child(mode.short_label_zh())
+            }),
+        );
+
         surface_card()
             .child(setting_row("跨 Agent 上下文交接", None, switcher))
             .when(current == HandoffMode::Auto, |card| {
@@ -1012,6 +1027,18 @@ impl AioApp {
                     threshold_stepper,
                 ))
             })
+            .child(row_divider())
+            .child(setting_row(
+                "运行中按 Enter 默认行为",
+                Some(
+                    div()
+                        .text_size(text_micro())
+                        .text_color(c(TEXT_MUTED))
+                        .child("智能体生成期间按 Enter 的默认发送方式（Alt+M 执行另一项，也可在发送按钮下拉菜单快速切换）")
+                        .into_any_element(),
+                ),
+                busy_delivery_switcher,
+            ))
             .child(row_divider())
             .child(setting_row(
                 "对话默认挂载需求池 MCP（todo_*）",

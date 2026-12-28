@@ -157,6 +157,43 @@ pub struct UiPrefs {
     pub selected_session_id: Option<String>,
     #[serde(default)]
     pub onboarding_completed: bool,
+    #[serde(default)]
+    pub busy_submit_delivery: PromptDelivery,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptDelivery {
+    /// Send immediately when idle, queue behind an active turn (default to avoid accidental interrupts).
+    #[default]
+    QueueIfBusy,
+    /// Inject directly into a running turn when supported (`Alt+M` when Queue is default, or `Enter` when selected).
+    SteerImmediate,
+}
+
+impl PromptDelivery {
+    pub const ALL: [Self; 2] = [Self::QueueIfBusy, Self::SteerImmediate];
+
+    pub const fn opposite(self) -> Self {
+        match self {
+            Self::QueueIfBusy => Self::SteerImmediate,
+            Self::SteerImmediate => Self::QueueIfBusy,
+        }
+    }
+
+    pub const fn short_label_zh(self) -> &'static str {
+        match self {
+            Self::QueueIfBusy => "排队",
+            Self::SteerImmediate => "立即插话",
+        }
+    }
+
+    pub const fn menu_label_zh(self) -> &'static str {
+        match self {
+            Self::QueueIfBusy => "加入待发送队列",
+            Self::SteerImmediate => "立即插话",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -744,6 +781,29 @@ mod speed_tests {
         assert!(
             serde_json::from_str::<UiPrefs>(r#"{"terminal_dock_side":"left"}"#).is_err(),
             "unexpected dock side value must be rejected"
+        );
+    }
+
+    #[test]
+    fn busy_submit_delivery_defaults_to_queue_and_rejects_invalid_values() {
+        let prefs: UiPrefs = serde_json::from_str("{}").expect("empty prefs json");
+        assert_eq!(prefs.busy_submit_delivery, PromptDelivery::QueueIfBusy);
+        assert_eq!(
+            PromptDelivery::QueueIfBusy.opposite(),
+            PromptDelivery::SteerImmediate
+        );
+        assert_eq!(
+            PromptDelivery::SteerImmediate.opposite(),
+            PromptDelivery::QueueIfBusy
+        );
+
+        let steer: UiPrefs = serde_json::from_str(r#"{"busy_submit_delivery":"steer_immediate"}"#)
+            .expect("steer delivery");
+        assert_eq!(steer.busy_submit_delivery, PromptDelivery::SteerImmediate);
+
+        assert!(
+            serde_json::from_str::<UiPrefs>(r#"{"busy_submit_delivery":"drop"}"#).is_err(),
+            "unexpected busy_submit_delivery value must be rejected"
         );
     }
 }

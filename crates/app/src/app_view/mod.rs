@@ -110,12 +110,8 @@ impl ConversationSlotState {
                         this.submit_prompt(window, cx);
                     }
                     crate::views::agent_stage::TimelineSlot::Bot => {
-                        this.submit_prompt_for(
-                            slot,
-                            aio_workbench::PromptDelivery::QueueIfBusy,
-                            window,
-                            cx,
-                        );
+                        let delivery = this.busy_submit_delivery;
+                        this.submit_prompt_for(slot, delivery, window, cx);
                     }
                 },
                 _ => {}
@@ -264,6 +260,7 @@ pub struct AioApp {
     pub editor: crate::views::settings::AgentEditor,
     pub onboarding: crate::views::onboarding::OnboardingState,
     pub onboarding_completed: bool,
+    pub busy_submit_delivery: aio_workbench::PromptDelivery,
     pub creating_session: bool,
 
     pub pending_code_refs: Vec<CodeSnippetRef>,
@@ -1094,6 +1091,7 @@ impl AioApp {
             editor: crate::views::settings::AgentEditor::new(session_agent, window, cx),
             onboarding: initial_onboarding,
             onboarding_completed: prefs.onboarding_completed,
+            busy_submit_delivery: prefs.busy_submit_delivery,
             session_agent,
             creating_session: false,
             native_query: 0,
@@ -2514,7 +2512,25 @@ impl AioApp {
             selected_project_id: saved_project_id,
             selected_session_id: saved_session_id,
             onboarding_completed: self.onboarding_completed,
+            busy_submit_delivery: self.busy_submit_delivery,
         });
+    }
+
+    pub fn set_busy_submit_delivery(
+        &mut self,
+        delivery: aio_workbench::PromptDelivery,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy_submit_delivery == delivery {
+            return;
+        }
+        self.busy_submit_delivery = delivery;
+        self.save_ui_prefs();
+        self.show_toast(
+            format!("运行中按 Enter 默认行为已切换为「{}」", delivery.short_label_zh()),
+            cx,
+        );
+        cx.notify();
     }
 
     pub fn set_theme_mode(&mut self, mode: aio_workbench::UiThemeMode, cx: &mut Context<Self>) {

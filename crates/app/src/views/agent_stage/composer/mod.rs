@@ -19,13 +19,13 @@ use crate::theme::{
     ACCENT_AMBER, ACCENT_AMBER_BG, ACCENT_AMBER_BORDER, ACCENT_BLUE, ACCENT_BLUE_BG,
     ACCENT_BLUE_BORDER, ACCENT_BLUE_TEXT, ACCENT_GREEN, ACCENT_RED, BG_ACTIVE, BG_HOVER, BG_INPUT,
     BORDER_STRONG, BORDER_SUBTLE, IconName, RADIUS_MD, RADIUS_SM, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_SECONDARY, c, compact_button, format_pct_int, format_tokens, icon, status_color,
+    TEXT_SECONDARY, c, format_pct_int, format_tokens, icon, status_color,
     text_micro, tip,
 };
 use crate::ui::{control_inset_shadow, count_pill, toolbar_group_divider};
 use controls::{
     OptionPickerSpec, composer_card_shell, render_agent_switcher_popover,
-    render_config_option_popover, render_plus_actions_popover,
+    render_busy_split_submit_button, render_config_option_popover, render_plus_actions_popover,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -401,7 +401,7 @@ impl AioApp {
                                                     fallback_value_as_desc: false,
                                                     options: thought_options,
                                                 },
-                                                weak_app,
+                                                weak_app.clone(),
                                             )),
                                     ),
                             )
@@ -412,48 +412,14 @@ impl AioApp {
                                     .items_center()
                                     .gap_1()
                                     .when(is_running && has_draft, |d| {
-                                        let btn_h = px(if compact { 28.0 } else { 30.0 });
-                                        d.child(
-                                            compact_button(SharedString::from(format!(
-                                                "{prefix}-queue-prompt-btn"
-                                            )))
-                                            .h(btn_h)
-                                            .px_2p5()
-                                            .rounded(px(crate::theme::RADIUS_MD))
-                                            .tooltip("加入待发送队列，当前轮次完成后自动发送 (Enter)")
-                                            .label("排队")
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.submit_prompt_for(
-                                                    slot,
-                                                    aio_workbench::PromptDelivery::QueueIfBusy,
-                                                    window,
-                                                    cx,
-                                                );
-                                            })),
-                                        )
-                                        .when(supports_live_steer, |d| {
-                                            d.child(
-                                                Button::new(SharedString::from(format!(
-                                                    "{prefix}-steer-prompt-btn"
-                                                )))
-                                                .primary()
-                                                .small()
-                                                .h(btn_h)
-                                                .px_2p5()
-                                                .rounded(px(crate::theme::RADIUS_MD))
-                                                .tooltip(
-                                                    "不进队列，立即插话到当前执行轮次 (Alt+M)",
-                                                )
-                                                .label("插话")
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.submit_steer_prompt_for(
-                                                            slot, window, cx,
-                                                        );
-                                                    },
-                                                )),
-                                            )
-                                        })
+                                        d.child(render_busy_split_submit_button(
+                                            slot,
+                                            self.busy_submit_delivery,
+                                            supports_live_steer,
+                                            compact,
+                                            weak_app.clone(),
+                                            cx,
+                                        ))
                                     })
                                     .child(if is_running {
                                         let btn_sz = if compact { 28.0 } else { 30.0 };

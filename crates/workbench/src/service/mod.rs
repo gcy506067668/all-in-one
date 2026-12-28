@@ -31,19 +31,13 @@ use crate::models::{
 use crate::repo::WorkbenchRepo;
 use crate::vault::VaultEntry;
 
+pub use crate::models::PromptDelivery;
+
 pub(super) fn resolve_wiki_root(raw: Option<&str>) -> PathBuf {
     raw.map(str::trim)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| aio_platform::profile::app_data_dir().join("knowledge"))
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PromptDelivery {
-    /// Default Enter behavior: send immediately when idle, queue behind an active turn.
-    QueueIfBusy,
-    /// `Alt+M` live steer / interject: inject directly into a running turn when supported.
-    SteerImmediate,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
