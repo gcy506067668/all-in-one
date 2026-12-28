@@ -2631,10 +2631,38 @@ impl WorkbenchService {
             return None;
         }
         if settlement == TurnSettlement::Completed {
-            self.pop_next_queued_prompt(session_id)
+            if self.last_assistant_reply_awaits_choice(session_id) {
+                // Pause auto-draining queued follow-ups when the Agent asked an interactive
+                // multiple-choice question so the user can choose instead of having a queued
+                // message silently consume the question.
+                None
+            } else {
+                self.pop_next_queued_prompt(session_id)
+            }
         } else {
             None
         }
+    }
+
+    /// Returns `true` when the latest assistant reply in the current turn is an interactive
+    /// multiple-choice prompt awaiting a direct user selection.
+    fn last_assistant_reply_awaits_choice(&self, session_id: &str) -> bool {
+        let sessions = self.sessions.read().unwrap();
+        let Some(session) = sessions.get(session_id) else {
+            return false;
+        };
+        for item in session.timeline.iter().rev() {
+            match item.as_ref() {
+                TimelineItem::AssistantMessage { text, .. } => {
+                    if !text.trim().is_empty() {
+                        return crate::parse_interactive_choices(text).is_some();
+                    }
+                }
+                TimelineItem::UserMessage { .. } => break,
+                _ => {}
+            }
+        }
+        false
     }
 
     /// Persists only `sessions` metadata row through the per-session persistence coordinator.
@@ -3946,5 +3974,69 @@ mod tests {
         assert_eq!(rep_fail.native_failures[0].0, AgentKind::Codex);
         assert!(rep_fail.native_failures[0].1.contains("mock cli delete error"));
         assert!(svc.session_snapshot(&s_fail.id).is_none());
+    }
+
+    #[tokio::test]
+    async fn settle_turn_pauses_queued_prompts_when_agent_awaits_interactive_choice() {
+        let db = Database::open_in_memory().expect("db");
+        let svc = WorkbenchService::new(
+            db,
+            tokio::runtime::Handle::current(),
+            registry(),
+        )
+        .expect("svc");
+        let project = svc
+            .add_project("demo".into(), "/tmp/demo".into(), ExecutionEnv::Local)
+            .expect("project");
+        let session = svc
+            .create_session(&project.id, AgentKind::Agy, Some("choice".into()), false, None, vec![])
+            .await
+            .unwrap();
+
+        svc.mutate_session(&session.id, |s| {
+            s.push_timeline(TimelineItem::AssistantMessage {
+                id: "m-choice".into(),
+                text: "你更倾向哪种方案？\n\n- [1] (Recommended) 方案 A\n- [2] 方案 B".into(),
+                agent_kind: Some(AgentKind::Agy),
+            });
+            s.queued_prompts.push(QueuedPrompt {
+                id: "q-pause".into(),
+                text: "下一条排队消息".into(),
+                wire_text: None,
+                vault_refs: Vec::new(),
+                referenced_session_ids: Vec::new(),
+                image_paths: Vec::new(),
+            });
+        });
+
+        let popped_choice = svc.settle_turn(&session.id, TurnSettlement::Completed);
+        assert!(popped_choice.is_none(), "queue must pause on ask_question");
+        assert_eq!(
+            svc.session_snapshot(&session.id).unwrap().queued_prompts.len(),
+            1
+        );
+
+        // Once the user answers and the assistant finishes a normal reply, the queue resumes.
+        svc.mutate_session(&session.id, |s| {
+            s.push_timeline(TimelineItem::UserMessage {
+                id: "u-ans".into(),
+                text: "1".into(),
+                image_paths: Vec::new(),
+                vault_refs: Vec::new(),
+            });
+            s.push_timeline(TimelineItem::AssistantMessage {
+                id: "m-done".into(),
+                text: "已按方案 A 完成：\n1. 修改了代码\n2. 通过了测试".into(),
+                agent_kind: Some(AgentKind::Agy),
+            });
+        });
+        let popped_normal = svc.settle_turn(&session.id, TurnSettlement::Completed);
+        assert_eq!(popped_normal.unwrap().id, "q-pause");
+        assert!(
+            svc.session_snapshot(&session.id)
+                .unwrap()
+                .queued_prompts
+                .is_empty()
+        );
     }
 }

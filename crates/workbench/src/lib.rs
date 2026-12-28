@@ -4,6 +4,8 @@ pub use agents::{
     AgentSettings, ProxyMode, QUOTA_POLL_INTERVAL_SECS, QuotaState, ResolvedAgentProxy,
     validate_proxy_url,
 };
+pub mod choices;
+pub use choices::{ChoiceOption, ChoiceQuestion, InteractiveChoicePrompt, parse_interactive_choices};
 pub mod extensions;
 pub use extensions::{
     ExtensionScope, ExtensionsSnapshot, McpServerDraft, McpServerEntry, McpTransport, SkillDraft,

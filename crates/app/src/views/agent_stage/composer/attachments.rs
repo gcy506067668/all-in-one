@@ -298,6 +298,21 @@ impl AioApp {
         let prefix = slot.id_prefix();
         let queued_sid = snap.record.id.clone();
         let queued_count = snap.queued_prompts.len();
+        let paused_for_choice = !is_running
+            && snap
+                .timeline
+                .iter()
+                .rev()
+                .find_map(|item| match item.as_ref() {
+                    aio_workbench::TimelineItem::AssistantMessage { text, .. }
+                        if !text.trim().is_empty() =>
+                    {
+                        Some(aio_workbench::parse_interactive_choices(text).is_some())
+                    }
+                    aio_workbench::TimelineItem::UserMessage { .. } => Some(false),
+                    _ => None,
+                })
+                .unwrap_or(false);
         surface_card()
             .min_w_0()
             .max_w(gpui::rems(crate::theme::PROSE_MAX_WIDTH_REMS))
@@ -321,7 +336,11 @@ impl AioApp {
                                     .flex_shrink_0()
                                     .size(px(6.0))
                                     .rounded_full()
-                                    .bg(c(ACCENT_BLUE)),
+                                    .bg(c(if paused_for_choice {
+                                        ACCENT_AMBER
+                                    } else {
+                                        ACCENT_BLUE
+                                    })),
                             )
                             .child(
                                 div()
@@ -343,6 +362,24 @@ impl AioApp {
                                             "当前轮次完成后自动发送 · 可拖拽调整顺序"
                                         } else {
                                             "当前轮次完成后自动发送"
+                                        }),
+                                )
+                            })
+                            .when(!is_running, |row| {
+                                row.child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(text_micro())
+                                        .text_color(c(if paused_for_choice {
+                                            ACCENT_AMBER
+                                        } else {
+                                            TEXT_MUTED
+                                        }))
+                                        .child(if paused_for_choice {
+                                            "已暂停 · 请先回答上方选项"
+                                        } else {
+                                            "已暂停 · 点击立即发送继续"
                                         }),
                                 )
                             }),
