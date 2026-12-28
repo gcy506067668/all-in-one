@@ -14,6 +14,7 @@ use gpui::{
 use gpui_component::{
     ActiveTheme as _, Sizable,
     button::{Button, ButtonVariants},
+    input::Input,
     menu::PopupMenuItem,
     switch::Switch,
 };
@@ -22,7 +23,8 @@ use super::{path_tooltip, row_divider, setting_row};
 use crate::app_view::AioApp;
 use crate::theme::*;
 use crate::ui::{
-    BadgeTone, badge, control_inset_shadow, surface_card, surface_shadow, tactile_shadow,
+    BadgeTone, badge, control_inset_shadow, form_input_frame, setting_row_with_tip, surface_card,
+    surface_shadow, tactile_shadow,
 };
 use crate::views::modals::form_input;
 
@@ -1094,53 +1096,68 @@ impl AioApp {
         let has_proxy_error = error_msg.is_some();
 
         surface_card()
-            .child(setting_row(
+            .child(setting_row_with_tip(
+                "global-proxy",
                 "全局网络代理",
-                Some(
-                    div()
-                        .text_size(text_micro())
-                        .text_color(c(TEXT_MUTED))
-                        .child("作用于智能体对话、探测、安装与登录")
-                        .into_any_element(),
-                ),
+                "统一作用于智能体的对话、探测、安装与登录（可在上方单智能体中单独覆盖）",
                 mode_switcher,
             ))
             .when(mode == ProxyMode::Custom, |card| {
-                let detect_action = Button::new("detect-system-proxy")
-                    .xsmall()
-                    .ghost()
-                    .label(if self.editor.proxy_detecting {
-                        "读取中…"
-                    } else {
-                        "读取系统代理"
-                    })
-                    .loading(self.editor.proxy_detecting)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.detect_system_proxy_into_editor(window, cx);
-                    }))
-                    .into_any_element();
+                let url_input_with_detect = div().w(px(280.)).max_w_full().child(
+                    form_input_frame(has_proxy_error)
+                        .h(px(34.))
+                        .pr_1p5()
+                        .gap_1()
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                Input::new(&self.editor.global_proxy_url_input)
+                                    .appearance(false)
+                                    .bordered(false)
+                                    .px_0()
+                                    .text_size(text_ui()),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .id("detect-system-proxy")
+                                .flex_shrink_0()
+                                .size(px(24.))
+                                .rounded(px(RADIUS_SM))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(c(if self.editor.proxy_detecting {
+                                    ACCENT_BLUE
+                                } else {
+                                    TEXT_MUTED
+                                }))
+                                .hover(|s| s.bg(c(BG_HOVER)).text_color(c(TEXT_PRIMARY)))
+                                .tooltip(tip(if self.editor.proxy_detecting {
+                                    "正在读取系统代理…"
+                                } else {
+                                    "自动读取系统代理"
+                                }))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.detect_system_proxy_into_editor(window, cx);
+                                }))
+                                .child(icon(IconName::WandSparkles, 13.5)),
+                        ),
+                );
 
                 card.child(row_divider())
-                    .child(setting_row(
+                    .child(setting_row_with_tip(
+                        "global-proxy-url",
                         "代理地址",
-                        Some(detect_action),
-                        div()
-                            .w(px(280.))
-                            .max_w_full()
-                            .child(form_input(
-                                &self.editor.global_proxy_url_input,
-                                has_proxy_error,
-                            )),
+                        "支持 http://、https://、socks5://，点击输入框右侧图标可自动读取系统代理",
+                        url_input_with_detect,
                     ))
                     .when_some(wsl_distro.clone(), |c_inner, distro| {
-                        c_inner.child(row_divider()).child(setting_row(
+                        c_inner.child(row_divider()).child(setting_row_with_tip(
+                            "global-proxy-wsl",
                             "WSL 独立地址",
-                            Some(
-                                div()
-                                    .text_size(text_micro())
-                                    .text_color(c(TEXT_MUTED))
-                                    .child(format!("仅覆盖 {distro}，留空共用上方地址"))
-                                    .into_any_element(),
+                            format!(
+                                "仅覆盖 {distro} 环境；Mirrored 网络留空共用上方地址，NAT 模式可填宿主机 IP"
                             ),
                             div()
                                 .w(px(280.))
@@ -1149,15 +1166,10 @@ impl AioApp {
                         ))
                     })
                     .child(row_divider())
-                    .child(setting_row(
+                    .child(setting_row_with_tip(
+                        "global-proxy-no-proxy",
                         "免代理列表",
-                        Some(
-                            div()
-                                .text_size(text_micro())
-                                .text_color(c(TEXT_MUTED))
-                                .child("已自动排除本机回环地址")
-                                .into_any_element(),
-                        ),
+                        "可选，多个域名或网段用逗号分隔；已自动排除 localhost / 127.0.0.1 / ::1 保障本地 MCP 通信",
                         div()
                             .w(px(280.))
                             .max_w_full()
@@ -1387,27 +1399,17 @@ impl AioApp {
                 ))
             })
             .child(row_divider())
-            .child(setting_row(
+            .child(setting_row_with_tip(
+                "busy-enter-delivery",
                 "运行中按 Enter 默认行为",
-                Some(
-                    div()
-                        .text_size(text_micro())
-                        .text_color(c(TEXT_MUTED))
-                        .child("智能体生成期间按 Enter 的默认发送方式（Alt+M 执行另一项，也可在发送按钮下拉菜单快速切换）")
-                        .into_any_element(),
-                ),
+                "智能体生成期间按 Enter 的默认发送方式（Alt+M 执行另一项，也可在发送按钮下拉菜单快速切换）",
                 busy_delivery_switcher,
             ))
             .child(row_divider())
-            .child(setting_row(
-                "对话默认挂载需求池 MCP（todo_*）",
-                Some(
-                    div()
-                        .text_size(text_micro())
-                        .text_color(c(TEXT_MUTED))
-                        .child("允许普通会话中的智能体直接记录、查询或更新需求池待办（新建或重连会话生效）")
-                        .into_any_element(),
-                ),
+            .child(setting_row_with_tip(
+                "todo-mcp-enabled",
+                "对话默认挂载需求池 MCP",
+                "允许普通会话中的智能体直接记录、查询或更新需求池待办（新建或重连会话生效）",
                 todo_mcp_switch,
             ))
     }

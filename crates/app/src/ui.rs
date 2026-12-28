@@ -850,6 +850,58 @@ pub fn setting_row(
         .child(div().flex_shrink_0().child(control))
 }
 
+/// Compact single-line settings row that folds explanatory copy into a subtle `ⓘ` hover tooltip
+/// next to the label, keeping settings cards crisp and evenly aligned.
+pub fn setting_row_with_tip(
+    id: &'static str,
+    title: &'static str,
+    hint_text: impl Into<String>,
+    control: impl IntoElement,
+) -> Div {
+    let hint_str = hint_text.into();
+    div()
+        .px_4()
+        .py_3()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_4()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    div()
+                        .text_size(text_ui())
+                        .font_weight(FontWeight::NORMAL)
+                        .text_color(c(TEXT_PRIMARY))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("setting-tip-{id}")))
+                        .size(px(18.0))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_default()
+                        .text_color(c(TEXT_MUTED))
+                        .hover(|s| s.text_color(c(TEXT_SECONDARY)).bg(c(BG_HOVER)))
+                        .tooltip(move |window, cx| {
+                            gpui_component::tooltip::Tooltip::new(hint_str.clone())
+                                .max_w(px(320.0))
+                                .build(window, cx)
+                        })
+                        .child(icon(IconName::Info, 13.0)),
+                ),
+        )
+        .child(div().flex_shrink_0().child(control))
+}
+
 /// Inset hairline horizontal divider separating sibling [`setting_row`] entries inside a card.
 pub fn setting_row_divider() -> Div {
     div().mx_4().h_px().bg(c(BORDER_SUBTLE))
