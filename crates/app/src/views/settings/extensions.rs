@@ -516,11 +516,18 @@ impl AioApp {
                         if same_context {
                             app.refresh_extensions_snapshot(cx);
                         }
-                        app.refresh_agent_health_after_extension_change(
+                        let active_running = app.refresh_agent_health_after_extension_change(
                             &env_for_post,
                             &scope_for_post,
+                            true,
                         );
-                        app.show_toast(format!("已保存 MCP：{name}"), cx);
+                        app.show_toast(
+                            format_extension_change_toast(
+                                format!("已保存 MCP：{name}"),
+                                active_running,
+                            ),
+                            cx,
+                        );
                     }
                     Err(err) => {
                         if same_context && app.extensions.save_seq == save_seq {
@@ -591,20 +598,28 @@ impl AioApp {
                         if same_context {
                             app.refresh_extensions_snapshot(cx);
                         }
-                        app.refresh_agent_health_after_extension_change(
+                        let active_running = app.refresh_agent_health_after_extension_change(
                             &env_for_post,
                             &scope_for_post,
+                            true,
                         );
-                        app.show_toast(format!("已导入 {count} 个 MCP 服务"), cx);
+                        app.show_toast(
+                            format_extension_change_toast(
+                                format!("已导入 {count} 个 MCP 服务"),
+                                active_running,
+                            ),
+                            cx,
+                        );
                     }
                     Ok((saved, Err(err))) => {
                         if saved > 0 {
                             if same_context {
                                 app.refresh_extensions_snapshot(cx);
                             }
-                            app.refresh_agent_health_after_extension_change(
+                            let _ = app.refresh_agent_health_after_extension_change(
                                 &env_for_post,
                                 &scope_for_post,
+                                true,
                             );
                         }
                         if same_context && app.extensions.save_seq == save_seq {
@@ -665,12 +680,19 @@ impl AioApp {
                         if same_context {
                             app.refresh_extensions_snapshot(cx);
                         }
-                        app.refresh_agent_health_after_extension_change(
+                        let active_running = app.refresh_agent_health_after_extension_change(
                             &env_for_post,
                             &scope_for_post,
+                            true,
                         );
                         app.show_toast(
-                            format!("{} MCP：{label}", if enabled { "已启用" } else { "已停用" }),
+                            format_extension_change_toast(
+                                format!(
+                                    "{} MCP：{label}",
+                                    if enabled { "已启用" } else { "已停用" }
+                                ),
+                                active_running,
+                            ),
                             cx,
                         );
                     }
@@ -718,11 +740,18 @@ impl AioApp {
                         if same_context {
                             app.refresh_extensions_snapshot(cx);
                         }
-                        app.refresh_agent_health_after_extension_change(
+                        let active_running = app.refresh_agent_health_after_extension_change(
                             &env_for_post,
                             &scope_for_post,
+                            true,
                         );
-                        app.show_toast(format!("已删除 MCP：{label}"), cx);
+                        app.show_toast(
+                            format_extension_change_toast(
+                                format!("已删除 MCP：{label}"),
+                                active_running,
+                            ),
+                            cx,
+                        );
                     }
                     Err(err) => {
                         if same_context {
@@ -880,11 +909,18 @@ impl AioApp {
                         if same_context {
                             app.refresh_extensions_snapshot(cx);
                         }
-                        app.refresh_agent_health_after_extension_change(
+                        let active_running = app.refresh_agent_health_after_extension_change(
                             &env_for_post,
                             &scope_for_post,
+                            false,
                         );
-                        app.show_toast(format!("已保存 Skill：{slug}"), cx);
+                        app.show_toast(
+                            format_extension_change_toast(
+                                format!("已保存 Skill：{slug}"),
+                                active_running,
+                            ),
+                            cx,
+                        );
                     }
                     Err(err) => {
                         if same_context && app.extensions.save_seq == save_seq {
@@ -930,11 +966,18 @@ impl AioApp {
                         if same_context {
                             app.refresh_extensions_snapshot(cx);
                         }
-                        app.refresh_agent_health_after_extension_change(
+                        let active_running = app.refresh_agent_health_after_extension_change(
                             &env_for_post,
                             &scope_for_post,
+                            false,
                         );
-                        app.show_toast(format!("已删除 Skill：{label}"), cx);
+                        app.show_toast(
+                            format_extension_change_toast(
+                                format!("已删除 Skill：{label}"),
+                                active_running,
+                            ),
+                            cx,
+                        );
                     }
                     Err(err) => {
                         if same_context {
@@ -953,18 +996,42 @@ impl AioApp {
         &self,
         env: &ExecutionEnv,
         scope: &ExtensionScope,
-    ) {
-        let _ = self
-            .service
-            .disconnect_idle_sessions_for_extension_scope(env, scope);
-        let scope_project = match scope {
-            ExtensionScope::Global => self.current_scope().1,
+        trust_project_if_mcp: bool,
+    ) -> usize {
+        let (_, active_running) = if trust_project_if_mcp
+            && let ExtensionScope::Project { project_id, .. } = scope
+        {
+            // Projects whose MCP config was explicitly edited via AIO Settings are automatically
+            // trusted and their idle sessions are disconnected so new MCPs take effect next turn.
+            self.service
+                .trust_project_mcp(project_id)
+                .unwrap_or_else(|_| {
+                    self.service
+                        .disconnect_idle_sessions_for_extension_scope(env, scope)
+                })
+        } else {
+            self.service
+                .disconnect_idle_sessions_for_extension_scope(env, scope)
+        };
+
+        let matching_project_id = match scope {
             ExtensionScope::Project { project_id, .. } => Some(project_id.clone()),
+            ExtensionScope::Global => self.current_scope().1.filter(|pid| {
+                self.service
+                    .get_project(pid)
+                    .is_some_and(|p| &p.env == env)
+            }),
         };
         for kind in self.service.agent_settings().enabled() {
-            self.service.refresh_agent_for_env(kind, env.clone(), true);
-            self.service.refresh_agent(kind, scope_project.clone(), true);
+            if let Some(pid) = matching_project_id.clone() {
+                // Avoid firing `refresh_agent_for_env` concurrently with `refresh_agent` on the
+                // same environment (which races on `env_reports`).
+                self.service.refresh_agent(kind, Some(pid), true);
+            } else {
+                self.service.refresh_agent_for_env(kind, env.clone(), true);
+            }
         }
+        active_running
     }
 
     fn render_agent_target_toggles(
@@ -2312,5 +2379,13 @@ impl AioApp {
                 ExtensionsSubTab::Skills => self.render_skills_list_card(cx).into_any_element(),
             })
             .into_any_element()
+    }
+}
+
+fn format_extension_change_toast(base: String, active_running: usize) -> String {
+    if active_running > 0 {
+        format!("{base}（另有 {active_running} 个运行中会话将在当前轮次后需重连生效）")
+    } else {
+        base
     }
 }

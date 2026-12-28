@@ -619,7 +619,7 @@ fn serialize_mcp_servers_payload(servers: &[McpServerInjection]) -> Vec<Value> {
     servers
         .iter()
         .map(|srv| match &srv.transport {
-            McpServerInjectionTransport::Http { url, headers } => {
+            McpServerInjectionTransport::Http { url, headers, .. } => {
                 let header_items: Vec<Value> = headers
                     .iter()
                     .map(|(k, v)| json!({ "name": k, "value": v }))
@@ -631,7 +631,21 @@ fn serialize_mcp_servers_payload(servers: &[McpServerInjection]) -> Vec<Value> {
                     "headers": header_items,
                 })
             }
-            McpServerInjectionTransport::Stdio { command, args, env } => {
+            McpServerInjectionTransport::Sse { url, headers } => {
+                let header_items: Vec<Value> = headers
+                    .iter()
+                    .map(|(k, v)| json!({ "name": k, "value": v }))
+                    .collect();
+                json!({
+                    "type": "sse",
+                    "name": srv.name,
+                    "url": url,
+                    "headers": header_items,
+                })
+            }
+            McpServerInjectionTransport::Stdio {
+                command, args, env, ..
+            } => {
                 let env_items: Vec<Value> = env
                     .iter()
                     .map(|(k, v)| json!({ "name": k, "value": v }))
@@ -652,30 +666,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn serializes_http_and_stdio_mcp_injections_for_acp() {
+    fn serializes_http_sse_and_stdio_mcp_injections_for_acp() {
         let servers = vec![
-            McpServerInjection::bearer_http("aio_todo", "http://127.0.0.1:9999/mcp", "tok-1"),
+            McpServerInjection::bearer_http("aio_workbench", "http://127.0.0.1:9999/mcp", "tok-1"),
+            McpServerInjection {
+                name: "legacy-sse".into(),
+                transport: McpServerInjectionTransport::Sse {
+                    url: "https://mcp.example.com/sse".into(),
+                    headers: vec![("X-Key".into(), "k1".into())],
+                },
+                is_builtin: false,
+            },
             McpServerInjection {
                 name: "my-stdio".into(),
                 transport: McpServerInjectionTransport::Stdio {
                     command: "npx".into(),
                     args: vec!["-y".into(), "@scope/mcp".into()],
                     env: vec![("API_KEY".into(), "secret-k".into())],
+                    env_vars: Vec::new(),
                 },
+                is_builtin: false,
             },
         ];
         let payload = serialize_mcp_servers_payload(&servers);
-        assert_eq!(payload.len(), 2);
+        assert_eq!(payload.len(), 3);
         assert_eq!(payload[0]["type"], "http");
-        assert_eq!(payload[0]["name"], "aio_todo");
+        assert_eq!(payload[0]["name"], "aio_workbench");
         assert_eq!(payload[0]["headers"][0]["name"], "Authorization");
         assert_eq!(payload[0]["headers"][0]["value"], "Bearer tok-1");
 
-        assert_eq!(payload[1]["name"], "my-stdio");
-        assert_eq!(payload[1]["command"], "npx");
-        assert_eq!(payload[1]["args"], json!(["-y", "@scope/mcp"]));
-        assert_eq!(payload[1]["env"][0]["name"], "API_KEY");
-        assert_eq!(payload[1]["env"][0]["value"], "secret-k");
-        assert!(payload[1].get("type").is_none());
+        assert_eq!(payload[1]["type"], "sse");
+        assert_eq!(payload[1]["name"], "legacy-sse");
+        assert_eq!(payload[1]["headers"][0]["name"], "X-Key");
+
+        assert_eq!(payload[2]["name"], "my-stdio");
+        assert_eq!(payload[2]["command"], "npx");
+        assert_eq!(payload[2]["args"], json!(["-y", "@scope/mcp"]));
+        assert_eq!(payload[2]["env"][0]["name"], "API_KEY");
+        assert_eq!(payload[2]["env"][0]["value"], "secret-k");
+        assert!(payload[2].get("type").is_none());
     }
 }

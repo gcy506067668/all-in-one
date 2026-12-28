@@ -65,6 +65,53 @@ impl CommandOutput {
     }
 }
 
+/// Output captured by [`ExecutionEnv::exec_with_env_bounded`], capping retained bytes in memory
+/// while draining any excess pipe output to EOF so children never receive premature `SIGPIPE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundedCommandOutput {
+    pub status_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+}
+
+impl BoundedCommandOutput {
+    pub fn success(&self) -> bool {
+        self.status_code == Some(0)
+    }
+}
+
+/// Reads up to `max_bytes` from `reader` into memory and drains any remaining bytes into a small
+/// fixed scratch buffer until EOF, preventing both OOM on runaway output and premature `SIGPIPE`.
+pub(crate) async fn read_bounded_drain<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    max_bytes: usize,
+) -> (String, bool) {
+    use tokio::io::AsyncReadExt as _;
+
+    let mut kept = Vec::new();
+    let mut truncated = false;
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if kept.len() < max_bytes {
+                    let take = (max_bytes - kept.len()).min(n);
+                    kept.extend_from_slice(&buf[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+        }
+    }
+    (String::from_utf8_lossy(&kept).into_owned(), truncated)
+}
+
 pub struct ProcessHandle {
     pub child: Child,
     pub env: ExecutionEnv,
@@ -321,6 +368,81 @@ impl ExecutionEnv {
         })
     }
 
+    /// Executes a command with explicit [`EnvOverlay`], strictly bounding retained stdout/stderr
+    /// bytes in memory (draining excess output to EOF to avoid `SIGPIPE`) and enforcing `exec_timeout`.
+    /// On Unix, places the child in its own process group so timeouts clean up grandchild processes.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn exec_with_env_bounded(
+        &self,
+        program: &str,
+        args: &[&str],
+        cwd: Option<&str>,
+        overlay: &EnvOverlay,
+        max_stdout_bytes: usize,
+        max_stderr_bytes: usize,
+        exec_timeout: std::time::Duration,
+    ) -> Result<BoundedCommandOutput> {
+        let mut cmd = self.build_command(program, args, cwd);
+        self.apply_env_overlay(&mut cmd, overlay);
+        #[cfg(unix)]
+        cmd.process_group(0);
+        cmd.kill_on_drop(true);
+        cmd.stdin(Stdio::null());
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::piped());
+
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("failed to execute '{program}' in {}", self.label()))?;
+        #[cfg(unix)]
+        let child_pgid = child.id();
+        let stdout_pipe = child
+            .stdout
+            .take()
+            .context("bounded command missing stdout pipe")?;
+        let stderr_pipe = child
+            .stderr
+            .take()
+            .context("bounded command missing stderr pipe")?;
+
+        let run = async move {
+            let read_out = read_bounded_drain(stdout_pipe, max_stdout_bytes);
+            let read_err = read_bounded_drain(stderr_pipe, max_stderr_bytes);
+            let wait_child = async move {
+                child
+                    .wait()
+                    .await
+                    .with_context(|| format!("failed waiting for '{program}'"))
+            };
+            let ((stdout, stdout_truncated), (stderr, stderr_truncated), status_res) =
+                tokio::join!(read_out, read_err, wait_child);
+            let status = status_res?;
+            Ok::<_, anyhow::Error>(BoundedCommandOutput {
+                status_code: status.code(),
+                stdout,
+                stderr,
+                stdout_truncated,
+                stderr_truncated,
+            })
+        };
+
+        match tokio::time::timeout(exec_timeout, run).await {
+            Ok(res) => res,
+            Err(_) => {
+                #[cfg(unix)]
+                if let Some(pgid) = child_pgid {
+                    let _ = std::process::Command::new("kill")
+                        .args(["-9", &format!("-{pgid}")])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+                bail!("命令执行超时（{}s）", exec_timeout.as_secs())
+            }
+        }
+    }
+
     /// Spawns a long-lived child process with piped stdio (used for ACP JSON-RPC).
     pub fn spawn_stdio(&self, program: &str, args: &[&str], cwd: &str) -> Result<ProcessHandle> {
         self.spawn_stdio_with_overlay(program, args, cwd, &EnvOverlay::default())
@@ -382,7 +504,7 @@ impl ExecutionEnv {
                 keys.push(key.as_str());
             }
             let existing = std::env::var("WSLENV").unwrap_or_default();
-            cmd.env("WSLENV", merge_wslenv(&existing, &keys));
+            cmd.env("WSLENV", merge_wslenv(&existing, &keys, cfg!(windows)));
         } else {
             for key in &overlay.remove {
                 cmd.env_remove(key);
@@ -571,7 +693,7 @@ impl ExecutionEnv {
     }
 }
 
-fn merge_wslenv(existing: &str, keys: &[&str]) -> String {
+fn merge_wslenv(existing: &str, keys: &[&str], win_host: bool) -> String {
     let mut parts: Vec<String> = existing
         .split(':')
         .filter(|s| !s.trim().is_empty())
@@ -581,22 +703,21 @@ fn merge_wslenv(existing: &str, keys: &[&str]) -> String {
         if key.is_empty() {
             continue;
         }
-        // Remove any existing entry for `key` that restricts propagation to WSL->Win32 only (`/w` without `/u`),
-        // then append plain `key` so Win32->WSL injection always takes effect.
+        // Unconditionally strip any prior entry for `key` (including combined flags like `/wp`
+        // or path/list translation flags `/p`, `/l` that would corrupt injected secrets/URLs).
         parts.retain(|p| {
-            let mut segs = p.split('/');
-            let name = segs.next().unwrap_or("");
-            if name != key {
-                return true;
+            let name = p.split('/').next().unwrap_or("");
+            if win_host {
+                !name.eq_ignore_ascii_case(key)
+            } else {
+                name != key
             }
-            let flags: Vec<&str> = segs.collect();
-            let has_w_only = flags.contains(&"w") && !flags.contains(&"u");
-            !has_w_only
         });
-        let already = parts
-            .iter()
-            .any(|p| p.split('/').next().unwrap_or("") == key);
-        if !already {
+        // On Windows hosts, append `/u` (strictly Win32 -> WSL unidirectional) so injected secrets
+        // cannot propagate back into Win32 `.exe` interop children spawned from inside WSL.
+        if win_host {
+            parts.push(format!("{key}/u"));
+        } else {
             parts.push(key.to_owned());
         }
     }
@@ -1215,15 +1336,51 @@ mod tests {
     }
 
     #[test]
-    fn merge_wslenv_deduplicates_keys_preserving_flags() {
+    fn merge_wslenv_strips_combined_and_translation_flags_and_enforces_unidirectional_on_windows() {
         assert_eq!(
-            merge_wslenv("WT_SESSION:HTTP_PROXY/u", &["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"]),
-            "WT_SESSION:HTTP_PROXY/u:HTTPS_PROXY:NO_PROXY"
+            merge_wslenv(
+                "WT_SESSION:foo/wp:DB_PASS/p:API_KEY/l:HTTP_PROXY/u",
+                &["FOO", "DB_PASS", "API_KEY", "HTTP_PROXY"],
+                true
+            ),
+            "WT_SESSION:FOO/u:DB_PASS/u:API_KEY/u:HTTP_PROXY/u"
         );
         assert_eq!(
-            merge_wslenv("", &["HTTPS_PROXY", "HTTPS_PROXY"]),
-            "HTTPS_PROXY"
+            merge_wslenv(
+                "WT_SESSION:HTTP_PROXY/wp",
+                &["HTTP_PROXY", "HTTPS_PROXY", "HTTPS_PROXY"],
+                false
+            ),
+            "WT_SESSION:HTTP_PROXY:HTTPS_PROXY"
         );
+    }
+
+    #[tokio::test]
+    async fn exec_with_env_bounded_caps_memory_without_sigpipe_and_propagates_env() {
+        if cfg!(windows) {
+            return;
+        }
+        let mut overlay = EnvOverlay::default();
+        overlay.set.push(("AIO_TEST_TOKEN".into(), "tok-xyz".into()));
+        let out = ExecutionEnv::Local
+            .exec_with_env_bounded(
+                "sh",
+                &[
+                    "-c",
+                    "printf '%s:' \"$AIO_TEST_TOKEN\"; head -c 32768 /dev/zero | tr '\\0' 'A'",
+                ],
+                None,
+                &overlay,
+                128,
+                64,
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert!(out.success(), "stderr={}", out.stderr);
+        assert!(out.stdout_truncated);
+        assert_eq!(out.stdout.len(), 128);
+        assert!(out.stdout.starts_with("tok-xyz:AAAA"));
     }
 
     #[test]

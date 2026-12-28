@@ -356,7 +356,7 @@ impl SqlWorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let kernel = Arc::new(DbKernel::new(DbKernel::default_data_dir()));
+        let kernel = service.db_kernel();
         let store = SqlWorkbenchStoreState::load(&db);
         let sources = kernel.manager().sources().unwrap_or_default();
         let aio_hosts = service.load_hosts().unwrap_or_default();
@@ -674,10 +674,15 @@ impl SqlWorkbenchView {
                 String::new()
             };
             let port = src.port.or_else(|| preset.and_then(DbPreset::default_port));
+            let sanitized_url = if src.url_only && !src.url.is_empty() {
+                aio_db::sanitize_connection_url(&src.url)
+            } else {
+                String::new()
+            };
             let endpoint = if !file_path.is_empty() {
                 file_path.clone()
-            } else if src.url_only && !src.url.is_empty() {
-                src.url.clone()
+            } else if !sanitized_url.is_empty() {
+                sanitized_url.clone()
             } else if !socket_path.is_empty() {
                 socket_path.clone()
             } else {
@@ -714,11 +719,7 @@ impl SqlWorkbenchView {
                 database: src.database.clone(),
                 username: src.user.clone(),
                 file_path,
-                url: if src.url_only {
-                    src.url.clone()
-                } else {
-                    String::new()
-                },
+                url: sanitized_url,
                 socket_path,
                 cluster_nodes: String::new(),
                 is_redis: false,
@@ -732,8 +733,15 @@ impl SqlWorkbenchView {
         }
         for r in &self.store.redis_sources {
             let redis_cluster = r.mode == RedisDeployMode::Cluster;
+            let sanitized_url = if r.connection_type == ConnectionType::UrlOnly
+                && !r.url.trim().is_empty()
+            {
+                aio_db::sanitize_connection_url(&r.url)
+            } else {
+                String::new()
+            };
             let endpoint = match r.connection_type {
-                ConnectionType::UrlOnly if !r.url.trim().is_empty() => r.url.trim().to_owned(),
+                ConnectionType::UrlOnly if !sanitized_url.is_empty() => sanitized_url.clone(),
                 ConnectionType::UnixSocket if !r.socket_path.trim().is_empty() => {
                     r.socket_path.trim().to_owned()
                 }
@@ -760,11 +768,7 @@ impl SqlWorkbenchView {
                 },
                 username: r.username.clone(),
                 file_path: String::new(),
-                url: if r.connection_type == ConnectionType::UrlOnly {
-                    r.url.clone()
-                } else {
-                    String::new()
-                },
+                url: sanitized_url,
                 socket_path: if r.connection_type == ConnectionType::UnixSocket {
                     r.socket_path.clone()
                 } else {

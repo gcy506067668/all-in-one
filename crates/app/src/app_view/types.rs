@@ -193,6 +193,11 @@ pub enum ActiveModal {
     },
     ContextRefPreview(Box<ContextRefPreviewKind>),
     ExtensionEditor,
+    ConfirmProjectMcpTrust {
+        project_id: String,
+        project_name: String,
+        server_names: Vec<String>,
+    },
 }
 
 /// Unified preview target for clickable `@` reference chips in the composer and timeline.

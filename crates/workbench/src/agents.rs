@@ -343,8 +343,9 @@ pub struct AgentSettings {
     pub handoff_mode: crate::HandoffMode,
     #[serde(default = "default_handoff_auto_turns")]
     pub handoff_auto_turns: usize,
-    /// Automatically mounts scoped `aio_todo_*` MCP tools on regular sessions so users can
-    /// ask Agents to capture, list, or update backlog items directly in conversation.
+    /// Controls whether `aio_todo_*` tools are exposed on regular coding/wiki sessions' built-in
+    /// `aio_workbench` MCP server (zero-plaintext credential broker tools and `aio_wiki_save_raw`
+    /// remain active regardless of this toggle).
     #[serde(default = "default_todo_mcp_enabled")]
     pub todo_mcp_enabled: bool,
     /// Global network proxy configuration shared by all Agents (unless overridden per Agent).

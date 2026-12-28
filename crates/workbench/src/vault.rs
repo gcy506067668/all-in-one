@@ -358,6 +358,8 @@ pub fn format_vault_ref_badge(entry: &VaultEntry) -> String {
     }
 }
 
+use crate::remote::{CredentialBindingRef, TOOL_EXEC_WITH_SECRETS};
+
 /// Formats a Vault entry into a zero-plaintext Agent wire context block.
 ///
 /// For `VaultEntryKind::Secret`, plaintext passwords and extra field values are NEVER placed into
@@ -390,24 +392,34 @@ pub fn format_vault_entry_for_agent(entry: &VaultEntry) -> String {
     }
     if entry.kind == VaultEntryKind::Secret {
         let mut refs = Vec::new();
+        let mut example_ref: Option<String> = None;
         if entry.has_secret {
-            refs.push(format!("主密文 -> `vault:{}`", entry.id));
+            let wire = CredentialBindingRef::VaultPrimary(entry.id.clone()).to_wire_ref();
+            refs.push(format!("主密文 -> `{wire}`"));
+            example_ref = Some(wire);
         }
         for label in &entry.extra_secret_labels {
             let trimmed = label.trim();
             if !trimmed.is_empty() {
-                refs.push(format!("附加字段 {trimmed} -> `vault:{}:{trimmed}`", entry.id));
+                let wire = CredentialBindingRef::VaultField {
+                    id: entry.id.clone(),
+                    field: trimmed.to_owned(),
+                }
+                .to_wire_ref();
+                refs.push(format!("附加字段 {trimmed} -> `{wire}`"));
+                if example_ref.is_none() {
+                    example_ref = Some(wire);
+                }
             }
         }
-        if !refs.is_empty() {
+        if let Some(ex) = example_ref {
             lines.push(format!("可用托管密文引用: {}", refs.join("；")));
+            lines.push(format!(
+                "安全执行说明: 密文由 AIO 本地托管且不向模型暴露明文；如需在命令或脚本中使用，请调用 MCP 工具 `{TOOL_EXEC_WITH_SECRETS}(command=\"...\", env_bindings={{\"SECRET_VAL\": \"{ex}\"}})` 通过子进程内存环境变量注入。"
+            ));
         } else {
             lines.push("托管密文状态: 当前条目未保存密文".to_owned());
         }
-        lines.push(format!(
-            "安全执行说明: 密文由 AIO 本地托管且不向模型暴露明文；如需在命令或脚本中使用，请调用 MCP 工具 `aio_exec_with_secrets(command=\"...\", env_bindings={{\"SECRET_VAL\": \"vault:{}\"}})` 通过子进程内存环境变量注入。",
-            entry.id
-        ));
     }
     if !entry.content.trim().is_empty() {
         if entry.kind == VaultEntryKind::Command {
@@ -502,7 +514,7 @@ mod tests {
     }
 
     #[test]
-    fn badge_and_agent_payload_never_leak_plaintext_secrets_and_expose_broker_refs() {
+    fn badge_and_agent_payload_never_leak_plaintext_secrets_and_handle_extras_only_and_empty() {
         let mut entry = sample_secret("s1", "测试库 MySQL", None);
         entry.extra_secret_labels = vec!["Token".to_owned()];
         let badge = format_vault_ref_badge(&entry);
@@ -513,5 +525,29 @@ mod tests {
         assert!(agent_text.contains("vault:s1:Token"));
         assert!(agent_text.contains("aio_exec_with_secrets"));
         assert!(!agent_text.contains("密码/密钥:"));
+
+        // Extras-only secret (no primary) must point example at the first extra field.
+        let mut extras_only = sample_secret("s2", "阿里云 OSS", None);
+        extras_only.has_secret = false;
+        extras_only.extra_secret_labels = vec!["AK".into(), "SK".into()];
+        let extras_text = format_vault_entry_for_agent(&extras_only);
+        assert!(extras_text.contains("\"vault:s2:AK\""));
+        assert!(!extras_text.contains("\"vault:s2\""));
+
+        // Empty secret (neither primary nor extras) omits broker example cleanly.
+        let mut empty = sample_secret("s3", "待填凭据", None);
+        empty.has_secret = false;
+        empty.extra_secret_labels.clear();
+        let empty_text = format_vault_entry_for_agent(&empty);
+        assert!(empty_text.contains("当前条目未保存密文"));
+        assert!(!empty_text.contains("aio_exec_with_secrets"));
+
+        // Non-secret Command entry includes command text and no vault_id / broker note.
+        let mut cmd_entry = sample_secret("c1", "查看日志", None);
+        cmd_entry.kind = VaultEntryKind::Command;
+        cmd_entry.content = "kubectl logs -f app".into();
+        let cmd_text = format_vault_entry_for_agent(&cmd_entry);
+        assert!(cmd_text.contains("kubectl logs -f app"));
+        assert!(!cmd_text.contains("vault_id:"));
     }
 }

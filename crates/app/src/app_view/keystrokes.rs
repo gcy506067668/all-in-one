@@ -735,6 +735,7 @@ mod composer_history_tests {
             wire_text: None,
             vault_refs: Vec::new(),
             referenced_session_ids: Vec::new(),
+            authorized_creds: Vec::new(),
             image_paths: Vec::new(),
         }
     }

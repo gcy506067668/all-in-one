@@ -19,9 +19,10 @@ pub use kernel::{DbKernel, DbPreset};
 pub use redis_engine::{
     ConnectionType, RedisCommandOutput, RedisDeployMode, RedisEngine, RedisKeyDetail,
     RedisKeySummary, RedisKeyTreeNode, RedisScanPage, RedisSource, RedisValue, build_key_tree,
-    is_mutating_redis_command, tokenize_redis_command,
+    extract_redis_url_passwords, is_mutating_redis_command, sanitize_connection_url,
+    tokenize_redis_command,
 };
-pub use safety::{SqlRisk, classify_sql_risk};
+pub use safety::{SqlRisk, classify_sql_risk, is_strictly_read_only_sql};
 pub use secrets::DbSecretStore;
 pub use ssh_bridge::{MappedSshTunnel, map_aio_host_to_ssh};
 pub use state::{

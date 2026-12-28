@@ -1,4 +1,4 @@
-use std::sync::Weak;
+use std::sync::{Arc, Weak};
 
 use serde_json::{Value, json};
 
@@ -10,7 +10,7 @@ use crate::service::WorkbenchService;
 pub(crate) async fn dispatch_mcp_http_payload(
     auth_header: &str,
     body: &str,
-    registry: &McpTokenRegistry,
+    registry: &Arc<McpTokenRegistry>,
     weak_svc: &Weak<WorkbenchService>,
 ) -> (u16, String) {
     let provided = auth_header

@@ -8,6 +8,6 @@ pub mod storage;
 pub mod sys_metrics;
 pub mod worktree;
 
-pub use env::{CommandOutput, EnvOverlay, ExecutionEnv, ProcessHandle};
-pub use secrets::OsSecretStore;
+pub use env::{BoundedCommandOutput, CommandOutput, EnvOverlay, ExecutionEnv, ProcessHandle};
+pub use secrets::{OsSecretStore, Zeroizing};
 pub use storage::Database;

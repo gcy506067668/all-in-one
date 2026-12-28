@@ -273,6 +273,8 @@ pub struct QueuedPrompt {
     pub vault_refs: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub referenced_session_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub authorized_creds: Vec<crate::remote::AuthorizedCredentialRef>,
     pub image_paths: Vec<String>,
 }
 
@@ -461,6 +463,13 @@ pub enum WorkbenchEvent {
     },
     TodosChanged,
     RemoteStatusChanged,
+    /// Emitted when `open_session` discovers enabled project-scoped MCP server definitions
+    /// inside an untrusted repository so the UI can ask the user for explicit per-project trust.
+    ProjectMcpTrustRequired {
+        project_id: String,
+        project_name: String,
+        server_names: Vec<String>,
+    },
 }
 
 /// Applies an incoming `AgentEvent` onto the in-memory `SessionViewSnapshot`.

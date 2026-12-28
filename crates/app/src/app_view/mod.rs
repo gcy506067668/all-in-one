@@ -777,7 +777,8 @@ impl AioApp {
                                 String,
                                 Option<String>,
                                 Option<String>,
-                            )>| {
+                            )>,
+                            mcp_trust_requests: &mut Vec<(String, String, Vec<String>)>| {
                 match ev {
                     WorkbenchEvent::ProjectsChanged => {
                         *projects_changed = true;
@@ -821,6 +822,13 @@ impl AioApp {
                     WorkbenchEvent::RemoteStatusChanged => {
                         *remote_status_changed = true;
                     }
+                    WorkbenchEvent::ProjectMcpTrustRequired {
+                        project_id,
+                        project_name,
+                        server_names,
+                    } => {
+                        mcp_trust_requests.push((project_id, project_name, server_names));
+                    }
                 }
             };
 
@@ -846,6 +854,7 @@ impl AioApp {
                 let mut auto_switched: Vec<(String, AgentKind, usize, bool)> = Vec::new();
                 let mut wiki_raw_captured: Vec<(String, Option<String>, Option<String>)> =
                     Vec::new();
+                let mut mcp_trust_requests: Vec<(String, String, Vec<String>)> = Vec::new();
                 let mut closed = false;
 
                 // Block with zero CPU wakeups when idle until at least one workbench event arrives.
@@ -862,6 +871,7 @@ impl AioApp {
                         &mut updated_sessions,
                         &mut auto_switched,
                         &mut wiki_raw_captured,
+                        &mut mcp_trust_requests,
                     ),
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         sessions_changed = true;
@@ -884,6 +894,7 @@ impl AioApp {
                             &mut updated_sessions,
                             &mut auto_switched,
                             &mut wiki_raw_captured,
+                            &mut mcp_trust_requests,
                         ),
                         Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
                             sessions_changed = true;
@@ -915,6 +926,18 @@ impl AioApp {
                     }
                     for (rel_path, src_pid, src_sid) in wiki_raw_captured {
                         app.dispatch_wiki_auto_cluster_from_raw(rel_path, src_pid, src_sid, cx);
+                    }
+                    if app.active_modal.is_none()
+                        && let Some((project_id, project_name, server_names)) =
+                            mcp_trust_requests.into_iter().last()
+                        && !app.service.is_project_mcp_trusted(&project_id)
+                    {
+                        app.active_modal = Some(ActiveModal::ConfirmProjectMcpTrust {
+                            project_id,
+                            project_name,
+                            server_names,
+                        });
+                        cx.notify();
                     }
                     let had_auto_switch = !auto_switched.is_empty();
                     for (sid, to, inherited, fallback) in auto_switched {

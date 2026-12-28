@@ -210,7 +210,7 @@ impl AioApp {
             .clone()
             .update(cx, |st, cx| st.focus(window, cx));
         let toast = if entry.kind == VaultEntryKind::Secret {
-            format!("已脱敏挂载凭据「{}」（发送时自动提供给 AI）", entry.title)
+            format!("已脱敏挂载凭据「{}」（凭据由本地 MCP 托管执行，不传明文）", entry.title)
         } else {
             format!("已挂载片段「{}」（发送时提供给 AI）", entry.title)
         };

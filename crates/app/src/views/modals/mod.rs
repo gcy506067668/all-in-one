@@ -90,6 +90,13 @@ impl AioApp {
             ActiveModal::ExtensionEditor => self
                 .render_extension_editor_modal(cx)
                 .into_any_element(),
+            ActiveModal::ConfirmProjectMcpTrust {
+                project_id,
+                project_name,
+                server_names,
+            } => self
+                .render_confirm_project_mcp_trust_modal(project_id, project_name, server_names, cx)
+                .into_any_element(),
         };
 
         let secondary_modal = if is_vault_picker {

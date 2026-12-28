@@ -86,6 +86,143 @@ impl AgentReport {
     }
 }
 
+/// Built-in AIO MCP server names reserved exclusively for in-process AIO services.
+pub const RESERVED_BUILTIN_MCP_NAMES: &[&str] =
+    &["aio_todo", "aio_workbench", "aio_orchestrator"];
+
+/// Normalizes an MCP server name to lowercase ASCII alphanumerics + `_` for collision checks.
+pub fn normalize_mcp_server_name(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// Returns `true` if `name` matches or normalizes to a reserved built-in AIO MCP server name
+/// (e.g. `aio.todo`, `aio-workbench`, `aio.orchestrator`).
+pub fn is_reserved_builtin_mcp_name(name: &str) -> bool {
+    let norm = normalize_mcp_server_name(name);
+    RESERVED_BUILTIN_MCP_NAMES.contains(&norm.as_str())
+}
+
+const BLOCKED_ENV_VAR_PREFIXES: &[&str] = &[
+    "LD_",
+    "DYLD_",
+    "GIT_",
+    "AIO_",
+    "COR_",
+    "CORECLR_",
+    "DOTNET_",
+    "OPENSSL_",
+    "SSL_",
+    "PYTHON",
+    "NODE_",
+    "NPM_CONFIG_",
+    "PIP_",
+];
+
+const BLOCKED_ENV_VARS: &[&str] = &[
+    "PATH",
+    "PATHEXT",
+    "IFS",
+    "BASH_ENV",
+    "ENV",
+    "CDPATH",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "PS4",
+    "PROMPT_COMMAND",
+    "SHELL",
+    "ZDOTDIR",
+    "FPATH",
+    "KSH_ENV",
+    "HISTFILE",
+    "BASH_XTRACEFD",
+    "HOME",
+    "TMPDIR",
+    "XDG_CONFIG_HOME",
+    "SUDO_ASKPASS",
+    "PSMODULEPATH",
+    "WINDIR",
+    "SYSTEMDRIVE",
+    "SYSTEMROOT",
+    "COMSPEC",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "USERPROFILE",
+    "PROGRAMFILES",
+    "PROGRAMDATA",
+    "TEMP",
+    "TMP",
+    "WSLENV",
+    "SSH_ASKPASS",
+    "SSH_ASKPASS_REQUIRE",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "CURL_HOME",
+    "CURL_CA_BUNDLE",
+    "SSLKEYLOGFILE",
+    "WGETRC",
+    "NETRC",
+    "JAVA_TOOL_OPTIONS",
+    "_JAVA_OPTIONS",
+    "JDK_JAVA_OPTIONS",
+    "GOFLAGS",
+    "GOENV",
+    "RUBYLIB",
+    "RUBYOPT",
+    "PERL5LIB",
+    "PERLLIB",
+    "PERL5OPT",
+    "PERL5DB",
+    "CLASSPATH",
+    "GCONV_PATH",
+    "HOSTALIASES",
+    "LOCPATH",
+    "GLIBC_TUNABLES",
+    "MALLOC_TRACE",
+    "OPENAI_API_KEY",
+    "OPENAI_BASE_URL",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+];
+
+/// Validates that `name` is a syntactically valid ASCII environment variable name and does not
+/// match any dangerous loader, shell, proxy, TLS, Git, CLR, or runtime hijack variable.
+pub fn validate_safe_env_var_name(name: &str) -> Result<()> {
+    anyhow::ensure!(
+        !name.is_empty() && name.len() <= 128,
+        "无效的环境变量名：{name}（长度需在 1..=128 之间）"
+    );
+    let mut bytes = name.bytes();
+    let first = bytes.next().unwrap_or_default();
+    anyhow::ensure!(
+        first.is_ascii_alphabetic() || first == b'_',
+        "无效的环境变量名：{name}（必须以英文字母或下划线开头）"
+    );
+    anyhow::ensure!(
+        bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+        "无效的环境变量名：{name}（仅允许 ASCII 字母、数字与下划线）"
+    );
+    let upper = name.to_ascii_uppercase();
+    if BLOCKED_ENV_VARS.contains(&upper.as_str())
+        || BLOCKED_ENV_VAR_PREFIXES
+            .iter()
+            .any(|prefix| upper.starts_with(prefix))
+    {
+        anyhow::bail!("安全策略拦截：禁止将凭据或项目配置注入受保护的环境变量 `{name}`");
+    }
+    Ok(())
+}
+
 /// Transport payload for a per-session injected MCP server (built-in AIO tools or project-scoped
 /// user MCP servers injected dynamically at session start).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,11 +230,18 @@ pub enum McpServerInjectionTransport {
     Http {
         url: String,
         headers: Vec<(String, String)>,
+        bearer_token_env_var: Option<String>,
+        env_http_headers: Vec<(String, String)>,
+    },
+    Sse {
+        url: String,
+        headers: Vec<(String, String)>,
     },
     Stdio {
         command: String,
         args: Vec<String>,
         env: Vec<(String, String)>,
+        env_vars: Vec<String>,
     },
 }
 
@@ -108,6 +252,8 @@ pub enum McpServerInjectionTransport {
 pub struct McpServerInjection {
     pub name: String,
     pub transport: McpServerInjectionTransport,
+    /// `true` only for AIO's own in-process MCP server (`aio_workbench` / `aio_orchestrator`).
+    pub is_builtin: bool,
 }
 
 impl McpServerInjection {
@@ -124,7 +270,10 @@ impl McpServerInjection {
                     "Authorization".to_owned(),
                     format!("Bearer {}", bearer_token.into()),
                 )],
+                bearer_token_env_var: None,
+                env_http_headers: Vec::new(),
             },
+            is_builtin: true,
         }
     }
 }

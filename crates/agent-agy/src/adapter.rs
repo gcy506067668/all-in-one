@@ -207,11 +207,17 @@ fn append_servers(config: &Value, source: &str, report: &mut AgentReport) {
         return;
     };
     for (name, server) in servers {
+        if server["disabled"].as_bool() == Some(true) || server["enabled"].as_bool() == Some(false)
+        {
+            continue;
+        }
         if report.servers.iter().any(|s| s.name == *name) {
             continue;
         }
         let transport = if server["command"].is_string() {
             "stdio"
+        } else if server["type"].as_str().is_some_and(|t| t.eq_ignore_ascii_case("sse")) {
+            "SSE"
         } else if server["url"].is_string() || server["serverUrl"].is_string() {
             "HTTP"
         } else {

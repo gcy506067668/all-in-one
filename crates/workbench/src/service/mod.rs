@@ -9,7 +9,7 @@ pub use commands::{CommandOutcome, SessionCommand};
 pub use media::{is_image_path, normalize_image_payload};
 pub use workspace::list_workspace_files;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
@@ -73,6 +73,8 @@ struct LiveSession {
     native_session_id: String,
 }
 
+const TRUSTED_MCP_PROJECTS_KV_KEY: &str = "workbench.trusted_mcp_projects.v1";
+
 /// Structured prompt dispatch payload replacing telescoping multi-argument helpers.
 #[derive(Debug, Clone)]
 pub struct PromptRequest {
@@ -81,6 +83,7 @@ pub struct PromptRequest {
     pub wire_text: String,
     pub vault_refs: Vec<String>,
     pub referenced_session_ids: Vec<String>,
+    pub authorized_creds: Vec<crate::remote::AuthorizedCredentialRef>,
     pub image_paths: Vec<String>,
     pub delivery: PromptDelivery,
 }
@@ -94,6 +97,7 @@ impl PromptRequest {
             display_text: text,
             vault_refs: Vec::new(),
             referenced_session_ids: Vec::new(),
+            authorized_creds: Vec::new(),
             image_paths: Vec::new(),
             delivery: PromptDelivery::QueueIfBusy,
         }
@@ -111,6 +115,7 @@ impl PromptRequest {
             wire_text,
             vault_refs: queued.vault_refs,
             referenced_session_ids: queued.referenced_session_ids,
+            authorized_creds: queued.authorized_creds,
             image_paths: queued.image_paths,
             delivery,
         }
@@ -128,6 +133,14 @@ impl PromptRequest {
 
     pub fn with_referenced_sessions(mut self, ids: Vec<String>) -> Self {
         self.referenced_session_ids = ids;
+        self
+    }
+
+    pub fn with_authorized_credentials(
+        mut self,
+        creds: Vec<crate::remote::AuthorizedCredentialRef>,
+    ) -> Self {
+        self.authorized_creds = creds;
         self
     }
 
@@ -197,6 +210,9 @@ pub struct WorkbenchService {
     daily_token_usage:
         RwLock<std::collections::BTreeMap<(String, &'static str), DailyTokenUsageRecord>>,
     pub(crate) remote: crate::remote::RemoteBridge,
+    db_kernel: Arc<aio_db::DbKernel>,
+    trusted_mcp_projects: RwLock<HashSet<String>>,
+    extension_config_epoch: std::sync::atomic::AtomicU64,
     hosts_cache: RwLock<Option<Vec<aio_platform::ssh::Host>>>,
     pub(crate) persistence: persistence::SessionPersistence,
     connecting: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -292,6 +308,21 @@ impl WorkbenchService {
         let initial_revisions: HashMap<String, u64> =
             sessions_map.keys().map(|id| (id.clone(), 0)).collect();
 
+        let db_kernel = if is_in_memory {
+            let isolated_dir = std::env::temp_dir()
+                .join(format!("aio-test-db-{}", uuid::Uuid::new_v4().simple()));
+            Arc::new(aio_db::DbKernel::new(isolated_dir))
+        } else {
+            Arc::new(aio_db::DbKernel::new(aio_db::DbKernel::default_data_dir()))
+        };
+        let trusted_mcp_projects: HashSet<String> = repo
+            .database()
+            .get_kv(TRUSTED_MCP_PROJECTS_KV_KEY)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<HashSet<String>>(&raw).ok())
+            .unwrap_or_default();
+
         let service = Arc::new(Self {
             repo,
             runtime,
@@ -309,6 +340,9 @@ impl WorkbenchService {
             todos: RwLock::new(todos),
             daily_token_usage: RwLock::new(daily_token_usage),
             remote,
+            db_kernel,
+            trusted_mcp_projects: RwLock::new(trusted_mcp_projects),
+            extension_config_epoch: std::sync::atomic::AtomicU64::new(0),
             hosts_cache: RwLock::new(None),
             persistence: persistence::SessionPersistence::new(initial_revisions),
             connecting: Default::default(),
@@ -332,6 +366,44 @@ impl WorkbenchService {
 
     pub fn database(&self) -> &Database {
         self.repo.database()
+    }
+
+    /// Returns the single process-wide [`aio_db::DbKernel`] shared between the SQL Workbench UI
+    /// and local MCP database broker tools so pool state and edits never drift.
+    pub fn db_kernel(&self) -> Arc<aio_db::DbKernel> {
+        Arc::clone(&self.db_kernel)
+    }
+
+    /// Returns `true` if `project_id` has been explicitly trusted for project-scoped MCP
+    /// injection (automatically granted when saved via AIO Settings, or after user confirmation).
+    pub fn is_project_mcp_trusted(&self, project_id: &str) -> bool {
+        self.trusted_mcp_projects
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(project_id)
+    }
+
+    /// Marks `project_id` as trusted for project-scoped MCP injection, persists the decision in
+    /// SQLite, and disconnects idle sessions in that project so they immediately pick up the MCPs.
+    pub fn trust_project_mcp(&self, project_id: &str) -> Result<(usize, usize)> {
+        let mut set = self
+            .trusted_mcp_projects
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let inserted = set.insert(project_id.to_owned());
+        if inserted {
+            let serialized = serde_json::to_string(&*set)?;
+            self.repo
+                .database()
+                .set_kv(TRUSTED_MCP_PROJECTS_KV_KEY, &serialized)?;
+        }
+        drop(set);
+        let scope = crate::extensions::ExtensionScope::Project {
+            project_id: project_id.to_owned(),
+            project_name: String::new(),
+            root_path: String::new(),
+        };
+        Ok(self.disconnect_idle_sessions_for_extension_scope(&ExecutionEnv::Local, &scope))
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<WorkbenchEvent> {
@@ -744,6 +816,13 @@ impl WorkbenchService {
                 s.record.pinned = false;
             }
         });
+        if archived {
+            self.remote
+                .mcp_hub
+                .clear_credentials(&crate::remote::mcp_server::CredentialGrantOwner::Session(
+                    session_id.to_owned(),
+                ));
+        }
         self.persist_session_record(session_id);
         self.session_record(session_id)
             .ok_or_else(|| anyhow!("会话不存在"))
@@ -1439,140 +1518,206 @@ impl WorkbenchService {
         let project = self.get_project(&record.project_id).context("项目不存在")?;
         let kind = record.agent_kind;
         let binary = self.binary(kind, &project.env).await?;
+        let ext_epoch = self
+            .extension_config_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
+        let mut issued_session_token = false;
         let mut injected_mcp = if record.project_id == crate::remote::BOT_PROJECT_ID {
             vec![
                 self.remote
                     .mcp_hub
-                    .injection_for_env(&project.env, self)
+                    .injection_for_bot(&project.env, self)
                     .await?,
             ]
         } else {
-            // Always mount the per-session local MCP server so zero-plaintext credential broker
-            // tools (`aio_ssh_exec`, `aio_db_query`, `aio_exec_with_secrets`) and `aio_wiki_save_raw`
-            // are available on every coding/wiki session; `aio_todo_*` tools remain gated by
-            // `AgentSettings::todo_mcp_enabled` inside the MCP server.
+            // Always mount the per-session `aio_workbench` local MCP server so zero-plaintext
+            // credential broker tools and `aio_wiki_save_raw` are available on every coding/wiki
+            // session; `aio_todo_*` tools remain gated by `AgentSettings::todo_mcp_enabled`.
             match self
                 .remote
                 .mcp_hub
-                .injection_for_session_todo(&project.env, self, &record.id, &record.project_id)
+                .injection_for_session(&project.env, self, &record.id, &record.project_id)
                 .await
             {
-                Ok(inj) => vec![inj],
+                Ok(inj) => {
+                    issued_session_token = true;
+                    vec![inj]
+                }
                 Err(err) => {
                     tracing::warn!(
                         session_id = %record.id,
                         %err,
                         "failed to mount session local MCP; continuing without built-in tools"
                     );
+                    self.mutate_session(&record.id, |s| {
+                        s.push_timeline(TimelineItem::SystemNotice {
+                            level: NoticeLevel::Warning,
+                            message: format!(
+                                "内置本地 MCP 服务启动失败，@主机/@数据库/@密钥库托管执行与需求池工具暂不可用：{err}"
+                            ),
+                        });
+                    });
                     Vec::new()
                 }
             }
         };
-        if !crate::remote::is_internal_project_id(&record.project_id) {
-            let mut candidate_roots = Vec::with_capacity(2);
-            if !record.cwd.trim().is_empty() && record.cwd != project.root_path {
-                candidate_roots.push(record.cwd.as_str());
-            }
-            candidate_roots.push(project.root_path.as_str());
-            for root in candidate_roots {
-                let project_mcps =
-                    crate::extensions::load_project_mcp_injections(&project.env, root, kind).await;
-                for srv in project_mcps {
-                    if !injected_mcp.iter().any(|existing| existing.name == srv.name) {
-                        injected_mcp.push(srv);
+
+        let result = async {
+            if !crate::remote::is_internal_project_id(&record.project_id) {
+                let mut candidate_roots = Vec::with_capacity(2);
+                if !record.cwd.trim().is_empty() && record.cwd != project.root_path {
+                    candidate_roots.push(record.cwd.clone());
+                }
+                candidate_roots.push(project.root_path.clone());
+                let loaded = crate::extensions::load_project_mcp_injections_for_roots(
+                    &project.env,
+                    &candidate_roots,
+                    kind,
+                )
+                .await;
+                for warning in loaded.warnings {
+                    self.mutate_session(&record.id, |s| {
+                        s.push_timeline(TimelineItem::SystemNotice {
+                            level: NoticeLevel::Warning,
+                            message: warning,
+                        });
+                    });
+                }
+                if !loaded.servers.is_empty() {
+                    if self.is_project_mcp_trusted(&project.id) {
+                        for srv in loaded.servers {
+                            if !injected_mcp.iter().any(|existing| existing.name == srv.name) {
+                                injected_mcp.push(srv);
+                            }
+                        }
+                    } else {
+                        let names: Vec<String> =
+                            loaded.servers.iter().map(|s| s.name.clone()).collect();
+                        self.mutate_session(&record.id, |s| {
+                            s.push_timeline(TimelineItem::SystemNotice {
+                                level: NoticeLevel::Warning,
+                                message: format!(
+                                    "检测到项目级 MCP 配置（{}），但项目「{}」尚未信任；出于安全考虑本次未自动注入，请在弹窗或设置中确认信任后自动生效。",
+                                    names.join("、"),
+                                    project.name
+                                ),
+                            });
+                        });
+                        let _ = self.events_tx.send(WorkbenchEvent::ProjectMcpTrustRequired {
+                            project_id: project.id.clone(),
+                            project_name: project.name.clone(),
+                            server_names: names,
+                        });
                     }
                 }
             }
-        }
-        let target = self
-            .agent_target(kind, &project.env, &binary, &record.cwd)
-            .with_mcp_servers(&injected_mcp);
-        let Connection { client, mut events } = self.provider(kind).connect(target).await?;
-        let config = client
-            .start(&record.cwd, record.native_session_id.as_deref())
-            .await?;
+            let target = self
+                .agent_target(kind, &project.env, &binary, &record.cwd)
+                .with_mcp_servers(&injected_mcp);
+            let Connection { client, mut events } = self.provider(kind).connect(target).await?;
+            let config = client
+                .start(&record.cwd, record.native_session_id.as_deref())
+                .await?;
 
-        // Buffer the replay until initialization and all saved settings have succeeded.
-        // A failed resume must leave the user's local timeline intact.
-        let mut initial = Vec::new();
-        while let Ok(event) = events.try_recv() {
-            initial.push(event);
-        }
-        let native_id = initial
-            .iter()
-            .find_map(|event| match event {
-                AgentEvent::SessionInitialized { session_id, .. } => Some(session_id.clone()),
-                _ => None,
-            })
-            .context("Agent 未返回会话 ID")?;
-        for (key, saved, current) in [
-            (ConfigKey::Mode, &record.mode_id, &config.mode),
-            (ConfigKey::Model, &record.model_id, &config.model),
-            (
-                ConfigKey::ThoughtLevel,
-                &record.thought_level,
-                &config.thought_level,
-            ),
-        ] {
-            if let Some(value) = saved
-                && saved != current
-                && let Err(err) = client.configure(&native_id, key, value).await
-            {
-                // Keep server choices available so a rejected default can be corrected.
-                self.mutate_session(&record.id, |s| {
-                    s.config.available_modes = config.available_modes.clone();
-                    s.config.available_models = config.available_models.clone();
-                    s.config.available_thought_levels = config.available_thought_levels.clone();
-                });
-                return Err(err).context("恢复会话参数失败，请检查本会话的审批、模型和推理选项");
+            // Buffer the replay until initialization and all saved settings have succeeded.
+            // A failed resume must leave the user's local timeline intact.
+            let mut initial = Vec::new();
+            while let Ok(event) = events.try_recv() {
+                initial.push(event);
             }
-        }
-        while let Ok(event) = events.try_recv() {
-            initial.push(event);
-        }
-        anyhow::ensure!(
-            !initial
+            let native_id = initial
                 .iter()
-                .any(|e| matches!(e, AgentEvent::ProcessExited { .. })),
-            "Agent 已退出"
-        );
-        if let Some(tier) = initial.iter().find_map(|event| match event {
-            AgentEvent::SessionInitialized { tier_name, .. } => tier_name.clone(),
-            _ => None,
-        }) {
-            self.set_tier(kind, &project.id, tier);
-        }
-
-        let sid = record.id.clone();
-        self.require_enabled(kind)?;
-        {
-            let mut live = self.live.write().unwrap();
-            let mut sessions = self.sessions.write().unwrap();
-            let snapshot = sessions.get_mut(&sid).context("会话已删除")?;
-            anyhow::ensure!(
-                snapshot.record.status == SessionStatus::Connecting,
-                "连接已取消"
-            );
-            // Local SQLite timeline is authoritative once populated: it holds multi-agent turns,
-            // AgentSwitched dividers, masked vault badges, and clean display text (never raw
-            // `<handoff_context>` wire prompts). Only hydrate from backend replay when the local
-            // timeline is still empty (e.g. freshly imported native session).
-            let preserve_local_timeline =
-                record.native_session_id.is_some() && !snapshot.timeline.is_empty();
-            for event in initial {
-                if preserve_local_timeline && is_replay_timeline_event(&event) {
-                    continue;
+                .find_map(|event| match event {
+                    AgentEvent::SessionInitialized { session_id, .. } => Some(session_id.clone()),
+                    _ => None,
+                })
+                .context("Agent 未返回会话 ID")?;
+            for (key, saved, current) in [
+                (ConfigKey::Mode, &record.mode_id, &config.mode),
+                (ConfigKey::Model, &record.model_id, &config.model),
+                (
+                    ConfigKey::ThoughtLevel,
+                    &record.thought_level,
+                    &config.thought_level,
+                ),
+            ] {
+                if let Some(value) = saved
+                    && saved != current
+                    && let Err(err) = client.configure(&native_id, key, value).await
+                {
+                    self.mutate_session(&record.id, |s| {
+                        s.config.available_modes = config.available_modes.clone();
+                        s.config.available_models = config.available_models.clone();
+                        s.config.available_thought_levels = config.available_thought_levels.clone();
+                    });
+                    return Err(err).context("恢复会话参数失败，请检查本会话的审批、模型和推理选项");
                 }
-                apply_agent_event(snapshot, &event);
             }
-            live.insert(
-                sid.clone(),
-                LiveSession {
-                    client: client.clone(),
-                    native_session_id: native_id,
-                },
+            while let Ok(event) = events.try_recv() {
+                initial.push(event);
+            }
+            anyhow::ensure!(
+                !initial
+                    .iter()
+                    .any(|e| matches!(e, AgentEvent::ProcessExited { .. })),
+                "Agent 已退出"
             );
+            if let Some(tier) = initial.iter().find_map(|event| match event {
+                AgentEvent::SessionInitialized { tier_name, .. } => tier_name.clone(),
+                _ => None,
+            }) {
+                self.set_tier(kind, &project.id, tier);
+            }
+
+            let sid = record.id.clone();
+            self.require_enabled(kind)?;
+            {
+                let mut live = self.live.write().unwrap();
+                let mut sessions = self.sessions.write().unwrap();
+                let snapshot = sessions.get_mut(&sid).context("会话已删除")?;
+                anyhow::ensure!(
+                    snapshot.record.status == SessionStatus::Connecting,
+                    "连接已取消"
+                );
+                let preserve_local_timeline =
+                    record.native_session_id.is_some() && !snapshot.timeline.is_empty();
+                for event in initial {
+                    if preserve_local_timeline && is_replay_timeline_event(&event) {
+                        continue;
+                    }
+                    apply_agent_event(snapshot, &event);
+                }
+                if self
+                    .extension_config_epoch
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    != ext_epoch
+                {
+                    snapshot.push_timeline(TimelineItem::SystemNotice {
+                        level: NoticeLevel::Info,
+                        message: "会话启动期间扩展配置发生变更，若需加载最新 MCP 请在当前轮次后重连或新建会话。".to_owned(),
+                    });
+                }
+                live.insert(
+                    sid.clone(),
+                    LiveSession {
+                        client: client.clone(),
+                        native_session_id: native_id,
+                    },
+                );
+            }
+            Ok((sid, client, events))
         }
+        .await;
+
+        let (sid, client, mut events) = match result {
+            Ok(ok) => ok,
+            Err(err) => {
+                if issued_session_token {
+                    self.remote.mcp_hub.revoke_session_token(&record.id);
+                }
+                return Err(err);
+            }
+        };
         self.persist_session(&sid);
         let _ = self.events_tx.send(WorkbenchEvent::SessionUpdated {
             session_id: sid.clone(),
@@ -1799,6 +1944,7 @@ impl WorkbenchService {
             wire_text,
             vault_refs,
             referenced_session_ids,
+            authorized_creds,
             image_paths,
             delivery,
         } = req;
@@ -1843,6 +1989,7 @@ impl WorkbenchService {
                         wire_text: wire_opt,
                         vault_refs,
                         referenced_session_ids,
+                        authorized_creds,
                         image_paths,
                     });
                 });
@@ -1858,6 +2005,7 @@ impl WorkbenchService {
                             wire_text: wire_opt,
                             vault_refs,
                             referenced_session_ids,
+                            authorized_creds,
                             image_paths,
                         },
                     );
@@ -1881,6 +2029,7 @@ impl WorkbenchService {
                     wire_text,
                     vault_refs,
                     referenced_session_ids,
+                    authorized_creds,
                     image_paths,
                 )
                 .await
@@ -1927,16 +2076,11 @@ impl WorkbenchService {
         session_id: &str,
         prompt: QueuedPrompt,
     ) -> PromptDispatchOutcome {
-        let wire = prompt.wire_text.unwrap_or_else(|| prompt.text.clone());
-        self.spawn_send_prompt_with_sessions(
-            session_id.to_string(),
-            prompt.text,
-            wire,
-            prompt.vault_refs,
-            prompt.referenced_session_ids,
-            prompt.image_paths,
+        self.dispatch_prompt(PromptRequest::from_queued(
+            session_id,
+            prompt,
             PromptDelivery::SteerImmediate,
-        )
+        ))
     }
 
     /// Atomically moves `from_id` to `target_id`'s position within `session_id`'s pending queue.
@@ -2021,6 +2165,7 @@ impl WorkbenchService {
         popped
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn send_prompt_inner(
         self: &Arc<Self>,
         session_id: &str,
@@ -2028,6 +2173,7 @@ impl WorkbenchService {
         wire_text: String,
         vault_refs: Vec<String>,
         referenced_session_ids: Vec<String>,
+        authorized_creds: Vec<crate::remote::AuthorizedCredentialRef>,
         image_paths: Vec<String>,
     ) -> Result<()> {
         let (project, snap_before) = {
@@ -2133,6 +2279,12 @@ impl WorkbenchService {
                 .ok_or_else(|| anyhow!("session disconnected"))?;
             (Arc::clone(&live.client), live.native_session_id.clone())
         };
+
+        // Grant credential authorizations strictly when the prompt actually dispatches (never
+        // while merely queued, preventing active-turn escalation and recall/delete leakage).
+        if !authorized_creds.is_empty() {
+            self.authorize_session_credentials(session_id, &authorized_creds);
+        }
 
         client
             .prompt(
@@ -2343,7 +2495,8 @@ impl WorkbenchService {
     }
 
     /// Explicitly authorizes the given credential references (`@主机` / `@数据库` / `@密钥库`)
-    /// for use by zero-plaintext local MCP broker tools inside `session_id`.
+    /// for use by zero-plaintext local MCP broker tools inside `session_id` (or `BotWorkspace`
+    /// when `session_id` belongs to `BOT_PROJECT_ID`).
     pub fn authorize_session_credentials(
         &self,
         session_id: &str,
@@ -2352,21 +2505,19 @@ impl WorkbenchService {
         if creds.is_empty() {
             return;
         }
-        self.remote
-            .mcp_hub
-            .authorize_session_credentials(session_id, creds);
-        if self
+        let owner = if self
             .session_record(session_id)
             .is_some_and(|r| r.project_id == crate::remote::BOT_PROJECT_ID)
         {
-            self.remote
-                .mcp_hub
-                .authorize_session_credentials(crate::remote::BOT_PROJECT_ID, creds);
-        }
+            crate::remote::mcp_server::CredentialGrantOwner::BotWorkspace
+        } else {
+            crate::remote::mcp_server::CredentialGrantOwner::Session(session_id.to_owned())
+        };
+        self.remote.mcp_hub.grant_credentials(owner, creds);
     }
 
     fn disconnect_session_inner(&self, session_id: &str) -> Option<LiveSession> {
-        self.remote.mcp_hub.revoke_session(session_id);
+        self.remote.mcp_hub.revoke_session_token(session_id);
         self.in_flight_turns.lock().unwrap().remove(session_id);
         self.cancel_requested_at.lock().unwrap().remove(session_id);
         let live = self.live.write().expect("live lock").remove(session_id);
@@ -2387,49 +2538,93 @@ impl WorkbenchService {
     }
 
     /// Disconnects idle live sessions matching `(env, scope)` after MCP/Skill config changes so
-    /// their next prompt automatically reconnects with the updated MCP servers. Active running
-    /// sessions are left untouched; returns `(disconnected_idle_count, active_running_count)`.
+    /// their next prompt automatically reconnects with the updated MCP servers. Active running,
+    /// connecting, or in-flight-dispatch sessions are left untouched; returns
+    /// `(disconnected_idle_count, active_running_count)`.
     pub fn disconnect_idle_sessions_for_extension_scope(
         &self,
         env: &ExecutionEnv,
         scope: &crate::extensions::ExtensionScope,
     ) -> (usize, usize) {
-        let live_ids: Vec<String> = self
+        self.extension_config_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+
+        let mut candidate_ids: HashSet<String> = self
             .live
             .read()
             .expect("live lock")
             .keys()
             .cloned()
             .collect();
+        // Also inspect sessions currently in `Connecting` state (mid-`open_session`).
+        for sid in self.sessions.read().expect("sessions lock").keys() {
+            if self
+                .with_session(sid, |s| s.record.status == SessionStatus::Connecting)
+                .unwrap_or(false)
+            {
+                candidate_ids.insert(sid.clone());
+            }
+        }
+
+        let in_flight_snapshot: HashSet<String> = self
+            .in_flight_turns
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|&(_, &cnt)| cnt > 0)
+            .map(|(sid, _)| sid.clone())
+            .collect();
+
         let mut to_disconnect = Vec::new();
         let mut active_running = 0usize;
-        for sid in live_ids {
-            let Some(snap) = self.session_snapshot(&sid) else {
+        for sid in candidate_ids {
+            let Some((project_id, status)) =
+                self.with_session(&sid, |s| (s.record.project_id.clone(), s.record.status))
+            else {
                 continue;
             };
             let matches_scope = match scope {
                 crate::extensions::ExtensionScope::Global => self
-                    .get_project(&snap.record.project_id)
+                    .get_project(&project_id)
                     .is_some_and(|p| p.env == *env),
-                crate::extensions::ExtensionScope::Project { project_id, .. } => {
-                    snap.record.project_id == *project_id
+                crate::extensions::ExtensionScope::Project { project_id: pid, .. } => {
+                    project_id == *pid
                 }
             };
             if !matches_scope {
                 continue;
             }
-            if matches!(
-                snap.record.status,
-                SessionStatus::Running | SessionStatus::Connecting | SessionStatus::WaitingPermission
-            ) {
+            let is_busy = in_flight_snapshot.contains(&sid)
+                || matches!(
+                    status,
+                    SessionStatus::Running
+                        | SessionStatus::Connecting
+                        | SessionStatus::WaitingPermission
+                );
+            if is_busy {
                 active_running += 1;
             } else {
                 to_disconnect.push(sid);
             }
         }
-        let disconnected = to_disconnect.len();
+        let mut disconnected = 0usize;
         for sid in to_disconnect {
-            let _ = self.disconnect_session(&sid);
+            // Re-verify `in_flight_turns` right before disconnecting to narrow the TOCTOU window.
+            let busy_now = self
+                .in_flight_turns
+                .lock()
+                .unwrap()
+                .get(&sid)
+                .copied()
+                .unwrap_or(0)
+                > 0;
+            if busy_now {
+                active_running += 1;
+                continue;
+            }
+            if self.disconnect_session(&sid).is_ok() {
+                disconnected += 1;
+            }
         }
         (disconnected, active_running)
     }
@@ -2527,7 +2722,14 @@ impl WorkbenchService {
         // Always disconnect AND await child CLI shutdown first so Windows file locks on native
         // stores and git worktrees are released before deletion runs.
         self.disconnect_session_and_wait(session_id).await;
-        self.remote.mcp_hub.clear_session_credentials(session_id);
+        if snap
+            .as_ref()
+            .is_some_and(|s| s.record.project_id == crate::remote::BOT_PROJECT_ID)
+        {
+            self.remote
+                .mcp_hub
+                .clear_credentials(&crate::remote::mcp_server::CredentialGrantOwner::BotWorkspace);
+        }
 
         let mut report = RemoveSessionReport::default();
         if delete_native
@@ -2605,6 +2807,11 @@ impl WorkbenchService {
     }
 
     fn evict_session_state(&self, session_id: &str) {
+        self.remote
+            .mcp_hub
+            .clear_credentials(&crate::remote::mcp_server::CredentialGrantOwner::Session(
+                session_id.to_owned(),
+            ));
         self.connecting.lock().unwrap().remove(session_id);
         self.in_flight_turns.lock().unwrap().remove(session_id);
         self.cancel_requested_at.lock().unwrap().remove(session_id);
@@ -4221,6 +4428,7 @@ mod tests {
                 wire_text: None,
                 vault_refs: Vec::new(),
                 referenced_session_ids: Vec::new(),
+                authorized_creds: Vec::new(),
                 image_paths: Vec::new(),
             });
         });
@@ -4254,5 +4462,171 @@ mod tests {
                 .queued_prompts
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn credential_grants_defer_while_queued_and_revoke_on_archive_reset_and_delete() {
+        let db = Database::open_in_memory().expect("db");
+        let svc = WorkbenchService::new(db, tokio::runtime::Handle::current(), registry())
+            .expect("svc");
+        let project = svc
+            .add_project("sec-demo".into(), "/tmp/sec-demo".into(), ExecutionEnv::Local)
+            .expect("project");
+        let s1 = svc
+            .create_session(&project.id, AgentKind::Agy, Some("s1".into()), false, None, vec![])
+            .await
+            .unwrap();
+        let s2 = svc
+            .create_session(&project.id, AgentKind::Agy, Some("s2".into()), false, None, vec![])
+            .await
+            .unwrap();
+        let cred_db = crate::remote::AuthorizedCredentialRef::Database("db-prod".into());
+
+        // While s1 is busy, queueing a prompt carrying `authorized_creds` MUST NOT pre-authorize s1.
+        svc.mutate_session(&s1.id, |s| {
+            s.record.status = SessionStatus::Running;
+        });
+        let outcome = svc.dispatch_prompt(
+            PromptRequest::text(s1.id.clone(), "查一下生产库")
+                .with_authorized_credentials(vec![cred_db.clone()])
+                .with_delivery(PromptDelivery::QueueIfBusy),
+        );
+        assert_eq!(outcome, PromptDispatchOutcome::Queued);
+        assert!(
+            !svc.remote.mcp_hub.is_credential_granted_for_test(
+                &crate::remote::mcp_server::CredentialGrantOwner::Session(s1.id.clone()),
+                &cred_db,
+            ),
+            "queued prompt must not grant credentials before actual dispatch"
+        );
+        // Removing queued prompt leaves zero grant leakage.
+        let qid = svc.session_snapshot(&s1.id).unwrap().queued_prompts[0].id.clone();
+        svc.remove_queued_prompt(&s1.id, &qid);
+        assert!(svc.session_snapshot(&s1.id).unwrap().queued_prompts.is_empty());
+
+        // Direct grant on s1 is revoked on archive.
+        svc.authorize_session_credentials(&s1.id, std::slice::from_ref(&cred_db));
+        assert!(svc.remote.mcp_hub.is_credential_granted_for_test(
+            &crate::remote::mcp_server::CredentialGrantOwner::Session(s1.id.clone()),
+            &cred_db,
+        ));
+        svc.set_session_archived(&s1.id, true).unwrap();
+        assert!(!svc.remote.mcp_hub.is_credential_granted_for_test(
+            &crate::remote::mcp_server::CredentialGrantOwner::Session(s1.id.clone()),
+            &cred_db,
+        ));
+
+        // Grant on s2 is revoked when parent project is deleted (`evict_session_state`).
+        svc.authorize_session_credentials(&s2.id, std::slice::from_ref(&cred_db));
+        assert!(svc.remote.mcp_hub.is_credential_granted_for_test(
+            &crate::remote::mcp_server::CredentialGrantOwner::Session(s2.id.clone()),
+            &cred_db,
+        ));
+        svc.delete_project(&project.id).unwrap();
+        assert!(!svc.remote.mcp_hub.is_credential_granted_for_test(
+            &crate::remote::mcp_server::CredentialGrantOwner::Session(s2.id.clone()),
+            &cred_db,
+        ));
+
+        // Bot PROD grant is revoked immediately on `reset_bot_session`.
+        let bot = svc.ensure_active_bot_session().unwrap();
+        svc.authorize_session_credentials(&bot.id, std::slice::from_ref(&cred_db));
+        assert!(svc.remote.mcp_hub.is_credential_granted_for_test(
+            &crate::remote::mcp_server::CredentialGrantOwner::BotWorkspace,
+            &cred_db,
+        ));
+        svc.reset_bot_session(None).unwrap();
+        assert!(!svc.remote.mcp_hub.is_credential_granted_for_test(
+            &crate::remote::mcp_server::CredentialGrantOwner::BotWorkspace,
+            &cred_db,
+        ));
+    }
+
+    #[tokio::test]
+    async fn disconnect_idle_sessions_respects_scope_in_flight_turns_and_project_mcp_trust() {
+        struct DummyClient;
+        #[aio_agent::async_trait]
+        impl AgentClient for DummyClient {
+            async fn start(&self, _cwd: &str, _native_id: Option<&str>) -> Result<SessionConfigState> {
+                Ok(SessionConfigState::default())
+            }
+            async fn configure(&self, _id: &str, _k: ConfigKey, _v: &str) -> Result<()> {
+                Ok(())
+            }
+            async fn prompt(&self, _id: &str, _input: PromptInput) -> Result<()> {
+                Ok(())
+            }
+            fn cancel(&self, _id: &str) -> Result<()> {
+                Ok(())
+            }
+            fn respond_permission(&self, _id: RpcId, _opt: &str) -> Result<()> {
+                Ok(())
+            }
+            async fn shutdown(&self) {}
+        }
+
+        let db = Database::open_in_memory().expect("db");
+        let svc = WorkbenchService::new(db, tokio::runtime::Handle::current(), registry())
+            .expect("svc");
+        let p_local = svc
+            .add_project("local-p".into(), "/tmp/local-p".into(), ExecutionEnv::Local)
+            .unwrap();
+        let p_other = svc
+            .add_project(
+                "wsl-p".into(),
+                "/home/dev/wsl-p".into(),
+                ExecutionEnv::Wsl {
+                    distro: "Ubuntu-24.04".into(),
+                },
+            )
+            .unwrap();
+
+        let s_idle = svc
+            .create_session(&p_local.id, AgentKind::Agy, Some("idle".into()), false, None, vec![])
+            .await
+            .unwrap();
+        let s_in_flight = svc
+            .create_session(&p_local.id, AgentKind::Agy, Some("flight".into()), false, None, vec![])
+            .await
+            .unwrap();
+        let s_wsl = svc
+            .create_session(&p_other.id, AgentKind::Agy, Some("wsl".into()), false, None, vec![])
+            .await
+            .unwrap();
+
+        let dummy: Arc<dyn AgentClient> = Arc::new(DummyClient);
+        for sid in [&s_idle.id, &s_in_flight.id, &s_wsl.id] {
+            svc.live.write().unwrap().insert(
+                sid.clone(),
+                LiveSession {
+                    client: Arc::clone(&dummy),
+                    native_session_id: format!("nat-{sid}"),
+                },
+            );
+        }
+        // Mark `s_in_flight` as having an active in-flight turn even while `record.status` is still Idle.
+        svc.in_flight_turns
+            .lock()
+            .unwrap()
+            .insert(s_in_flight.id.clone(), 1);
+
+        // Project-scoped trust + disconnect affects only `p_local`: disconnects `s_idle`, keeps `s_in_flight` & `s_wsl`.
+        assert!(!svc.is_project_mcp_trusted(&p_local.id));
+        let (disconnected, active_running) = svc.trust_project_mcp(&p_local.id).unwrap();
+        assert!(svc.is_project_mcp_trusted(&p_local.id));
+        assert_eq!(disconnected, 1);
+        assert_eq!(active_running, 1);
+        assert!(!svc.live.read().unwrap().contains_key(&s_idle.id));
+        assert!(svc.live.read().unwrap().contains_key(&s_in_flight.id));
+        assert!(svc.live.read().unwrap().contains_key(&s_wsl.id));
+
+        // Global Local scope does not touch WSL sessions.
+        let (disc_global, active_global) = svc.disconnect_idle_sessions_for_extension_scope(
+            &ExecutionEnv::Local,
+            &crate::extensions::ExtensionScope::Global,
+        );
+        assert_eq!(disc_global, 0);
+        assert_eq!(active_global, 1);
+        assert!(svc.live.read().unwrap().contains_key(&s_wsl.id));
     }
 }
