@@ -32,7 +32,7 @@ use crate::theme::{
     ACCENT_RED_BORDER, ACCENT_RED_TEXT, BG_INPUT, BG_PANEL, BORDER_STRONG, BORDER_SUBTLE,
     IconName, ModalSize, RADIUS_MD, TEXT_MUTED, TEXT_PRIMARY, TEXT_PROSE, TEXT_SECONDARY,
     TypographyExt as _, c, compact_button, compact_danger_button, compact_primary_button, icon,
-    text_caption, text_micro, text_title, text_ui, tip,
+    primary_button, text_caption, text_micro, text_title, text_ui, tip,
 };
 use crate::ui::{
     BadgeTone, badge, control_inset_shadow, icon_action_trigger, segmented_item, segmented_track,
@@ -947,6 +947,50 @@ impl AioApp {
             })
     }
 
+    fn render_extension_modal_footer(
+        &self,
+        cancel_id: &'static str,
+        submit_id: &'static str,
+        submit_label: &'static str,
+        saving: bool,
+        on_submit: impl Fn(&mut Self, &gpui::ClickEvent, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        modal_footer()
+            .h(px(52.0))
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .text_size(text_micro())
+                    .text_color(c(TEXT_MUTED))
+                    .child("Esc 关闭"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        compact_button(cancel_id)
+                            .h(px(30.0))
+                            .px_4()
+                            .label("取消")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.close_modal(cx);
+                            })),
+                    )
+                    .child(
+                        primary_button(submit_id)
+                            .h(px(30.0))
+                            .px_4()
+                            .label(submit_label)
+                            .loading(saving)
+                            .on_click(cx.listener(on_submit)),
+                    ),
+            )
+    }
+
     pub(crate) fn render_extension_editor_modal(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(editor) = self.extensions.editor.as_ref() else {
             return div().into_any_element();
@@ -1191,26 +1235,14 @@ impl AioApp {
                                     .child(setting_row("启用", None, enabled_switch)),
                             ),
                     )
-                    .child(
-                        modal_footer()
-                            .child(
-                                compact_button("ext-mcp-cancel")
-                                    .px_3()
-                                    .label("取消")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.close_modal(cx);
-                                    })),
-                            )
-                            .child(
-                                compact_primary_button("ext-mcp-save")
-                                    .px_3()
-                                    .label(if is_edit { "保存更改" } else { "添加服务" })
-                                    .loading(saving)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.submit_mcp_form(cx);
-                                    })),
-                            ),
-                    )
+                    .child(self.render_extension_modal_footer(
+                        "ext-mcp-cancel",
+                        "ext-mcp-save",
+                        if is_edit { "保存更改" } else { "添加服务" },
+                        saving,
+                        |this, _, _, cx| this.submit_mcp_form(cx),
+                        cx,
+                    ))
                     .into_any_element()
             }
             ActiveExtensionEditor::McpJsonImport { targets } => {
@@ -1275,26 +1307,14 @@ impl AioApp {
                                     ),
                             ),
                     )
-                    .child(
-                        modal_footer()
-                            .child(
-                                compact_button("ext-mcp-import-cancel")
-                                    .px_3()
-                                    .label("取消")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.close_modal(cx);
-                                    })),
-                            )
-                            .child(
-                                compact_primary_button("ext-mcp-import-submit")
-                                    .px_3()
-                                    .label("解析并导入")
-                                    .loading(saving)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.submit_mcp_json_import(cx);
-                                    })),
-                            ),
-                    )
+                    .child(self.render_extension_modal_footer(
+                        "ext-mcp-import-cancel",
+                        "ext-mcp-import-submit",
+                        "解析并导入",
+                        saving,
+                        |this, _, _, cx| this.submit_mcp_json_import(cx),
+                        cx,
+                    ))
                     .into_any_element()
             }
             ActiveExtensionEditor::SkillForm {
@@ -1481,26 +1501,14 @@ impl AioApp {
                                     ),
                             ),
                     )
-                    .child(
-                        modal_footer()
-                            .child(
-                                compact_button("ext-skill-cancel")
-                                    .px_3()
-                                    .label("取消")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.close_modal(cx);
-                                    })),
-                            )
-                            .child(
-                                compact_primary_button("ext-skill-save")
-                                    .px_3()
-                                    .label(if is_edit { "保存 Skill" } else { "创建 Skill" })
-                                    .loading(saving)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.submit_skill_form(cx);
-                                    })),
-                            ),
-                    )
+                    .child(self.render_extension_modal_footer(
+                        "ext-skill-cancel",
+                        "ext-skill-save",
+                        if is_edit { "保存 Skill" } else { "创建 Skill" },
+                        saving,
+                        |this, _, _, cx| this.submit_skill_form(cx),
+                        cx,
+                    ))
                     .into_any_element()
             }
         }

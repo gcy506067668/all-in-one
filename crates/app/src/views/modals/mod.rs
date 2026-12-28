@@ -418,6 +418,8 @@ pub(in crate::views) fn modal_footer() -> Div {
         .flex_shrink_0()
         .flex()
         .items_center()
+        .justify_end()
+        .gap_2()
 }
 
 pub(in crate::views) fn modal_shadow() -> Vec<BoxShadow> {
