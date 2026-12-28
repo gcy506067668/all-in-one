@@ -1,6 +1,9 @@
 mod agent;
 mod appearance;
 mod cli_picker;
+mod extensions;
+
+pub use extensions::ExtensionsEditorState;
 
 use aio_agent::AgentKind;
 use aio_platform::ExecutionEnv;
@@ -163,6 +166,8 @@ impl AioApp {
                         this.shortcuts_search_input.update(cx, |st, cx| {
                             st.focus(window, cx);
                         });
+                    } else if section == SettingsSection::Extensions {
+                        this.open_extensions_settings(cx);
                     }
                     cx.notify();
                 }))
@@ -213,6 +218,12 @@ impl AioApp {
                         SettingsSection::Agent,
                     ))
                     .child(nav_item(
+                        "settings-nav-extensions",
+                        IconName::Sparkles,
+                        "MCP 与 Skills",
+                        SettingsSection::Extensions,
+                    ))
+                    .child(nav_item(
                         "settings-nav-remote",
                         IconName::MessagesSquare,
                         "远程控制",
@@ -261,6 +272,7 @@ impl AioApp {
         };
         let page = match self.settings_section {
             SettingsSection::Agent => self.render_agent_settings_page(cx),
+            SettingsSection::Extensions => self.render_extensions_settings_page(cx),
             SettingsSection::Remote => self.render_remote_settings_page(cx),
             SettingsSection::Terminal => self.terminal_options(cx),
             SettingsSection::Appearance => self.render_appearance_settings_page(cx),

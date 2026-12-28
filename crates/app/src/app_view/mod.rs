@@ -259,6 +259,7 @@ pub struct AioApp {
     pub session_agent: AgentKind,
     native_query: u64,
     pub editor: crate::views::settings::AgentEditor,
+    pub extensions: crate::views::settings::ExtensionsEditorState,
     pub onboarding: crate::views::onboarding::OnboardingState,
     pub onboarding_completed: bool,
     pub busy_submit_delivery: aio_workbench::PromptDelivery,
@@ -1091,6 +1092,7 @@ impl AioApp {
         }
         let mut app = Self {
             editor: crate::views::settings::AgentEditor::new(session_agent, window, cx),
+            extensions: crate::views::settings::ExtensionsEditorState::new(window, cx),
             onboarding: initial_onboarding,
             onboarding_completed: prefs.onboarding_completed,
             busy_submit_delivery: prefs.busy_submit_delivery,

@@ -4,6 +4,13 @@ pub use agents::{
     AgentSettings, ProxyMode, QUOTA_POLL_INTERVAL_SECS, QuotaState, ResolvedAgentProxy,
     validate_proxy_url,
 };
+pub mod extensions;
+pub use extensions::{
+    ExtensionScope, ExtensionsSnapshot, McpServerDraft, McpServerEntry, McpTransport, SkillDraft,
+    SkillEntry, delete_mcp_server, delete_skill, format_args_text, format_env_lines,
+    format_header_lines, load_extensions_snapshot, parse_args_text, parse_env_lines,
+    parse_header_lines, parse_mcp_json_snippet, save_mcp_server, save_skill,
+};
 pub mod handoff;
 pub mod installer;
 pub mod models;
