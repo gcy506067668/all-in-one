@@ -284,6 +284,7 @@ impl AioApp {
         for textarea in [
             &self.extensions.mcp_env_input,
             &self.extensions.mcp_headers_input,
+            &self.extensions.mcp_json_input,
         ] {
             textarea.update(cx, |st, cx| st.set_value("", window, cx));
         }
@@ -364,18 +365,33 @@ impl AioApp {
         cx.notify();
     }
 
-    fn open_mcp_json_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.extensions.tab = ExtensionsSubTab::Mcp;
+    fn switch_new_mcp_mode(&mut self, to_json: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let targets = match self.extensions.editor.as_ref() {
+            Some(ActiveExtensionEditor::McpForm {
+                original_name: None,
+                targets,
+                ..
+            })
+            | Some(ActiveExtensionEditor::McpJsonImport { targets }) => targets.clone(),
+            _ => return,
+        };
         self.extensions.error = None;
-        self.extensions.pending_delete = None;
-        self.extensions.editor = Some(ActiveExtensionEditor::McpJsonImport {
-            targets: default_agent_targets(self),
-        });
-        self.extensions.mcp_json_input.update(cx, |st, cx| {
-            st.set_value("", window, cx);
-            st.focus(window, cx);
-        });
-        self.active_modal = Some(ActiveModal::ExtensionEditor);
+        if to_json {
+            self.extensions.editor = Some(ActiveExtensionEditor::McpJsonImport { targets });
+            self.extensions
+                .mcp_json_input
+                .update(cx, |st, cx| st.focus(window, cx));
+        } else {
+            self.extensions.editor = Some(ActiveExtensionEditor::McpForm {
+                original_name: None,
+                transport: McpTransportKind::Stdio,
+                enabled: true,
+                targets,
+            });
+            self.extensions
+                .mcp_name_input
+                .update(cx, |st, cx| st.focus(window, cx));
+        }
         cx.notify();
     }
 
@@ -956,6 +972,26 @@ impl AioApp {
                 .child(err)
         });
 
+        let render_mcp_add_mode_tabs = |is_json: bool, cx: &mut Context<Self>| {
+            div().flex().items_center().child(
+                segmented_track()
+                    .child(
+                        segmented_item("ext-mcp-mode-form", !is_json)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.switch_new_mcp_mode(false, window, cx);
+                            }))
+                            .child("表单配置"),
+                    )
+                    .child(
+                        segmented_item("ext-mcp-mode-json", is_json)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.switch_new_mcp_mode(true, window, cx);
+                            }))
+                            .child("JSON 导入"),
+                    ),
+            )
+        };
+
         match editor {
             ActiveExtensionEditor::McpForm {
                 original_name,
@@ -1032,6 +1068,9 @@ impl AioApp {
                             .flex()
                             .flex_col()
                             .gap_3()
+                            .when(!is_edit, |col| {
+                                col.child(render_mcp_add_mode_tabs(false, cx))
+                            })
                             .when_some(error_banner, |col, b| col.child(b))
                             .child(
                                 surface_card()
@@ -1178,17 +1217,21 @@ impl AioApp {
                 modal_shell(ModalSize::Md.width_px())
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(self.render_modal_header(
-                        "JSON 快速导入 MCP",
+                        "添加 MCP 服务",
                         Some(scope_subtitle),
                         "ext-modal-close-json",
                         cx,
                     ))
                     .child(
                         div()
+                            .id("ext-mcp-json-modal-scroll")
+                            .max_h(px(520.0))
+                            .overflow_y_scroll()
                             .p_5()
                             .flex()
                             .flex_col()
                             .gap_3()
+                            .child(render_mcp_add_mode_tabs(true, cx))
                             .when_some(error_banner, |col, b| col.child(b))
                             .child(
                                 surface_card()
@@ -1490,18 +1533,7 @@ impl AioApp {
                 .when(!loading, |d| {
                     d.child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
                             .pt_1()
-                            .child(
-                                compact_button("ext-mcp-empty-import")
-                                    .px_3()
-                                    .label("JSON 导入")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_mcp_json_import(window, cx);
-                                    })),
-                            )
                             .child(
                                 compact_primary_button("ext-mcp-empty-add")
                                     .px_3()
@@ -2026,29 +2058,8 @@ impl AioApp {
                             .items_center()
                             .gap_2()
                             .child(self.render_scope_dropdown(cx))
-                            .child(
-                                compact_button("ext-refresh")
-                                    .px_2p5()
-                                    .label(if self.extensions.loading {
-                                        "刷新中…"
-                                    } else {
-                                        "刷新"
-                                    })
-                                    .loading(self.extensions.loading)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.refresh_extensions_snapshot(cx);
-                                    })),
-                            )
                             .when(tab == ExtensionsSubTab::Mcp, |bar| {
                                 bar.child(
-                                    compact_button("ext-mcp-json-import")
-                                        .px_2p5()
-                                        .label("JSON 导入")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.open_mcp_json_import(window, cx);
-                                        })),
-                                )
-                                .child(
                                     compact_primary_button("ext-mcp-add")
                                         .px_3()
                                         .label("添加 MCP")
