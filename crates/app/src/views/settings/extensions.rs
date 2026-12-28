@@ -14,7 +14,7 @@ use aio_workbench::{
 };
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    MouseButton, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div,
     prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
@@ -26,11 +26,11 @@ use gpui_component::{
 };
 
 use super::{row_divider, setting_row};
-use crate::app_view::AioApp;
+use crate::app_view::{ActiveModal, AioApp};
 use crate::theme::{
     ACCENT_AMBER, ACCENT_BLUE, ACCENT_BLUE_BG, ACCENT_BLUE_BORDER, ACCENT_RED, ACCENT_RED_BG,
     ACCENT_RED_BORDER, ACCENT_RED_TEXT, BG_INPUT, BG_PANEL, BORDER_STRONG, BORDER_SUBTLE,
-    IconName, RADIUS_LG, RADIUS_MD, TEXT_MUTED, TEXT_PRIMARY, TEXT_PROSE, TEXT_SECONDARY,
+    IconName, ModalSize, RADIUS_MD, TEXT_MUTED, TEXT_PRIMARY, TEXT_PROSE, TEXT_SECONDARY,
     TypographyExt as _, c, compact_button, compact_danger_button, compact_primary_button, icon,
     text_caption, text_micro, text_title, text_ui, tip,
 };
@@ -39,7 +39,7 @@ use crate::ui::{
     subtle_chip, surface_card,
 };
 use crate::views::markdown::{MarkdownTextViewCache, render_markdown_with_mermaid};
-use crate::views::modals::form_input;
+use crate::views::modals::{form_input, modal_footer, modal_shell};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ExtensionsSubTab {
@@ -161,6 +161,11 @@ impl ExtensionsEditorState {
             }),
             skill_preview_cache: MarkdownTextViewCache::default(),
         }
+    }
+
+    pub fn close_editor(&mut self) {
+        self.editor = None;
+        self.error = None;
     }
 }
 
@@ -285,6 +290,7 @@ impl AioApp {
         self.extensions
             .mcp_name_input
             .update(cx, |st, cx| st.focus(window, cx));
+        self.active_modal = Some(ActiveModal::ExtensionEditor);
         cx.notify();
     }
 
@@ -354,6 +360,7 @@ impl AioApp {
                 entry.agents.clone()
             },
         });
+        self.active_modal = Some(ActiveModal::ExtensionEditor);
         cx.notify();
     }
 
@@ -368,6 +375,7 @@ impl AioApp {
             st.set_value("", window, cx);
             st.focus(window, cx);
         });
+        self.active_modal = Some(ActiveModal::ExtensionEditor);
         cx.notify();
     }
 
@@ -454,7 +462,7 @@ impl AioApp {
                 app.extensions.saving = false;
                 match res {
                     Ok(()) => {
-                        app.extensions.editor = None;
+                        app.close_modal(cx);
                         app.refresh_extensions_snapshot(cx);
                         app.refresh_agent_health_after_extension_change();
                         app.show_toast(format!("已保存 MCP：{name}"), cx);
@@ -508,7 +516,7 @@ impl AioApp {
                 app.extensions.saving = false;
                 match res {
                     Ok(()) => {
-                        app.extensions.editor = None;
+                        app.close_modal(cx);
                         app.refresh_extensions_snapshot(cx);
                         app.refresh_agent_health_after_extension_change();
                         app.show_toast(format!("已导入 {count} 个 MCP 服务"), cx);
@@ -617,6 +625,7 @@ impl AioApp {
         self.extensions
             .skill_slug_input
             .update(cx, |st, cx| st.focus(window, cx));
+        self.active_modal = Some(ActiveModal::ExtensionEditor);
         cx.notify();
     }
 
@@ -654,6 +663,7 @@ impl AioApp {
             },
             preview_mode: false,
         });
+        self.active_modal = Some(ActiveModal::ExtensionEditor);
         cx.notify();
     }
 
@@ -720,7 +730,7 @@ impl AioApp {
                 app.extensions.saving = false;
                 match res {
                     Ok(()) => {
-                        app.extensions.editor = None;
+                        app.close_modal(cx);
                         app.refresh_extensions_snapshot(cx);
                         app.refresh_agent_health_after_extension_change();
                         app.show_toast(format!("已保存 Skill：{slug}"), cx);
@@ -921,9 +931,30 @@ impl AioApp {
             })
     }
 
-    fn render_active_editor(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let editor = self.extensions.editor.as_ref()?;
+    pub(crate) fn render_extension_editor_modal(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(editor) = self.extensions.editor.as_ref() else {
+            return div().into_any_element();
+        };
         let saving = self.extensions.saving;
+        let error_msg = self.extensions.error.clone();
+        let scope_subtitle = format!(
+            "{} · {}",
+            self.extensions.env.label(),
+            self.extensions.scope.label()
+        );
+
+        let error_banner = error_msg.map(|err| {
+            div()
+                .px_3p5()
+                .py_2()
+                .rounded(px(RADIUS_MD))
+                .bg(c(ACCENT_RED_BG))
+                .border_1()
+                .border_color(c(ACCENT_RED_BORDER))
+                .text_size(text_caption())
+                .text_color(c(ACCENT_RED_TEXT))
+                .child(err)
+        });
 
         match editor {
             ActiveExtensionEditor::McpForm {
@@ -935,30 +966,41 @@ impl AioApp {
                 let is_edit = original_name.is_some();
                 let current_transport = *transport;
                 let current_enabled = *enabled;
+                let title = if let Some(old) = original_name {
+                    format!("编辑 MCP · {old}")
+                } else {
+                    "添加 MCP 服务".to_owned()
+                };
                 let transport_switcher = segmented_track()
                     .child(
-                        segmented_item("ext-mcp-t-stdio", current_transport == McpTransportKind::Stdio)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(ActiveExtensionEditor::McpForm { transport, .. }) =
-                                    this.extensions.editor.as_mut()
-                                {
-                                    *transport = McpTransportKind::Stdio;
-                                    cx.notify();
-                                }
-                            }))
-                            .child("stdio"),
+                        segmented_item(
+                            "ext-mcp-t-stdio",
+                            current_transport == McpTransportKind::Stdio,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(ActiveExtensionEditor::McpForm { transport, .. }) =
+                                this.extensions.editor.as_mut()
+                            {
+                                *transport = McpTransportKind::Stdio;
+                                cx.notify();
+                            }
+                        }))
+                        .child("stdio"),
                     )
                     .child(
-                        segmented_item("ext-mcp-t-http", current_transport == McpTransportKind::Http)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(ActiveExtensionEditor::McpForm { transport, .. }) =
-                                    this.extensions.editor.as_mut()
-                                {
-                                    *transport = McpTransportKind::Http;
-                                    cx.notify();
-                                }
-                            }))
-                            .child("Streamable HTTP"),
+                        segmented_item(
+                            "ext-mcp-t-http",
+                            current_transport == McpTransportKind::Http,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(ActiveExtensionEditor::McpForm { transport, .. }) =
+                                this.extensions.editor.as_mut()
+                            {
+                                *transport = McpTransportKind::Http;
+                                cx.notify();
+                            }
+                        }))
+                        .child("Streamable HTTP"),
                     );
 
                 let enabled_switch = Switch::new("ext-mcp-enabled-switch")
@@ -973,244 +1015,231 @@ impl AioApp {
                         }
                     }));
 
-                Some(
-                    surface_card()
-                        .child(
-                            div()
-                                .px_4()
-                                .py_3()
-                                .border_b_1()
-                                .border_color(c(BORDER_SUBTLE))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_size(text_ui())
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(c(TEXT_PRIMARY))
-                                        .child(if let Some(old) = original_name {
-                                            format!("编辑 MCP · {old}")
-                                        } else {
-                                            "添加 MCP 服务".to_owned()
-                                        }),
-                                ),
-                        )
-                        .child(setting_row(
-                            "名称",
-                            None,
-                            div()
-                                .w(px(280.))
-                                .max_w_full()
-                                .child(form_input(&self.extensions.mcp_name_input, false)),
-                        ))
-                        .child(row_divider())
-                        .child(setting_row(
-                            "生效智能体",
-                            None,
-                            self.render_agent_target_toggles("mcp-form", targets, cx),
-                        ))
-                        .child(row_divider())
-                        .child(setting_row("传输方式", None, transport_switcher))
-                        .when(current_transport == McpTransportKind::Stdio, |card| {
-                            card.child(row_divider())
-                                .child(setting_row(
-                                    "启动命令",
-                                    None,
-                                    div().w(px(280.)).max_w_full().child(form_input(
-                                        &self.extensions.mcp_command_input,
-                                        false,
-                                    )),
-                                ))
-                                .child(row_divider())
-                                .child(setting_row(
-                                    "参数",
-                                    None,
-                                    div()
-                                        .w(px(280.))
-                                        .max_w_full()
-                                        .child(form_input(&self.extensions.mcp_args_input, false)),
-                                ))
-                                .child(row_divider())
-                                .child(
-                                    div()
-                                        .px_4()
-                                        .py_3()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1p5()
-                                        .child(
-                                            div()
-                                                .text_size(text_caption())
-                                                .text_color(c(TEXT_SECONDARY))
-                                                .child("环境变量（每行 KEY=VALUE，可选）"),
-                                        )
-                                        .child(
-                                            div()
-                                                .rounded(px(RADIUS_MD))
-                                                .bg(c(BG_INPUT))
-                                                .border_1()
-                                                .border_color(c(BORDER_SUBTLE))
-                                                .px_2p5()
-                                                .py_1p5()
-                                                .child(
-                                                    Textarea::new(&self.extensions.mcp_env_input)
+                modal_shell(ModalSize::Md.width_px())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(self.render_modal_header(
+                        title,
+                        Some(scope_subtitle),
+                        "ext-modal-close-mcp",
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .id("ext-mcp-modal-scroll")
+                            .max_h(px(520.0))
+                            .overflow_y_scroll()
+                            .p_5()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .when_some(error_banner, |col, b| col.child(b))
+                            .child(
+                                surface_card()
+                                    .child(setting_row(
+                                        "名称",
+                                        None,
+                                        div().w(px(280.)).max_w_full().child(form_input(
+                                            &self.extensions.mcp_name_input,
+                                            false,
+                                        )),
+                                    ))
+                                    .child(row_divider())
+                                    .child(setting_row(
+                                        "生效智能体",
+                                        None,
+                                        self.render_agent_target_toggles("mcp-form", targets, cx),
+                                    ))
+                                    .child(row_divider())
+                                    .child(setting_row("传输方式", None, transport_switcher))
+                                    .when(current_transport == McpTransportKind::Stdio, |card| {
+                                        card.child(row_divider())
+                                            .child(setting_row(
+                                                "启动命令",
+                                                None,
+                                                div().w(px(280.)).max_w_full().child(form_input(
+                                                    &self.extensions.mcp_command_input,
+                                                    false,
+                                                )),
+                                            ))
+                                            .child(row_divider())
+                                            .child(setting_row(
+                                                "参数",
+                                                None,
+                                                div().w(px(280.)).max_w_full().child(form_input(
+                                                    &self.extensions.mcp_args_input,
+                                                    false,
+                                                )),
+                                            ))
+                                            .child(row_divider())
+                                            .child(
+                                                div()
+                                                    .px_4()
+                                                    .py_3()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        div()
+                                                            .text_size(text_caption())
+                                                            .text_color(c(TEXT_SECONDARY))
+                                                            .child("环境变量（每行 KEY=VALUE，可选）"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .rounded(px(RADIUS_MD))
+                                                            .bg(c(BG_INPUT))
+                                                            .border_1()
+                                                            .border_color(c(BORDER_SUBTLE))
+                                                            .px_2p5()
+                                                            .py_1p5()
+                                                            .child(
+                                                                Textarea::new(
+                                                                    &self.extensions.mcp_env_input,
+                                                                )
+                                                                .appearance(false)
+                                                                .bordered(false)
+                                                                .text_size(text_caption()),
+                                                            ),
+                                                    ),
+                                            )
+                                    })
+                                    .when(current_transport == McpTransportKind::Http, |card| {
+                                        card.child(row_divider())
+                                            .child(setting_row(
+                                                "服务地址",
+                                                None,
+                                                div().w(px(280.)).max_w_full().child(form_input(
+                                                    &self.extensions.mcp_url_input,
+                                                    false,
+                                                )),
+                                            ))
+                                            .child(row_divider())
+                                            .child(
+                                                div()
+                                                    .px_4()
+                                                    .py_3()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        div()
+                                                            .text_size(text_caption())
+                                                            .text_color(c(TEXT_SECONDARY))
+                                                            .child("请求头（每行 Key: Value，可选）"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .rounded(px(RADIUS_MD))
+                                                            .bg(c(BG_INPUT))
+                                                            .border_1()
+                                                            .border_color(c(BORDER_SUBTLE))
+                                                            .px_2p5()
+                                                            .py_1p5()
+                                                            .child(
+                                                                Textarea::new(
+                                                                    &self
+                                                                        .extensions
+                                                                        .mcp_headers_input,
+                                                                )
+                                                                .appearance(false)
+                                                                .bordered(false)
+                                                                .text_size(text_caption()),
+                                                            ),
+                                                    ),
+                                            )
+                                    })
+                                    .child(row_divider())
+                                    .child(setting_row("启用", None, enabled_switch)),
+                            ),
+                    )
+                    .child(
+                        modal_footer()
+                            .child(
+                                compact_button("ext-mcp-cancel")
+                                    .px_3()
+                                    .label("取消")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.close_modal(cx);
+                                    })),
+                            )
+                            .child(
+                                compact_primary_button("ext-mcp-save")
+                                    .px_3()
+                                    .label(if is_edit { "保存更改" } else { "添加服务" })
+                                    .loading(saving)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.submit_mcp_form(cx);
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            ActiveExtensionEditor::McpJsonImport { targets } => {
+                modal_shell(ModalSize::Md.width_px())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(self.render_modal_header(
+                        "JSON 快速导入 MCP",
+                        Some(scope_subtitle),
+                        "ext-modal-close-json",
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .p_5()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .when_some(error_banner, |col, b| col.child(b))
+                            .child(
+                                surface_card()
+                                    .child(setting_row(
+                                        "导入目标",
+                                        None,
+                                        self.render_agent_target_toggles("mcp-import", targets, cx),
+                                    ))
+                                    .child(row_divider())
+                                    .child(
+                                        div()
+                                            .px_4()
+                                            .py_3()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .text_size(text_caption())
+                                                    .text_color(c(TEXT_SECONDARY))
+                                                    .child("粘贴 mcpServers JSON 片段"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .rounded(px(RADIUS_MD))
+                                                    .bg(c(BG_INPUT))
+                                                    .border_1()
+                                                    .border_color(c(BORDER_SUBTLE))
+                                                    .px_2p5()
+                                                    .py_2()
+                                                    .font_family("JetBrains Mono")
+                                                    .child(
+                                                        Textarea::new(
+                                                            &self.extensions.mcp_json_input,
+                                                        )
                                                         .appearance(false)
                                                         .bordered(false)
                                                         .text_size(text_caption()),
-                                                ),
-                                        ),
-                                )
-                        })
-                        .when(current_transport == McpTransportKind::Http, |card| {
-                            card.child(row_divider())
-                                .child(setting_row(
-                                    "服务地址",
-                                    None,
-                                    div()
-                                        .w(px(280.))
-                                        .max_w_full()
-                                        .child(form_input(&self.extensions.mcp_url_input, false)),
-                                ))
-                                .child(row_divider())
-                                .child(
-                                    div()
-                                        .px_4()
-                                        .py_3()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1p5()
-                                        .child(
-                                            div()
-                                                .text_size(text_caption())
-                                                .text_color(c(TEXT_SECONDARY))
-                                                .child("请求头（每行 Key: Value，可选）"),
-                                        )
-                                        .child(
-                                            div()
-                                                .rounded(px(RADIUS_MD))
-                                                .bg(c(BG_INPUT))
-                                                .border_1()
-                                                .border_color(c(BORDER_SUBTLE))
-                                                .px_2p5()
-                                                .py_1p5()
-                                                .child(
-                                                    Textarea::new(
-                                                        &self.extensions.mcp_headers_input,
-                                                    )
-                                                    .appearance(false)
-                                                    .bordered(false)
-                                                    .text_size(text_caption()),
-                                                ),
-                                        ),
-                                )
-                        })
-                        .child(row_divider())
-                        .child(setting_row("启用", None, enabled_switch))
-                        .child(
-                            div()
-                                .px_4()
-                                .py_2p5()
-                                .rounded_b(px(RADIUS_LG - 1.0))
-                                .bg(c(BG_INPUT))
-                                .border_t_1()
-                                .border_color(c(BORDER_SUBTLE))
-                                .flex()
-                                .items_center()
-                                .justify_end()
-                                .gap_2()
-                                .child(
-                                    compact_button("ext-mcp-cancel")
-                                        .px_3()
-                                        .label("取消")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.extensions.editor = None;
-                                            this.extensions.error = None;
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    compact_primary_button("ext-mcp-save")
-                                        .px_3()
-                                        .label(if is_edit { "保存更改" } else { "添加服务" })
-                                        .loading(saving)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.submit_mcp_form(cx);
-                                        })),
-                                ),
-                        )
-                        .into_any_element(),
-                )
-            }
-            ActiveExtensionEditor::McpJsonImport { targets } => Some(
-                surface_card()
-                    .child(
-                        div()
-                            .px_4()
-                            .py_3()
-                            .border_b_1()
-                            .border_color(c(BORDER_SUBTLE))
-                            .text_size(text_ui())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(c(TEXT_PRIMARY))
-                            .child("JSON 快速导入 MCP"),
-                    )
-                    .child(setting_row(
-                        "导入目标",
-                        None,
-                        self.render_agent_target_toggles("mcp-import", targets, cx),
-                    ))
-                    .child(row_divider())
-                    .child(
-                        div()
-                            .px_4()
-                            .py_3()
-                            .flex()
-                            .flex_col()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .text_size(text_caption())
-                                    .text_color(c(TEXT_SECONDARY))
-                                    .child("粘贴 mcpServers JSON 片段"),
-                            )
-                            .child(
-                                div()
-                                    .rounded(px(RADIUS_MD))
-                                    .bg(c(BG_INPUT))
-                                    .border_1()
-                                    .border_color(c(BORDER_SUBTLE))
-                                    .px_2p5()
-                                    .py_2()
-                                    .font_family("JetBrains Mono")
-                                    .child(
-                                        Textarea::new(&self.extensions.mcp_json_input)
-                                            .appearance(false)
-                                            .bordered(false)
-                                            .text_size(text_caption()),
+                                                    ),
+                                            ),
                                     ),
                             ),
                     )
                     .child(
-                        div()
-                            .px_4()
-                            .py_2p5()
-                            .rounded_b(px(RADIUS_LG - 1.0))
-                            .bg(c(BG_INPUT))
-                            .border_t_1()
-                            .border_color(c(BORDER_SUBTLE))
-                            .flex()
-                            .items_center()
-                            .justify_end()
-                            .gap_2()
+                        modal_footer()
                             .child(
                                 compact_button("ext-mcp-import-cancel")
                                     .px_3()
                                     .label("取消")
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.extensions.editor = None;
-                                        this.extensions.error = None;
-                                        cx.notify();
+                                        this.close_modal(cx);
                                     })),
                             )
                             .child(
@@ -1223,8 +1252,8 @@ impl AioApp {
                                     })),
                             ),
                     )
-                    .into_any_element(),
-            ),
+                    .into_any_element()
+            }
             ActiveExtensionEditor::SkillForm {
                 original_slug,
                 targets,
@@ -1232,6 +1261,11 @@ impl AioApp {
             } => {
                 let is_edit = original_slug.is_some();
                 let is_preview = *preview_mode;
+                let title = if let Some(old) = original_slug {
+                    format!("编辑 Skill · {old}")
+                } else {
+                    "新建 Skill".to_owned()
+                };
                 let body_preview = if is_preview {
                     let body_md = self.extensions.skill_body_input.read(cx).value().to_string();
                     Some(render_markdown_with_mermaid(
@@ -1244,177 +1278,187 @@ impl AioApp {
                     None
                 };
 
-                Some(
-                    surface_card()
-                        .child(
-                            div()
-                                .px_4()
-                                .py_3()
-                                .border_b_1()
-                                .border_color(c(BORDER_SUBTLE))
-                                .text_size(text_ui())
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(c(TEXT_PRIMARY))
-                                .child(if let Some(old) = original_slug {
-                                    format!("编辑 Skill · {old}")
-                                } else {
-                                    "新建 Skill".to_owned()
-                                }),
-                        )
-                        .child(setting_row(
-                            "目录标识",
-                            None,
-                            div()
-                                .w(px(280.))
-                                .max_w_full()
-                                .child(form_input(&self.extensions.skill_slug_input, false)),
-                        ))
-                        .child(row_divider())
-                        .child(setting_row(
-                            "显示名称",
-                            None,
-                            div()
-                                .w(px(280.))
-                                .max_w_full()
-                                .child(form_input(&self.extensions.skill_name_input, false)),
-                        ))
-                        .child(row_divider())
-                        .child(setting_row(
-                            "生效智能体",
-                            None,
-                            self.render_agent_target_toggles("skill-form", targets, cx),
-                        ))
-                        .child(row_divider())
-                        .child(setting_row(
-                            "触发描述",
-                            None,
-                            div()
-                                .w(px(360.))
-                                .max_w_full()
-                                .child(form_input(&self.extensions.skill_desc_input, false)),
-                        ))
-                        .child(row_divider())
-                        .child(
-                            div()
-                                .px_4()
-                                .py_3()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(
-                                            div()
-                                                .text_size(text_caption())
-                                                .text_color(c(TEXT_SECONDARY))
-                                                .child("技能指令（SKILL.md 正文）"),
-                                        )
-                                        .child(
-                                            segmented_track()
-                                                .child(
-                                                    segmented_item("ext-skill-mode-edit", !is_preview)
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            if let Some(
-                                                                ActiveExtensionEditor::SkillForm {
-                                                                    preview_mode,
-                                                                    ..
-                                                                },
-                                                            ) = this.extensions.editor.as_mut()
-                                                            {
-                                                                *preview_mode = false;
-                                                                cx.notify();
-                                                            }
-                                                        }))
-                                                        .child("编辑"),
-                                                )
-                                                .child(
-                                                    segmented_item("ext-skill-mode-preview", is_preview)
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            if let Some(
-                                                                ActiveExtensionEditor::SkillForm {
-                                                                    preview_mode,
-                                                                    ..
-                                                                },
-                                                            ) = this.extensions.editor.as_mut()
-                                                            {
-                                                                *preview_mode = true;
-                                                                cx.notify();
-                                                            }
-                                                        }))
-                                                        .child("预览"),
-                                                ),
-                                        ),
-                                )
-                                .child(if let Some(preview_el) = body_preview {
-                                    div()
-                                        .min_h(px(180.0))
-                                        .max_h(px(340.0))
-                                        .id("ext-skill-preview-scroll")
-                                        .overflow_y_scroll()
-                                        .rounded(px(RADIUS_MD))
-                                        .bg(c(BG_PANEL))
-                                        .border_1()
-                                        .border_color(c(BORDER_SUBTLE))
-                                        .px_4()
-                                        .py_3()
-                                        .typo_body()
-                                        .text_color(c(TEXT_PROSE))
-                                        .child(preview_el)
-                                        .into_any_element()
-                                } else {
-                                    div()
-                                        .rounded(px(RADIUS_MD))
-                                        .bg(c(BG_INPUT))
-                                        .border_1()
-                                        .border_color(c(BORDER_SUBTLE))
-                                        .px_3()
-                                        .py_2()
-                                        .child(
-                                            Textarea::new(&self.extensions.skill_body_input)
-                                                .appearance(false)
-                                                .bordered(false)
-                                                .text_size(text_caption()),
-                                        )
-                                        .into_any_element()
-                                }),
-                        )
-                        .child(
-                            div()
-                                .px_4()
-                                .py_2p5()
-                                .rounded_b(px(RADIUS_LG - 1.0))
-                                .bg(c(BG_INPUT))
-                                .border_t_1()
-                                .border_color(c(BORDER_SUBTLE))
-                                .flex()
-                                .items_center()
-                                .justify_end()
-                                .gap_2()
-                                .child(
-                                    compact_button("ext-skill-cancel")
-                                        .px_3()
-                                        .label("取消")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.extensions.editor = None;
-                                            this.extensions.error = None;
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    compact_primary_button("ext-skill-save")
-                                        .px_3()
-                                        .label(if is_edit { "保存 Skill" } else { "创建 Skill" })
-                                        .loading(saving)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.submit_skill_form(cx);
-                                        })),
-                                ),
-                        )
-                        .into_any_element(),
-                )
+                modal_shell(ModalSize::Lg.width_px())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(self.render_modal_header(
+                        title,
+                        Some(scope_subtitle),
+                        "ext-modal-close-skill",
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .id("ext-skill-modal-scroll")
+                            .max_h(px(560.0))
+                            .overflow_y_scroll()
+                            .p_5()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .when_some(error_banner, |col, b| col.child(b))
+                            .child(
+                                surface_card()
+                                    .child(setting_row(
+                                        "目录标识",
+                                        None,
+                                        div().w(px(280.)).max_w_full().child(form_input(
+                                            &self.extensions.skill_slug_input,
+                                            false,
+                                        )),
+                                    ))
+                                    .child(row_divider())
+                                    .child(setting_row(
+                                        "显示名称",
+                                        None,
+                                        div().w(px(280.)).max_w_full().child(form_input(
+                                            &self.extensions.skill_name_input,
+                                            false,
+                                        )),
+                                    ))
+                                    .child(row_divider())
+                                    .child(setting_row(
+                                        "生效智能体",
+                                        None,
+                                        self.render_agent_target_toggles("skill-form", targets, cx),
+                                    ))
+                                    .child(row_divider())
+                                    .child(setting_row(
+                                        "触发描述",
+                                        None,
+                                        div().w(px(360.)).max_w_full().child(form_input(
+                                            &self.extensions.skill_desc_input,
+                                            false,
+                                        )),
+                                    ))
+                                    .child(row_divider())
+                                    .child(
+                                        div()
+                                            .px_4()
+                                            .py_3()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .child(
+                                                        div()
+                                                            .text_size(text_caption())
+                                                            .text_color(c(TEXT_SECONDARY))
+                                                            .child("技能指令（SKILL.md 正文）"),
+                                                    )
+                                                    .child(
+                                                        segmented_track()
+                                                            .child(
+                                                                segmented_item(
+                                                                    "ext-skill-mode-edit",
+                                                                    !is_preview,
+                                                                )
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        if let Some(
+                                                                            ActiveExtensionEditor::SkillForm {
+                                                                                preview_mode,
+                                                                                ..
+                                                                            },
+                                                                        ) = this
+                                                                            .extensions
+                                                                            .editor
+                                                                            .as_mut()
+                                                                        {
+                                                                            *preview_mode = false;
+                                                                            cx.notify();
+                                                                        }
+                                                                    },
+                                                                ))
+                                                                .child("编辑"),
+                                                            )
+                                                            .child(
+                                                                segmented_item(
+                                                                    "ext-skill-mode-preview",
+                                                                    is_preview,
+                                                                )
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        if let Some(
+                                                                            ActiveExtensionEditor::SkillForm {
+                                                                                preview_mode,
+                                                                                ..
+                                                                            },
+                                                                        ) = this
+                                                                            .extensions
+                                                                            .editor
+                                                                            .as_mut()
+                                                                        {
+                                                                            *preview_mode = true;
+                                                                            cx.notify();
+                                                                        }
+                                                                    },
+                                                                ))
+                                                                .child("预览"),
+                                                            ),
+                                                    ),
+                                            )
+                                            .child(if let Some(preview_el) = body_preview {
+                                                div()
+                                                    .min_h(px(180.0))
+                                                    .max_h(px(300.0))
+                                                    .id("ext-skill-preview-scroll")
+                                                    .overflow_y_scroll()
+                                                    .rounded(px(RADIUS_MD))
+                                                    .bg(c(BG_PANEL))
+                                                    .border_1()
+                                                    .border_color(c(BORDER_SUBTLE))
+                                                    .px_4()
+                                                    .py_3()
+                                                    .typo_body()
+                                                    .text_color(c(TEXT_PROSE))
+                                                    .child(preview_el)
+                                                    .into_any_element()
+                                            } else {
+                                                div()
+                                                    .rounded(px(RADIUS_MD))
+                                                    .bg(c(BG_INPUT))
+                                                    .border_1()
+                                                    .border_color(c(BORDER_SUBTLE))
+                                                    .px_3()
+                                                    .py_2()
+                                                    .child(
+                                                        Textarea::new(
+                                                            &self.extensions.skill_body_input,
+                                                        )
+                                                        .appearance(false)
+                                                        .bordered(false)
+                                                        .text_size(text_caption()),
+                                                    )
+                                                    .into_any_element()
+                                            }),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        modal_footer()
+                            .child(
+                                compact_button("ext-skill-cancel")
+                                    .px_3()
+                                    .label("取消")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.close_modal(cx);
+                                    })),
+                            )
+                            .child(
+                                compact_primary_button("ext-skill-save")
+                                    .px_3()
+                                    .label(if is_edit { "保存 Skill" } else { "创建 Skill" })
+                                    .loading(saving)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.submit_skill_form(cx);
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
             }
         }
     }
@@ -1916,9 +1960,13 @@ impl AioApp {
                     .child(format!("Skills ({skill_count})")),
             );
 
-        let error_msg = self.extensions.error.clone();
+        let error_msg = self
+            .extensions
+            .editor
+            .is_none()
+            .then(|| self.extensions.error.clone())
+            .flatten();
         let warnings = self.extensions.snapshot.warnings.clone();
-        let active_editor = self.render_active_editor(cx);
 
         div()
             .w_full()
@@ -2055,7 +2103,6 @@ impl AioApp {
                         })),
                 )
             })
-            .when_some(active_editor, |col, ed| col.child(ed))
             .child(match tab {
                 ExtensionsSubTab::Mcp => self.render_mcp_list_card(cx).into_any_element(),
                 ExtensionsSubTab::Skills => self.render_skills_list_card(cx).into_any_element(),

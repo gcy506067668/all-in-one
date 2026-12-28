@@ -1484,6 +1484,7 @@ impl AioApp {
 
     pub fn close_modal(&mut self, cx: &mut Context<Self>) {
         self.editor.close_picker();
+        self.extensions.close_editor();
         self.active_modal = None;
         self.modal_error = None;
         cx.notify();

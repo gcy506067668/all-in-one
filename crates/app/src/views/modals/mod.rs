@@ -87,6 +87,9 @@ impl AioApp {
             ActiveModal::ContextRefPreview(kind) => self
                 .render_context_ref_preview_modal(&kind, cx)
                 .into_any_element(),
+            ActiveModal::ExtensionEditor => self
+                .render_extension_editor_modal(cx)
+                .into_any_element(),
         };
 
         let secondary_modal = if is_vault_picker {
@@ -116,13 +119,14 @@ impl AioApp {
             .into_any_element()
     }
 
-    pub(super) fn render_modal_header(
+    pub(crate) fn render_modal_header(
         &self,
-        title: &'static str,
+        title: impl Into<gpui::SharedString>,
         subtitle: Option<String>,
         close_id: &'static str,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
+    ) -> gpui::Div {
+        let title = title.into();
         div()
             .px_5()
             .py_3p5()

@@ -192,6 +192,7 @@ pub enum ActiveModal {
         todo_id: String,
     },
     ContextRefPreview(Box<ContextRefPreviewKind>),
+    ExtensionEditor,
 }
 
 /// Unified preview target for clickable `@` reference chips in the composer and timeline.
