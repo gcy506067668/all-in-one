@@ -20,8 +20,21 @@ use crate::views::code::compose_prompt_with_code_refs;
 use crate::views::commands::CommandDialog;
 
 impl AioApp {
+    /// Clamps persisted `busy_submit_delivery` to `QueueIfBusy` whenever the active Agent in
+    /// `slot` does not support mid-turn live steering (e.g. Agy), so `Enter` and `Alt+M`
+    /// always match the composer's send button behavior.
+    pub(crate) fn effective_busy_delivery_for(&self, slot: TimelineSlot) -> PromptDelivery {
+        let (kind, _) = self.scope_for(slot);
+        if self.service.provider(kind).supports_live_steer() {
+            self.busy_submit_delivery
+        } else {
+            PromptDelivery::QueueIfBusy
+        }
+    }
+
     pub fn submit_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.submit_prompt_for(TimelineSlot::Main, self.busy_submit_delivery, window, cx);
+        let delivery = self.effective_busy_delivery_for(TimelineSlot::Main);
+        self.submit_prompt_for(TimelineSlot::Main, delivery, window, cx);
     }
 
     /// `Alt+M` alternate busy-turn submit: executes the opposite delivery mode of `Enter`
@@ -49,7 +62,7 @@ impl AioApp {
             }
             return;
         }
-        let delivery = self.busy_submit_delivery.opposite();
+        let delivery = self.effective_busy_delivery_for(slot).opposite();
         self.submit_prompt_for(slot, delivery, window, cx);
     }
 

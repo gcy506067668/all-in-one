@@ -431,10 +431,15 @@ impl ExecutionEnv {
                 None
             }
             Self::Wsl { .. } => {
-                let script = "for v in HTTPS_PROXY https_proxy HTTP_PROXY http_proxy ALL_PROXY all_proxy; do val=$(eval printf '%s' \"\\$$v\"); if [ -n \"$val\" ]; then printf '%s' \"$val\"; exit 0; fi; done";
+                let script = "for v in HTTPS_PROXY https_proxy HTTP_PROXY http_proxy ALL_PROXY all_proxy; do val=$(eval printf '%s' \"\\$$v\"); if [ -n \"$val\" ]; then printf '\\n__AIO_PROXY__=%s\\n' \"$val\"; exit 0; fi; done";
                 if let Ok(out) = self.exec("sh", &["-lc", script], None).await
                     && out.success()
-                    && let Some(normalized) = normalize_detected_proxy_url(&out.stdout)
+                    && let Some(val) = out
+                        .stdout
+                        .lines()
+                        .rev()
+                        .find_map(|line| line.trim().strip_prefix("__AIO_PROXY__="))
+                    && let Some(normalized) = normalize_detected_proxy_url(val)
                 {
                     return Some(normalized);
                 }
@@ -576,6 +581,18 @@ fn merge_wslenv(existing: &str, keys: &[&str]) -> String {
         if key.is_empty() {
             continue;
         }
+        // Remove any existing entry for `key` that restricts propagation to WSL->Win32 only (`/w` without `/u`),
+        // then append plain `key` so Win32->WSL injection always takes effect.
+        parts.retain(|p| {
+            let mut segs = p.split('/');
+            let name = segs.next().unwrap_or("");
+            if name != key {
+                return true;
+            }
+            let flags: Vec<&str> = segs.collect();
+            let has_w_only = flags.contains(&"w") && !flags.contains(&"u");
+            !has_w_only
+        });
         let already = parts
             .iter()
             .any(|p| p.split('/').next().unwrap_or("") == key);
@@ -636,7 +653,11 @@ fn parse_windows_reg_proxy(output: &str) -> Option<String> {
                 if proto.eq_ignore_ascii_case("http") {
                     fallback = normalize_detected_proxy_url(addr);
                 } else if fallback.is_none() && proto.eq_ignore_ascii_case("socks") {
-                    fallback = Some(format!("socks5://{addr}"));
+                    fallback = Some(if addr.contains("://") {
+                        addr.to_owned()
+                    } else {
+                        format!("socks5://{addr}")
+                    });
                 }
             }
         }

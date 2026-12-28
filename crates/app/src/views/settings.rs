@@ -43,6 +43,7 @@ pub struct AgentEditor {
     pub(super) global_proxy_no_proxy_input: Entity<InputState>,
     pub(super) proxy_feedback: Option<Result<(), String>>,
     pub(super) proxy_detecting: bool,
+    pub(super) proxy_detect_seq: u64,
     _proxy_input_subs: Vec<Subscription>,
 }
 
@@ -57,8 +58,16 @@ impl AgentEditor {
         let global_proxy_no_proxy_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("可选，如 .corp.local"));
         let mut subs = Vec::with_capacity(4);
-        for input in [
+        subs.push(cx.subscribe(
             &agent_proxy_url_input,
+            |this, _, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.editor.feedback = None;
+                    cx.notify();
+                }
+            },
+        ));
+        for input in [
             &global_proxy_url_input,
             &global_proxy_wsl_url_input,
             &global_proxy_no_proxy_input,
@@ -89,6 +98,7 @@ impl AgentEditor {
             global_proxy_no_proxy_input,
             proxy_feedback: None,
             proxy_detecting: false,
+            proxy_detect_seq: 0,
             _proxy_input_subs: subs,
         }
     }
@@ -120,6 +130,8 @@ impl AioApp {
             self.service
                 .refresh_agent_for_env(enabled, env.clone(), false);
         }
+        let settings = self.service.agent_settings();
+        self.sync_global_proxy_editor(&settings.proxy, &env, window, cx);
         self.edit_agent(kind, window, cx);
     }
 

@@ -3,9 +3,10 @@
 //! Uses `mermaid-rs-renderer` for parsing/layout/SVG generation and GPUI's built-in
 //! `SvgRenderer` (which loads system fonts including CJK fallbacks) for HiDPI rasterization.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::Hasher as _;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -29,6 +30,9 @@ use crate::theme::{
 const MAX_RENDER_CACHE_ENTRIES: usize = 64;
 const MAX_VIEW_STATE_ENTRIES: usize = 128;
 const MAX_TEXTURE_EDGE_PX: f32 = 4096.0;
+/// `gpui::SvgRenderer::render_single_frame` internally multiplies the passed scale by 2.0
+/// (`SMOOTH_SVG_SCALE_FACTOR`). Accounting for it avoids 4x (16x area) double-rasterization.
+const GPUI_SVG_INTERNAL_SCALE: f32 = 2.0;
 const FIT_MAX_HEIGHT_PX: f32 = 640.0;
 const ZOOM_STEPS: &[f32] = &[0.75, 1.0, 1.25, 1.5, 2.0];
 
@@ -72,8 +76,44 @@ struct MermaidViewState {
     copied_until: Option<Instant>,
 }
 
-static RENDER_CACHE: LazyLock<Mutex<HashMap<RenderCacheKey, MermaidRenderOutcome>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+#[derive(Default)]
+struct BoundedMermaidCache {
+    entries: HashMap<RenderCacheKey, MermaidRenderOutcome>,
+    order: VecDeque<RenderCacheKey>,
+}
+
+impl BoundedMermaidCache {
+    fn get(&self, key: &RenderCacheKey) -> Option<MermaidRenderOutcome> {
+        self.entries.get(key).cloned()
+    }
+
+    fn insert(
+        &mut self,
+        key: RenderCacheKey,
+        outcome: MermaidRenderOutcome,
+    ) -> Vec<Arc<RenderImage>> {
+        let mut evicted = Vec::new();
+        if let Some(prev) = self.entries.insert(key, outcome) {
+            if let MermaidRenderOutcome::Ready(r) = prev {
+                evicted.push(r.image);
+            }
+            return evicted;
+        }
+        self.order.push_back(key);
+        while self.entries.len() > MAX_RENDER_CACHE_ENTRIES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(MermaidRenderOutcome::Ready(r)) = self.entries.remove(&oldest) {
+                evicted.push(r.image);
+            }
+        }
+        evicted
+    }
+}
+
+static RENDER_CACHE: LazyLock<Mutex<BoundedMermaidCache>> =
+    LazyLock::new(|| Mutex::new(BoundedMermaidCache::default()));
 
 static VIEW_STATES: LazyLock<Mutex<HashMap<u64, MermaidViewState>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -164,44 +204,55 @@ pub fn aio_mermaid_theme(mode: UiThemeMode) -> MermaidTheme {
     }
 }
 
+fn mermaid_raster_scale(max_edge: f32) -> f32 {
+    let max_logical_edge = MAX_TEXTURE_EDGE_PX / GPUI_SVG_INTERNAL_SCALE;
+    (max_logical_edge / max_edge.max(1.0)).clamp(0.25, 1.0)
+}
+
 /// Compiles Mermaid source into themed SVG and natural logical dimensions.
 pub fn compile_mermaid_svg(code: &str, mode: UiThemeMode) -> Result<CompiledMermaidSvg, String> {
     let trimmed = code.trim();
     if trimmed.is_empty() {
         return Err("Mermaid 代码块为空".to_owned());
     }
-    let parsed = parse_mermaid(trimmed).map_err(|err| err.to_string())?;
-    let kind_label = diagram_kind_label(parsed.graph.kind);
-    let theme = aio_mermaid_theme(mode);
-    let config = LayoutConfig::default();
-    let layout = compute_layout(&parsed.graph, &theme, &config);
-    let dims = measure_svg_dimensions(&layout, &config, None);
-    let svg = render_svg(&layout, &theme, &config);
+    let compiled = catch_unwind(AssertUnwindSafe(|| -> Result<CompiledMermaidSvg, String> {
+        let parsed = parse_mermaid(trimmed).map_err(|err| err.to_string())?;
+        let kind_label = diagram_kind_label(parsed.graph.kind);
+        let theme = aio_mermaid_theme(mode);
+        let config = LayoutConfig::default();
+        let layout = compute_layout(&parsed.graph, &theme, &config);
+        let dims = measure_svg_dimensions(&layout, &config, None);
+        let svg = render_svg(&layout, &theme, &config);
 
-    let width = if dims.width.is_finite() && dims.width > 1.0 {
-        dims.width
-    } else {
-        480.0
-    };
-    let height = if dims.height.is_finite() && dims.height > 1.0 {
-        dims.height
-    } else {
-        240.0
-    };
+        let width = if dims.width.is_finite() && dims.width > 1.0 {
+            dims.width
+        } else {
+            480.0
+        };
+        let height = if dims.height.is_finite() && dims.height > 1.0 {
+            dims.height
+        } else {
+            240.0
+        };
 
-    Ok(CompiledMermaidSvg {
-        svg,
-        width,
-        height,
-        kind_label,
-    })
+        Ok(CompiledMermaidSvg {
+            svg,
+            width,
+            height,
+            kind_label,
+        })
+    }));
+    match compiled {
+        Ok(res) => res,
+        Err(_) => Err("Mermaid 渲染器内部异常，已回退源码视图".to_owned()),
+    }
 }
 
 fn get_or_render(
     code: &str,
     mode: UiThemeMode,
     svg_renderer: &SvgRenderer,
-) -> MermaidRenderOutcome {
+) -> (MermaidRenderOutcome, Vec<Arc<RenderImage>>) {
     let key = RenderCacheKey {
         code_hash: hash_value(&code),
         code_len: code.len(),
@@ -211,13 +262,13 @@ fn get_or_render(
     if let Ok(cache) = RENDER_CACHE.lock()
         && let Some(hit) = cache.get(&key)
     {
-        return hit.clone();
+        return (hit, Vec::new());
     }
 
     let outcome = match compile_mermaid_svg(code, mode) {
         Ok(compiled) => {
             let max_edge = compiled.width.max(compiled.height).max(1.0);
-            let raster_scale = 2.0_f32.min(MAX_TEXTURE_EDGE_PX / max_edge).max(1.0);
+            let raster_scale = mermaid_raster_scale(max_edge);
             match svg_renderer.render_single_frame(compiled.svg.as_bytes(), raster_scale) {
                 Ok(image) => MermaidRenderOutcome::Ready(RenderedMermaid {
                     image,
@@ -231,14 +282,13 @@ fn get_or_render(
         Err(err) => MermaidRenderOutcome::Failed(err),
     };
 
-    if let Ok(mut cache) = RENDER_CACHE.lock() {
-        if cache.len() >= MAX_RENDER_CACHE_ENTRIES {
-            cache.clear();
-        }
-        cache.insert(key, outcome.clone());
-    }
+    let evicted = if let Ok(mut cache) = RENDER_CACHE.lock() {
+        cache.insert(key, outcome.clone())
+    } else {
+        Vec::new()
+    };
 
-    outcome
+    (outcome, evicted)
 }
 
 fn read_view_state(state_key: u64) -> MermaidViewState {
@@ -288,7 +338,10 @@ pub fn render_mermaid_card<V: 'static>(
     let trimmed = source.trim();
     let mode = active_theme_mode();
     let svg_renderer = cx.svg_renderer();
-    let outcome = get_or_render(trimmed, mode, &svg_renderer);
+    let (outcome, evicted_images) = get_or_render(trimmed, mode, &svg_renderer);
+    for img in evicted_images {
+        cx.drop_image(img, None);
+    }
 
     let state_key = hash_value(&(card_id.as_ref(), hash_value(&trimmed)));
     let view_state = read_view_state(state_key);
@@ -536,6 +589,13 @@ pub fn render_mermaid_card<V: 'static>(
                                         st.copied_until =
                                             Some(Instant::now() + Duration::from_secs(2));
                                     });
+                                    cx.spawn(async move |this, cx| {
+                                        cx.background_executor()
+                                            .timer(Duration::from_secs(2))
+                                            .await;
+                                        let _ = this.update(cx, |_, cx| cx.notify());
+                                    })
+                                    .detach();
                                     cx.notify();
                                 }))
                                 .child(
@@ -679,5 +739,22 @@ mod tests {
         assert!(compiled.svg.contains("渲染结果"));
 
         assert!(compile_mermaid_svg("   \n  ", UiThemeMode::Dark).is_err());
+    }
+
+    #[test]
+    fn clamps_raster_scale_for_gpui_smooth_factor_and_handles_malformed_diagrams() {
+        assert!((mermaid_raster_scale(400.0) - 1.0).abs() < 1e-4);
+        assert!((mermaid_raster_scale(2048.0) - 1.0).abs() < 1e-4);
+        assert!((mermaid_raster_scale(4096.0) - 0.5).abs() < 1e-4);
+        assert!((mermaid_raster_scale(20_000.0) - 0.25).abs() < 1e-4);
+
+        for malformed in [
+            "flowchart LR\n  A[",
+            "sequenceDiagram\n  ->>",
+            "gantt\n  :::",
+            "pie\n  \"A\" : NaN",
+        ] {
+            let _ = compile_mermaid_svg(malformed, UiThemeMode::Dark);
+        }
     }
 }

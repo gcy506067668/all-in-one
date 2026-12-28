@@ -203,20 +203,40 @@ pub fn validate_proxy_url(url: &str) -> Result<()> {
             && !trimmed.contains(char::is_control),
         "代理地址不能包含空格或控制字符"
     );
-    let lower = trimmed.to_ascii_lowercase();
-    let rest = lower
-        .strip_prefix("http://")
-        .or_else(|| lower.strip_prefix("https://"))
-        .or_else(|| lower.strip_prefix("socks5://"))
-        .or_else(|| lower.strip_prefix("socks5h://"))
-        .or_else(|| lower.strip_prefix("socks4://"))
-        .or_else(|| lower.strip_prefix("socks4a://"))
-        .context("代理地址须以 http://、https:// 或 socks5:// 开头")?;
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|_| anyhow::anyhow!("代理地址格式无效，例如 http://127.0.0.1:7897"))?;
     ensure!(
-        !rest.is_empty() && !rest.starts_with('/'),
+        matches!(
+            parsed.scheme().to_ascii_lowercase().as_str(),
+            "http" | "https" | "socks5" | "socks5h" | "socks4" | "socks4a"
+        ),
+        "代理地址须以 http://、https:// 或 socks5:// 开头"
+    );
+    ensure!(
+        parsed.has_host(),
         "代理地址缺少主机名或端口，例如 http://127.0.0.1:7897"
     );
     Ok(())
+}
+
+/// Redacts embedded credentials (`user:password@`) from a proxy URL before displaying it
+/// in UI toasts or diagnostic logs.
+pub fn redact_proxy_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(mut parsed) = url::Url::parse(trimmed) {
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            let _ = parsed.set_username("***");
+            let _ = parsed.set_password(None);
+            return parsed.to_string();
+        }
+        return trimmed.to_owned();
+    }
+    if let Some((scheme, rest)) = trimmed.split_once("://")
+        && let Some((_, host_part)) = rest.rsplit_once('@')
+    {
+        return format!("{scheme}://***@{host_part}");
+    }
+    trimmed.to_owned()
 }
 
 fn build_merged_no_proxy(extra: &str) -> String {
@@ -961,6 +981,7 @@ impl WorkbenchService {
             }
             report.probing = true;
         }
+        let initial_proxy = self.agent_resolved_proxy(kind, &env);
         let this = self.clone();
         self.runtime.spawn(async move {
             let mut report = AgentReport::default();
@@ -983,10 +1004,13 @@ impl WorkbenchService {
             let quota_to_record = {
                 // Hold settings.read() across reports/env_reports commit (matching save_agent_settings
                 // lock order: settings -> reports/env_reports) to prevent stale probes from
-                // overwriting a newer probe started after a CLI path change.
+                // overwriting a newer probe started after a CLI path or proxy change.
                 let settings = this.agents.settings.read().unwrap();
                 let active = &settings.agents[&kind];
-                if !active.enabled || active.path(&env) != config.path(&env) {
+                if !active.enabled
+                    || active.path(&env) != config.path(&env)
+                    || settings.resolved_proxy(kind, &env) != initial_proxy
+                {
                     if let Some(previous) = this.agents.reports.write().unwrap().get_mut(&scope) {
                         previous.probing = false;
                     }
@@ -1047,6 +1071,7 @@ impl WorkbenchService {
         }
         let _ = self.events_tx.send(WorkbenchEvent::CliHealthUpdated);
 
+        let initial_proxy = self.agent_resolved_proxy(kind, &env);
         let this = self.clone();
         self.runtime.spawn(async move {
             let fetch = async {
@@ -1058,7 +1083,10 @@ impl WorkbenchService {
             let result = tokio::time::timeout(Duration::from_secs(20), fetch).await;
             let settings = this.agents.settings.read().unwrap();
             let active = &settings.agents[&kind];
-            if !active.enabled || active.path(&env) != config.path(&env) {
+            if !active.enabled
+                || active.path(&env) != config.path(&env)
+                || settings.resolved_proxy(kind, &env) != initial_proxy
+            {
                 if let Some(slot) = this.agents.quotas.write().unwrap().get_mut(&scope) {
                     slot.probing = false;
                 }
@@ -1365,5 +1393,17 @@ mod tests {
         assert!(validate_proxy_url("127.0.0.1:7897").is_err());
         assert!(validate_proxy_url("http://127.0.0.1:7897 extra").is_err());
         assert!(validate_proxy_url("ftp://127.0.0.1:21").is_err());
+        assert!(validate_proxy_url("http://:7897").is_err());
+        assert!(validate_proxy_url("http://user@").is_err());
+        assert!(validate_proxy_url("http://[::1").is_err());
+
+        assert_eq!(
+            redact_proxy_url("http://alice:s3cr3t@127.0.0.1:7897"),
+            "http://***@127.0.0.1:7897/"
+        );
+        assert_eq!(
+            redact_proxy_url("http://127.0.0.1:7897"),
+            "http://127.0.0.1:7897"
+        );
     }
 }

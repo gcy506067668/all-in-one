@@ -18,7 +18,7 @@ use gpui::{
     prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    Sizable,
+    Disableable as _, Sizable,
     button::{Button, ButtonVariants as _},
     input::{InputState, Textarea, TextareaState},
     menu::{DropdownMenu as _, PopupMenuItem},
@@ -89,6 +89,7 @@ pub struct ExtensionsEditorState {
     loading: bool,
     load_seq: u64,
     saving: bool,
+    save_seq: u64,
     error: Option<String>,
     editor: Option<ActiveExtensionEditor>,
     pending_delete: Option<PendingDelete>,
@@ -120,6 +121,7 @@ impl ExtensionsEditorState {
             loading: false,
             load_seq: 0,
             saving: false,
+            save_seq: 0,
             error: None,
             editor: None,
             pending_delete: None,
@@ -169,6 +171,16 @@ impl ExtensionsEditorState {
         self.editor = None;
         self.error = None;
     }
+
+    pub fn is_skill_preview_active(&self) -> bool {
+        matches!(
+            self.editor,
+            Some(ActiveExtensionEditor::SkillForm {
+                preview_mode: true,
+                ..
+            })
+        )
+    }
 }
 
 fn default_agent_targets(app: &AioApp) -> Vec<AgentKind> {
@@ -193,7 +205,9 @@ fn toggle_target(targets: &mut Vec<AgentKind>, kind: AgentKind) {
 impl AioApp {
     pub(super) fn open_extensions_settings(&mut self, cx: &mut Context<Self>) {
         let env = self.current_project_env();
+        let env_changed = self.extensions.env != env;
         self.extensions.env = env.clone();
+        let mut scope_changed = false;
         if let ExtensionScope::Project { project_id, .. } = &self.extensions.scope {
             let still_matches = self
                 .service
@@ -201,7 +215,11 @@ impl AioApp {
                 .is_some_and(|p| p.env == env);
             if !still_matches {
                 self.extensions.scope = ExtensionScope::Global;
+                scope_changed = true;
             }
+        }
+        if env_changed || scope_changed {
+            self.extensions.snapshot = ExtensionsSnapshot::default();
         }
         self.extensions.error = None;
         self.extensions.pending_delete = None;
@@ -214,6 +232,7 @@ impl AioApp {
         }
         self.extensions.env = env;
         self.extensions.scope = ExtensionScope::Global;
+        self.extensions.snapshot = ExtensionsSnapshot::default();
         self.extensions.editor = None;
         self.extensions.pending_delete = None;
         self.extensions.error = None;
@@ -225,6 +244,7 @@ impl AioApp {
             return;
         }
         self.extensions.scope = scope;
+        self.extensions.snapshot = ExtensionsSnapshot::default();
         self.extensions.editor = None;
         self.extensions.pending_delete = None;
         self.extensions.error = None;
@@ -466,9 +486,13 @@ impl AioApp {
             targets,
         };
         self.extensions.saving = true;
+        self.extensions.save_seq = self.extensions.save_seq.wrapping_add(1);
+        let save_seq = self.extensions.save_seq;
         self.extensions.error = None;
         let env = self.extensions.env.clone();
         let scope = self.extensions.scope.clone();
+        let env_for_post = env.clone();
+        let scope_for_post = scope.clone();
         let runtime = self.service.runtime().clone();
         cx.spawn(async move |this, cx| {
             let res = runtime
@@ -477,16 +501,31 @@ impl AioApp {
                 .map_err(anyhow::Error::from)
                 .and_then(|r| r);
             let _ = this.update(cx, |app, cx| {
-                app.extensions.saving = false;
+                if app.extensions.save_seq == save_seq {
+                    app.extensions.saving = false;
+                }
+                let same_context =
+                    app.extensions.env == env_for_post && app.extensions.scope == scope_for_post;
                 match res {
                     Ok(()) => {
-                        app.close_modal(cx);
-                        app.refresh_extensions_snapshot(cx);
-                        app.refresh_agent_health_after_extension_change();
+                        if matches!(app.active_modal, Some(ActiveModal::ExtensionEditor))
+                            && app.extensions.save_seq == save_seq
+                        {
+                            app.close_modal(cx);
+                        }
+                        if same_context {
+                            app.refresh_extensions_snapshot(cx);
+                        }
+                        app.refresh_agent_health_after_extension_change(
+                            &env_for_post,
+                            &scope_for_post,
+                        );
                         app.show_toast(format!("已保存 MCP：{name}"), cx);
                     }
                     Err(err) => {
-                        app.extensions.error = Some(err.to_string());
+                        if same_context && app.extensions.save_seq == save_seq {
+                            app.extensions.error = Some(err.to_string());
+                        }
                     }
                 }
                 cx.notify();
@@ -515,32 +554,67 @@ impl AioApp {
         };
         let count = drafts.len();
         self.extensions.saving = true;
+        self.extensions.save_seq = self.extensions.save_seq.wrapping_add(1);
+        let save_seq = self.extensions.save_seq;
         self.extensions.error = None;
         let env = self.extensions.env.clone();
         let scope = self.extensions.scope.clone();
+        let env_for_post = env.clone();
+        let scope_for_post = scope.clone();
         let runtime = self.service.runtime().clone();
         cx.spawn(async move |this, cx| {
             let res = runtime
                 .spawn(async move {
+                    let mut saved = 0usize;
                     for draft in drafts {
-                        save_mcp_server(&env, &scope, draft).await?;
+                        if let Err(err) = save_mcp_server(&env, &scope, draft).await {
+                            return (saved, Err(err));
+                        }
+                        saved += 1;
                     }
-                    Ok::<(), anyhow::Error>(())
+                    (saved, Ok::<(), anyhow::Error>(()))
                 })
-                .await
-                .map_err(anyhow::Error::from)
-                .and_then(|r| r);
+                .await;
             let _ = this.update(cx, |app, cx| {
-                app.extensions.saving = false;
+                if app.extensions.save_seq == save_seq {
+                    app.extensions.saving = false;
+                }
+                let same_context =
+                    app.extensions.env == env_for_post && app.extensions.scope == scope_for_post;
                 match res {
-                    Ok(()) => {
-                        app.close_modal(cx);
-                        app.refresh_extensions_snapshot(cx);
-                        app.refresh_agent_health_after_extension_change();
+                    Ok((_saved, Ok(()))) => {
+                        if matches!(app.active_modal, Some(ActiveModal::ExtensionEditor))
+                            && app.extensions.save_seq == save_seq
+                        {
+                            app.close_modal(cx);
+                        }
+                        if same_context {
+                            app.refresh_extensions_snapshot(cx);
+                        }
+                        app.refresh_agent_health_after_extension_change(
+                            &env_for_post,
+                            &scope_for_post,
+                        );
                         app.show_toast(format!("已导入 {count} 个 MCP 服务"), cx);
                     }
+                    Ok((saved, Err(err))) => {
+                        if saved > 0 {
+                            if same_context {
+                                app.refresh_extensions_snapshot(cx);
+                            }
+                            app.refresh_agent_health_after_extension_change(
+                                &env_for_post,
+                                &scope_for_post,
+                            );
+                        }
+                        if same_context && app.extensions.save_seq == save_seq {
+                            app.extensions.error = Some(err.to_string());
+                        }
+                    }
                     Err(err) => {
-                        app.extensions.error = Some(err.to_string());
+                        if same_context && app.extensions.save_seq == save_seq {
+                            app.extensions.error = Some(err.to_string());
+                        }
                     }
                 }
                 cx.notify();
@@ -551,6 +625,9 @@ impl AioApp {
     }
 
     fn toggle_mcp_entry(&mut self, entry: McpServerEntry, enabled: bool, cx: &mut Context<Self>) {
+        if self.extensions.saving || self.extensions.loading {
+            return;
+        }
         let draft = McpServerDraft {
             original_name: Some(entry.name.clone()),
             name: entry.name.clone(),
@@ -562,8 +639,13 @@ impl AioApp {
                 entry.agents
             },
         };
+        self.extensions.saving = true;
+        self.extensions.save_seq = self.extensions.save_seq.wrapping_add(1);
+        let save_seq = self.extensions.save_seq;
         let env = self.extensions.env.clone();
         let scope = self.extensions.scope.clone();
+        let env_for_post = env.clone();
+        let scope_for_post = scope.clone();
         let runtime = self.service.runtime().clone();
         let label = entry.name;
         cx.spawn(async move |this, cx| {
@@ -573,29 +655,50 @@ impl AioApp {
                 .map_err(anyhow::Error::from)
                 .and_then(|r| r);
             let _ = this.update(cx, |app, cx| {
+                if app.extensions.save_seq == save_seq {
+                    app.extensions.saving = false;
+                }
+                let same_context =
+                    app.extensions.env == env_for_post && app.extensions.scope == scope_for_post;
                 match res {
                     Ok(()) => {
-                        app.refresh_extensions_snapshot(cx);
-                        app.refresh_agent_health_after_extension_change();
+                        if same_context {
+                            app.refresh_extensions_snapshot(cx);
+                        }
+                        app.refresh_agent_health_after_extension_change(
+                            &env_for_post,
+                            &scope_for_post,
+                        );
                         app.show_toast(
                             format!("{} MCP：{label}", if enabled { "已启用" } else { "已停用" }),
                             cx,
                         );
                     }
                     Err(err) => {
-                        app.extensions.error = Some(err.to_string());
+                        if same_context {
+                            app.extensions.error = Some(err.to_string());
+                        }
                     }
                 }
                 cx.notify();
             });
         })
         .detach();
+        cx.notify();
     }
 
     fn confirm_delete_mcp(&mut self, name: String, cx: &mut Context<Self>) {
+        if self.extensions.saving || self.extensions.loading {
+            return;
+        }
         self.extensions.pending_delete = None;
+        self.extensions.saving = true;
+        self.extensions.save_seq = self.extensions.save_seq.wrapping_add(1);
+        let save_seq = self.extensions.save_seq;
         let env = self.extensions.env.clone();
         let scope = self.extensions.scope.clone();
+        let env_for_post = env.clone();
+        let scope_for_post = scope.clone();
         let runtime = self.service.runtime().clone();
         let label = name.clone();
         cx.spawn(async move |this, cx| {
@@ -605,20 +708,33 @@ impl AioApp {
                 .map_err(anyhow::Error::from)
                 .and_then(|r| r);
             let _ = this.update(cx, |app, cx| {
+                if app.extensions.save_seq == save_seq {
+                    app.extensions.saving = false;
+                }
+                let same_context =
+                    app.extensions.env == env_for_post && app.extensions.scope == scope_for_post;
                 match res {
                     Ok(()) => {
-                        app.refresh_extensions_snapshot(cx);
-                        app.refresh_agent_health_after_extension_change();
+                        if same_context {
+                            app.refresh_extensions_snapshot(cx);
+                        }
+                        app.refresh_agent_health_after_extension_change(
+                            &env_for_post,
+                            &scope_for_post,
+                        );
                         app.show_toast(format!("已删除 MCP：{label}"), cx);
                     }
                     Err(err) => {
-                        app.extensions.error = Some(err.to_string());
+                        if same_context {
+                            app.extensions.error = Some(err.to_string());
+                        }
                     }
                 }
                 cx.notify();
             });
         })
         .detach();
+        cx.notify();
     }
 
     fn open_new_skill_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -734,9 +850,13 @@ impl AioApp {
             targets,
         };
         self.extensions.saving = true;
+        self.extensions.save_seq = self.extensions.save_seq.wrapping_add(1);
+        let save_seq = self.extensions.save_seq;
         self.extensions.error = None;
         let env = self.extensions.env.clone();
         let scope = self.extensions.scope.clone();
+        let env_for_post = env.clone();
+        let scope_for_post = scope.clone();
         let runtime = self.service.runtime().clone();
         cx.spawn(async move |this, cx| {
             let res = runtime
@@ -745,16 +865,31 @@ impl AioApp {
                 .map_err(anyhow::Error::from)
                 .and_then(|r| r);
             let _ = this.update(cx, |app, cx| {
-                app.extensions.saving = false;
+                if app.extensions.save_seq == save_seq {
+                    app.extensions.saving = false;
+                }
+                let same_context =
+                    app.extensions.env == env_for_post && app.extensions.scope == scope_for_post;
                 match res {
                     Ok(()) => {
-                        app.close_modal(cx);
-                        app.refresh_extensions_snapshot(cx);
-                        app.refresh_agent_health_after_extension_change();
+                        if matches!(app.active_modal, Some(ActiveModal::ExtensionEditor))
+                            && app.extensions.save_seq == save_seq
+                        {
+                            app.close_modal(cx);
+                        }
+                        if same_context {
+                            app.refresh_extensions_snapshot(cx);
+                        }
+                        app.refresh_agent_health_after_extension_change(
+                            &env_for_post,
+                            &scope_for_post,
+                        );
                         app.show_toast(format!("已保存 Skill：{slug}"), cx);
                     }
                     Err(err) => {
-                        app.extensions.error = Some(err.to_string());
+                        if same_context && app.extensions.save_seq == save_seq {
+                            app.extensions.error = Some(err.to_string());
+                        }
                     }
                 }
                 cx.notify();
@@ -765,9 +900,17 @@ impl AioApp {
     }
 
     fn confirm_delete_skill(&mut self, slug: String, cx: &mut Context<Self>) {
+        if self.extensions.saving || self.extensions.loading {
+            return;
+        }
         self.extensions.pending_delete = None;
+        self.extensions.saving = true;
+        self.extensions.save_seq = self.extensions.save_seq.wrapping_add(1);
+        let save_seq = self.extensions.save_seq;
         let env = self.extensions.env.clone();
         let scope = self.extensions.scope.clone();
+        let env_for_post = env.clone();
+        let scope_for_post = scope.clone();
         let runtime = self.service.runtime().clone();
         let label = slug.clone();
         cx.spawn(async move |this, cx| {
@@ -777,25 +920,41 @@ impl AioApp {
                 .map_err(anyhow::Error::from)
                 .and_then(|r| r);
             let _ = this.update(cx, |app, cx| {
+                if app.extensions.save_seq == save_seq {
+                    app.extensions.saving = false;
+                }
+                let same_context =
+                    app.extensions.env == env_for_post && app.extensions.scope == scope_for_post;
                 match res {
                     Ok(()) => {
-                        app.refresh_extensions_snapshot(cx);
-                        app.refresh_agent_health_after_extension_change();
+                        if same_context {
+                            app.refresh_extensions_snapshot(cx);
+                        }
+                        app.refresh_agent_health_after_extension_change(
+                            &env_for_post,
+                            &scope_for_post,
+                        );
                         app.show_toast(format!("已删除 Skill：{label}"), cx);
                     }
                     Err(err) => {
-                        app.extensions.error = Some(err.to_string());
+                        if same_context {
+                            app.extensions.error = Some(err.to_string());
+                        }
                     }
                 }
                 cx.notify();
             });
         })
         .detach();
+        cx.notify();
     }
 
-    fn refresh_agent_health_after_extension_change(&self) {
-        let env = self.extensions.env.clone();
-        let scope_project = match &self.extensions.scope {
+    fn refresh_agent_health_after_extension_change(
+        &self,
+        env: &ExecutionEnv,
+        scope: &ExtensionScope,
+    ) {
+        let scope_project = match scope {
             ExtensionScope::Global => self.current_scope().1,
             ExtensionScope::Project { project_id, .. } => Some(project_id.clone()),
         };
@@ -1656,10 +1815,12 @@ impl AioApp {
                                     .gap_1p5()
                                     .child(
                                         Switch::new(SharedString::from(format!(
-                                            "ext-mcp-sw-{idx}"
+                                            "ext-mcp-sw-{}",
+                                            entry_for_toggle.name
                                         )))
                                         .small()
                                         .checked(entry.enabled)
+                                        .disabled(self.extensions.saving || self.extensions.loading)
                                         .on_change(cx.listener(move |this, on: &bool, _, cx| {
                                             this.toggle_mcp_entry(
                                                 entry_for_toggle.clone(),

@@ -169,7 +169,10 @@ impl AgentProvider for Agy {
 
     async fn delete_session(&self, target: Target<'_>, session_id: &str) -> Result<()> {
         let id = session_id.trim();
-        ensure!(!id.is_empty(), "Agy 原生会话 ID 不能为空");
+        ensure!(
+            !id.is_empty() && !id.starts_with('-'),
+            "Agy 原生会话 ID 无效"
+        );
         let out = target
             .env
             .exec_with_env(

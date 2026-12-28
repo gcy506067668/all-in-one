@@ -2,10 +2,13 @@ pub mod agents;
 pub use agents::{
     AgentConfig, AgentProxyOverride, AgentProxyPolicy, AgentProxySettings, AgentRegistry,
     AgentSettings, ProxyMode, QUOTA_POLL_INTERVAL_SECS, QuotaState, ResolvedAgentProxy,
-    validate_proxy_url,
+    redact_proxy_url, validate_proxy_url,
 };
 pub mod choices;
-pub use choices::{ChoiceOption, ChoiceQuestion, InteractiveChoicePrompt, parse_interactive_choices};
+pub use choices::{
+    ChoiceOption, ChoiceQuestion, InteractiveChoicePrompt, last_assistant_reply_awaits_choice,
+    parse_interactive_choices,
+};
 pub mod extensions;
 pub use extensions::{
     ExtensionScope, ExtensionsSnapshot, McpServerDraft, McpServerEntry, McpTransport, SkillDraft,
@@ -27,9 +30,10 @@ pub mod wiki;
 pub use aio_agent::AgentKind;
 pub use installer::{
     AgentInstallEvent, AgentInstallOutcome, AgentInstallSpec, AgentLoginEvent, AgentQuickProbe,
-    MAX_INSTALL_LOG_LINES, extract_first_https_url, format_login_command, install_spec_for,
-    install_spec_for_platform, push_install_log_line, quick_probe_agent, run_agent_install,
-    run_agent_login, sanitize_install_log_line, should_auto_show_onboarding,
+    MAX_INSTALL_LOG_LINES, extract_first_https_url, format_login_command,
+    format_login_command_with_proxy, install_spec_for, install_spec_for_platform,
+    push_install_log_line, quick_probe_agent, run_agent_install, run_agent_login,
+    sanitize_install_log_line, should_auto_show_onboarding,
 };
 pub use handoff::{
     AUTO_SUMMARIZE_TURN_THRESHOLD_DEFAULT, AUTO_SUMMARIZE_TURN_THRESHOLD_MAX,

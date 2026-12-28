@@ -2,6 +2,10 @@
 //! `ask_question` output). Shared between `aio-workbench` (to pause auto-draining queued
 //! prompts while the Agent awaits a user choice) and `aio-app` (to render clickable option cards).
 
+use std::sync::Arc;
+
+use crate::TimelineItem;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChoiceOption {
     pub number: usize,
@@ -21,12 +25,39 @@ pub struct InteractiveChoicePrompt {
     pub questions: Vec<ChoiceQuestion>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChoiceMarkerStyle {
+    /// `- [1] ...` / `* [1] ...` (exact `agy --acp` `ask_question` output).
+    BulletBracket,
+    /// Bare `[1] ...` without bullet prefix (can also appear in citations/footnotes).
+    BareBracket,
+    /// `1. ...` or `1) ...`.
+    PlainNumber,
+}
+
 struct RawChoiceBlock {
     start_line: usize,
     end_line: usize,
     options: Vec<ChoiceOption>,
-    has_bracket_style: bool,
+    has_bullet_bracket: bool,
     has_recommended: bool,
+}
+
+/// Returns `true` when the latest assistant text reply in `timeline` ends with a structured
+/// interactive choice prompt awaiting user selection (shared by `settle_turn` and composer UI).
+pub fn last_assistant_reply_awaits_choice(timeline: &[Arc<TimelineItem>]) -> bool {
+    for item in timeline.iter().rev() {
+        match item.as_ref() {
+            TimelineItem::AssistantMessage { text, .. } => {
+                if !text.trim().is_empty() {
+                    return parse_interactive_choices(text).is_some();
+                }
+            }
+            TimelineItem::UserMessage { .. } => break,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Detects single- or multi-question interactive multiple-choice prompts emitted by agents.
@@ -57,10 +88,10 @@ pub fn parse_interactive_choices(text: &str) -> Option<InteractiveChoicePrompt> 
     let mut i = 0;
     while i < end {
         let trimmed = lines[i].trim();
-        if let Some((1, first_rest, first_bracket)) = parse_choice_line(trimmed) {
+        if let Some((1, first_rest, first_style)) = parse_choice_line(trimmed) {
             let start_line = i;
             let mut options: Vec<ChoiceOption> = Vec::new();
-            let mut has_bracket_style = first_bracket;
+            let mut has_bullet_bracket = first_style == ChoiceMarkerStyle::BulletBracket;
             let mut has_recommended = false;
             let mut cur_num: usize = 1;
             let mut cur_text = first_rest.to_owned();
@@ -85,7 +116,7 @@ pub fn parse_interactive_choices(text: &str) -> Option<InteractiveChoicePrompt> 
                     break;
                 }
 
-                if let Some((num, rest, is_bracket)) = parse_choice_line(t) {
+                if let Some((num, rest, style)) = parse_choice_line(t) {
                     if num == cur_num + 1 && options.len() < 8 {
                         let (label, rec) = strip_recommended_tag(&cur_text);
                         if label.is_empty() {
@@ -98,7 +129,7 @@ pub fn parse_interactive_choices(text: &str) -> Option<InteractiveChoicePrompt> 
                             label,
                             recommended: rec,
                         });
-                        has_bracket_style |= is_bracket;
+                        has_bullet_bracket |= style == ChoiceMarkerStyle::BulletBracket;
                         cur_num = num;
                         cur_text = rest.to_owned();
                         cont_lines = 0;
@@ -116,6 +147,7 @@ pub fn parse_interactive_choices(text: &str) -> Option<InteractiveChoicePrompt> 
                 if cont_lines < 2
                     && !t.ends_with('?')
                     && !t.ends_with('？')
+                    && !is_choice_footer_instruction(t)
                     && !next_starts_new_block
                 {
                     cur_text.push(' ');
@@ -143,7 +175,7 @@ pub fn parse_interactive_choices(text: &str) -> Option<InteractiveChoicePrompt> 
                     start_line,
                     end_line: last_opt_line + 1,
                     options,
-                    has_bracket_style,
+                    has_bullet_bracket,
                     has_recommended,
                 });
                 i = last_opt_line + 1;
@@ -176,10 +208,12 @@ pub fn parse_interactive_choices(text: &str) -> Option<InteractiveChoicePrompt> 
             return None;
         }
 
-        if !block.has_bracket_style {
-            // Plain `1. ...` lists are ubiquitous in normal summaries, steps, and reports.
-            // Reject Markdown section headings and report-shaped list items aggressively.
-            if prompt.trim_start().starts_with('#') || looks_like_report_list(&block.options, block.has_recommended) {
+        if !block.has_bullet_bracket {
+            // Plain `1. ...` lists and bare `[1] ...` citations/footnotes must pass strict
+            // report/reference rejection and explicit choice cue verification.
+            if prompt.trim_start().starts_with('#')
+                || looks_like_report_list(&block.options, block.has_recommended)
+            {
                 return None;
             }
             if !block.has_recommended && !prompt_explicitly_asks_choice(&prompt) {
@@ -275,22 +309,42 @@ fn split_preamble_and_question(lines: &[&str]) -> (String, String) {
     (preamble, prompt)
 }
 
-fn parse_choice_line(trimmed: &str) -> Option<(usize, &str, bool)> {
-    let s = trimmed
+fn is_choice_footer_instruction(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    trimmed.starts_with("请回复")
+        || trimmed.starts_with("回复编号")
+        || trimmed.starts_with("请输入编号")
+        || trimmed.starts_with("请直接回复")
+        || lower.starts_with("reply with ")
+        || lower.starts_with("respond with ")
+}
+
+fn parse_choice_line(trimmed: &str) -> Option<(usize, &str, ChoiceMarkerStyle)> {
+    let (has_bullet, s) = if let Some(rest) = trimmed
         .strip_prefix("- ")
         .or_else(|| trimmed.strip_prefix("* "))
         .or_else(|| trimmed.strip_prefix("• "))
-        .unwrap_or(trimmed)
-        .trim_start();
+    {
+        (true, rest.trim_start())
+    } else {
+        (false, trimmed)
+    };
 
-    // Bracket style: `[1] ...` (exact `agy --acp` ask_question output)
+    // Bracket style: `- [1] ...` or `[1] ...` (must have whitespace after `]` so Markdown
+    // reference links `[1]: https://...` and inline links `[1](url)` are never misparsed).
     if let Some(after_open) = s.strip_prefix('[')
         && let Some((num_str, rest)) = after_open.split_once(']')
         && let Ok(num) = num_str.trim().parse::<usize>()
+        && rest.starts_with(char::is_whitespace)
     {
         let body = rest.trim();
         if !body.is_empty() {
-            return Some((num, body, true));
+            let style = if has_bullet {
+                ChoiceMarkerStyle::BulletBracket
+            } else {
+                ChoiceMarkerStyle::BareBracket
+            };
+            return Some((num, body, style));
         }
     }
 
@@ -302,7 +356,7 @@ fn parse_choice_line(trimmed: &str) -> Option<(usize, &str, bool)> {
         if let Some(body) = rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") ")) {
             let body = body.trim();
             if !body.is_empty() {
-                return Some((num, body, false));
+                return Some((num, body, ChoiceMarkerStyle::PlainNumber));
             }
         }
     }
@@ -386,5 +440,17 @@ MCP 与 Skill 的底层配置方式你更倾向哪种?
         let parsed = parse_interactive_choices(manual).expect("explicit choice");
         assert_eq!(parsed.questions.len(), 1);
         assert!(parsed.questions[0].options[0].recommended);
+    }
+
+    #[test]
+    fn rejects_markdown_reference_links_inline_links_and_citations() {
+        let ref_links = "详见参考链接：\n\n[1]: https://example.com/a\n[2]: https://example.com/b";
+        assert!(parse_interactive_choices(ref_links).is_none());
+
+        let inline_links = "相关文档：\n\n[1](https://example.com/a)\n[2](https://example.com/b)";
+        assert!(parse_interactive_choices(inline_links).is_none());
+
+        let citations = "参考文献：\n[1] RFC 9110 HTTP Semantics\n[2] RFC 9113 HTTP/2";
+        assert!(parse_interactive_choices(citations).is_none());
     }
 }

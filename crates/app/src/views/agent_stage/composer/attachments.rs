@@ -298,21 +298,8 @@ impl AioApp {
         let prefix = slot.id_prefix();
         let queued_sid = snap.record.id.clone();
         let queued_count = snap.queued_prompts.len();
-        let paused_for_choice = !is_running
-            && snap
-                .timeline
-                .iter()
-                .rev()
-                .find_map(|item| match item.as_ref() {
-                    aio_workbench::TimelineItem::AssistantMessage { text, .. }
-                        if !text.trim().is_empty() =>
-                    {
-                        Some(aio_workbench::parse_interactive_choices(text).is_some())
-                    }
-                    aio_workbench::TimelineItem::UserMessage { .. } => Some(false),
-                    _ => None,
-                })
-                .unwrap_or(false);
+        let paused_for_choice =
+            !is_running && aio_workbench::last_assistant_reply_awaits_choice(&snap.timeline);
         surface_card()
             .min_w_0()
             .max_w(gpui::rems(crate::theme::PROSE_MAX_WIDTH_REMS))

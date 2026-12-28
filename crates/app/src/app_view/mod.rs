@@ -19,7 +19,7 @@ use keystrokes::ComposerHistoryState;
 use types::PreviewHighlightProvider;
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -110,7 +110,7 @@ impl ConversationSlotState {
                         this.submit_prompt(window, cx);
                     }
                     crate::views::agent_stage::TimelineSlot::Bot => {
-                        let delivery = this.busy_submit_delivery;
+                        let delivery = this.effective_busy_delivery_for(slot);
                         this.submit_prompt_for(slot, delivery, window, cx);
                     }
                 },
@@ -2273,22 +2273,31 @@ impl AioApp {
             cx.notify();
             return;
         }
-        let (path, env) = {
+        let (raw_path, host_path, env) = {
             let browser = self.project_browser.read(cx);
-            (browser.path_value(cx), browser.env().clone())
+            (
+                browser.path_value(cx),
+                browser.resolved_host_path(cx),
+                browser.env().clone(),
+            )
         };
-        if path.is_empty() {
+        if raw_path.is_empty() {
             self.project_browser.update(cx, |b, cx| {
                 b.set_path_error(Some("请选择或输入项目目录".to_string()), cx);
             });
             return;
         }
-        if matches!(env, ExecutionEnv::Local) && !Path::new(&path).is_dir() {
-            self.project_browser.update(cx, |b, cx| {
-                b.set_path_error(Some("目录不存在或不是有效文件夹".to_string()), cx);
-            });
-            return;
-        }
+        let path = if matches!(env, ExecutionEnv::Local) {
+            if !host_path.is_dir() {
+                self.project_browser.update(cx, |b, cx| {
+                    b.set_path_error(Some("目录不存在或不是有效文件夹".to_string()), cx);
+                });
+                return;
+            }
+            host_path.to_string_lossy().into_owned()
+        } else {
+            raw_path
+        };
 
         match self.service.add_project(name, path, env) {
             Ok(proj) => {

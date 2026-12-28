@@ -60,6 +60,8 @@ impl AioApp {
             self.service
                 .refresh_agent_for_env(enabled, env.clone(), false);
         }
+        let settings = self.service.agent_settings();
+        self.sync_global_proxy_editor(&settings.proxy, &env, window, cx);
         let kind = self.editor.kind;
         self.edit_agent(kind, window, cx);
     }
@@ -84,7 +86,6 @@ impl AioApp {
         self.editor
             .agent_proxy_url_input
             .update(cx, |st, cx| st.set_value(agent_proxy_url, window, cx));
-        self.sync_global_proxy_editor(&settings.proxy, &env, window, cx);
         // Reuse cached CLI binary path from the current environment report when available so
         // switching cards or re-entering Settings does not spawn redundant path lookups.
         let cached_binary = self
@@ -175,13 +176,15 @@ impl AioApp {
         cx.notify();
     }
 
-    fn sync_global_proxy_editor(
+    pub(super) fn sync_global_proxy_editor(
         &mut self,
         proxy: &AgentProxySettings,
         env: &ExecutionEnv,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.editor.proxy_detect_seq = self.editor.proxy_detect_seq.wrapping_add(1);
+        self.editor.proxy_detecting = false;
         self.editor.global_proxy_mode = proxy.mode;
         self.editor.proxy_feedback = None;
         let url = proxy.url.clone();
@@ -256,8 +259,11 @@ impl AioApp {
             return;
         }
         self.editor.proxy_detecting = true;
+        self.editor.proxy_detect_seq = self.editor.proxy_detect_seq.wrapping_add(1);
+        let seq = self.editor.proxy_detect_seq;
         self.editor.proxy_feedback = None;
         let env = self.editor.env();
+        let expected_env = env.clone();
         let runtime = self.service.runtime().clone();
         let is_wsl = env.is_wsl();
         let target_url_input = if is_wsl {
@@ -265,7 +271,6 @@ impl AioApp {
         } else {
             self.editor.global_proxy_url_input.clone()
         };
-        let fallback_url_input = self.editor.global_proxy_url_input.clone();
         let handle = window.window_handle();
         cx.spawn(async move |this, cx| {
             let detected = runtime
@@ -274,21 +279,24 @@ impl AioApp {
                 .ok()
                 .flatten();
             let _ = this.update(cx, |app, cx| {
+                if app.editor.proxy_detect_seq != seq || app.editor.env != expected_env {
+                    return;
+                }
                 app.editor.proxy_detecting = false;
                 if let Some(url) = detected {
                     app.editor.global_proxy_mode = ProxyMode::Custom;
                     let url_for_input = url.clone();
                     let _ = handle.update(cx, |_, window, cx| {
-                        let main_empty = fallback_url_input.read(cx).value().trim().is_empty();
-                        if !is_wsl || main_empty {
-                            fallback_url_input
-                                .update(cx, |st, cx| st.set_value(url_for_input.clone(), window, cx));
-                        } else {
-                            target_url_input
-                                .update(cx, |st, cx| st.set_value(url_for_input, window, cx));
-                        }
+                        // In WSL, always populate the WSL-specific proxy field rather than
+                        // overwriting Windows Local's shared proxy URL with a WSL guest address.
+                        target_url_input
+                            .update(cx, |st, cx| st.set_value(url_for_input, window, cx));
                     });
-                    app.show_toast(format!("已读取系统代理：{url}（点击「保存代理」生效）"), cx);
+                    let safe_url = aio_workbench::redact_proxy_url(&url);
+                    app.show_toast(
+                        format!("已读取系统代理：{safe_url}（点击「保存代理」生效）"),
+                        cx,
+                    );
                 } else {
                     app.show_toast("未检测到系统代理配置，请手动填写代理地址", cx);
                 }
@@ -1065,9 +1073,10 @@ impl AioApp {
             .map(|s| s.trim())
             .unwrap_or("");
         let dirty = mode != saved.mode
-            || draft_url != saved.url.trim()
-            || draft_no_proxy != saved.no_proxy.trim()
-            || (wsl_distro.is_some() && draft_wsl_url != saved_wsl_url);
+            || (mode == ProxyMode::Custom
+                && (draft_url != saved.url.trim()
+                    || draft_no_proxy != saved.no_proxy.trim()
+                    || (wsl_distro.is_some() && draft_wsl_url != saved_wsl_url)));
 
         let mode_switcher =
             crate::ui::segmented_track().children(ProxyMode::ALL.into_iter().map(|opt| {
@@ -1077,6 +1086,8 @@ impl AioApp {
                     selected,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    this.editor.proxy_detect_seq = this.editor.proxy_detect_seq.wrapping_add(1);
+                    this.editor.proxy_detecting = false;
                     this.editor.global_proxy_mode = opt;
                     this.editor.proxy_feedback = None;
                     cx.notify();

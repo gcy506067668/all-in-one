@@ -1609,29 +1609,27 @@ impl WorkbenchService {
                     }
                     continue;
                 }
-                let next_queued = match &event {
+                let settlement = match &event {
                     AgentEvent::TurnFinished {
                         stop_reason,
                         empty_reply,
                         ..
-                    } => {
-                        let settlement = if stop_reason == "cancelled" {
-                            TurnSettlement::Cancelled
-                        } else if stop_reason == "compacted" {
-                            TurnSettlement::Compacted
-                        } else if *empty_reply {
-                            TurnSettlement::EmptyReply
-                        } else {
-                            TurnSettlement::Completed
-                        };
-                        this.settle_turn(&sid, settlement)
-                    }
-                    AgentEvent::Error { .. } => this.settle_turn(&sid, TurnSettlement::Failed),
-                    AgentEvent::ProcessExited { .. } => {
-                        this.settle_turn(&sid, TurnSettlement::ProcessExited)
-                    }
+                    } => Some(if stop_reason == "cancelled" {
+                        TurnSettlement::Cancelled
+                    } else if stop_reason == "compacted" {
+                        TurnSettlement::Compacted
+                    } else if *empty_reply {
+                        TurnSettlement::EmptyReply
+                    } else {
+                        TurnSettlement::Completed
+                    }),
+                    AgentEvent::Error { .. } => Some(TurnSettlement::Failed),
+                    AgentEvent::ProcessExited { .. } => Some(TurnSettlement::ProcessExited),
                     _ => None,
                 };
+                let handoff_completed = settlement
+                    .map(|s| this.settle_turn_state(&sid, s))
+                    .unwrap_or(false);
                 match &event {
                     AgentEvent::MessageDelta { .. }
                     | AgentEvent::ThoughtDelta { .. }
@@ -1650,12 +1648,25 @@ impl WorkbenchService {
                         this.persist_session_async(&sid).await;
                     }
                 }
-                if let Some(queued) = next_queued {
-                    this.dispatch_prompt(PromptRequest::from_queued(
+                if let Some(s) = settlement
+                    && let Some(queued) =
+                        this.next_queued_after_settlement(&sid, s, handoff_completed)
+                {
+                    let outcome = this.dispatch_prompt(PromptRequest::from_queued(
                         sid.clone(),
-                        queued,
+                        queued.clone(),
                         PromptDelivery::QueueIfBusy,
                     ));
+                    if matches!(outcome, PromptDispatchOutcome::Queued) {
+                        // A user prompt raced in right before dispatch: keep the popped item at
+                        // the front instead of demoting it to the tail.
+                        this.mutate_session(&sid, |s| {
+                            if let Some(pos) = s.queued_prompts.iter().rposition(|q| q.id == queued.id) {
+                                let item = s.queued_prompts.remove(pos);
+                                s.queued_prompts.insert(0, item);
+                            }
+                        });
+                    }
                 }
                 if exited {
                     break;
@@ -2289,16 +2300,11 @@ impl WorkbenchService {
         .unwrap_or(false)
     }
 
-    pub fn disconnect_session(&self, session_id: &str) -> Result<()> {
+    fn disconnect_session_inner(&self, session_id: &str) -> Option<LiveSession> {
         self.remote.mcp_hub.revoke_session(session_id);
         self.in_flight_turns.lock().unwrap().remove(session_id);
         self.cancel_requested_at.lock().unwrap().remove(session_id);
         let live = self.live.write().expect("live lock").remove(session_id);
-        if let Some(live) = live {
-            self.runtime.spawn(async move {
-                live.client.shutdown().await;
-            });
-        }
         self.mutate_session(session_id, |s| {
             s.connected = false;
             s.pending_permissions.clear();
@@ -2312,7 +2318,22 @@ impl WorkbenchService {
             }
         });
         self.persist_session(session_id);
+        live
+    }
+
+    pub fn disconnect_session(&self, session_id: &str) -> Result<()> {
+        if let Some(live) = self.disconnect_session_inner(session_id) {
+            self.runtime.spawn(async move {
+                live.client.shutdown().await;
+            });
+        }
         Ok(())
+    }
+
+    async fn disconnect_session_and_wait(&self, session_id: &str) {
+        if let Some(live) = self.disconnect_session_inner(session_id) {
+            live.client.shutdown().await;
+        }
     }
 
     /// Returns the distinct Agent CLI backends whose native sessions are exclusively bound to
@@ -2390,8 +2411,9 @@ impl WorkbenchService {
             Vec::new()
         };
 
-        // Always disconnect first so child CLI processes release any file locks on native stores.
-        let _ = self.disconnect_session(session_id);
+        // Always disconnect AND await child CLI shutdown first so Windows file locks on native
+        // stores and git worktrees are released before deletion runs.
+        self.disconnect_session_and_wait(session_id).await;
 
         let mut report = RemoveSessionReport::default();
         if delete_native
@@ -2402,6 +2424,21 @@ impl WorkbenchService {
                 .as_ref()
                 .map(|p| p.env.clone())
                 .unwrap_or(ExecutionEnv::Local);
+            // Fall back to project root / env home / "." when the session's original cwd/worktree
+            // has already been moved or removed so `codex app-server` still spawns cleanly.
+            let cleanup_cwd = if env.to_host_path(&snap.record.cwd).is_dir() {
+                snap.record.cwd.clone()
+            } else if let Some(proj) = &project
+                && env.to_host_path(&proj.root_path).is_dir()
+            {
+                proj.root_path.clone()
+            } else {
+                env.home_directory()
+                    .await
+                    .ok()
+                    .filter(|h| !h.trim().is_empty())
+                    .unwrap_or_else(|| ".".to_owned())
+            };
             for (kind, native_id) in native_targets {
                 let binary = match self.binary_for_cleanup(kind, &env).await {
                     Ok(b) => b,
@@ -2412,7 +2449,7 @@ impl WorkbenchService {
                 };
                 let delete_fut = self
                     .provider(kind)
-                    .delete_session(self.agent_target(kind, &env, &binary, &snap.record.cwd), &native_id);
+                    .delete_session(self.agent_target(kind, &env, &binary, &cleanup_cwd), &native_id);
                 match tokio::time::timeout(std::time::Duration::from_secs(15), delete_fut).await {
                     Ok(Ok(())) => report.native_deleted += 1,
                     Ok(Err(err)) => {
@@ -2600,11 +2637,12 @@ impl WorkbenchService {
 
     /// Unified turn-settlement handler shared by `TurnFinished`, `Error`, and `ProcessExited`.
     /// Guarantees `in_flight_turns` cleanup and pending handoff fallback on every terminal event.
-    fn settle_turn(
+    /// Returns `true` when a pending handoff switch consumed this settlement.
+    fn settle_turn_state(
         self: &Arc<Self>,
         session_id: &str,
         settlement: TurnSettlement,
-    ) -> Option<QueuedPrompt> {
+    ) -> bool {
         self.in_flight_turns.lock().unwrap().remove(session_id);
         self.cancel_requested_at.lock().unwrap().remove(session_id);
         match settlement {
@@ -2627,21 +2665,32 @@ impl WorkbenchService {
                 | TurnSettlement::Failed
                 | TurnSettlement::ProcessExited
         );
-        if self.complete_pending_handoff_switch(session_id, fallback) {
+        self.complete_pending_handoff_switch(session_id, fallback)
+    }
+
+    fn next_queued_after_settlement(
+        &self,
+        session_id: &str,
+        settlement: TurnSettlement,
+        handoff_completed: bool,
+    ) -> Option<QueuedPrompt> {
+        if handoff_completed || settlement != TurnSettlement::Completed {
             return None;
         }
-        if settlement == TurnSettlement::Completed {
-            if self.last_assistant_reply_awaits_choice(session_id) {
-                // Pause auto-draining queued follow-ups when the Agent asked an interactive
-                // multiple-choice question so the user can choose instead of having a queued
-                // message silently consume the question.
-                None
-            } else {
-                self.pop_next_queued_prompt(session_id)
-            }
-        } else {
-            None
+        if self.last_assistant_reply_awaits_choice(session_id) {
+            return None;
         }
+        self.pop_next_queued_prompt(session_id)
+    }
+
+    #[cfg(test)]
+    fn settle_turn(
+        self: &Arc<Self>,
+        session_id: &str,
+        settlement: TurnSettlement,
+    ) -> Option<QueuedPrompt> {
+        let handoff_completed = self.settle_turn_state(session_id, settlement);
+        self.next_queued_after_settlement(session_id, settlement, handoff_completed)
     }
 
     /// Returns `true` when the latest assistant reply in the current turn is an interactive
@@ -2651,18 +2700,7 @@ impl WorkbenchService {
         let Some(session) = sessions.get(session_id) else {
             return false;
         };
-        for item in session.timeline.iter().rev() {
-            match item.as_ref() {
-                TimelineItem::AssistantMessage { text, .. } => {
-                    if !text.trim().is_empty() {
-                        return crate::parse_interactive_choices(text).is_some();
-                    }
-                }
-                TimelineItem::UserMessage { .. } => break,
-                _ => {}
-            }
-        }
-        false
+        crate::last_assistant_reply_awaits_choice(&session.timeline)
     }
 
     /// Persists only `sessions` metadata row through the per-session persistence coordinator.

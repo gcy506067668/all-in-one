@@ -236,6 +236,17 @@ impl AioApp {
             }
             return false;
         }
+        if matches!(self.active_modal, Some(ActiveModal::ExtensionEditor)) {
+            if keystroke.key == "c"
+                && (keystroke.modifiers.control || keystroke.modifiers.platform)
+                && !keystroke.modifiers.shift
+                && self.extensions.is_skill_preview_active()
+                && self.try_copy_window_selection(window, cx)
+            {
+                return true;
+            }
+            return false;
+        }
         if (self.domain == DomainTab::Terminal || (self.domain == DomainTab::Agent && self.dock_open))
             && self.terminal.read(cx).has_focus(window, cx)
         {

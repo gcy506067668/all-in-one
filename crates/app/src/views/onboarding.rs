@@ -16,8 +16,7 @@ use aio_agent::{AgentKind, Target};
 use aio_platform::ExecutionEnv;
 use aio_workbench::{
     AgentInstallEvent, AgentInstallOutcome, AgentLoginEvent, AgentQuickProbe,
-    format_login_command, install_spec_for, push_install_log_line, quick_probe_agent,
-    run_agent_install, run_agent_login,
+    install_spec_for, push_install_log_line, quick_probe_agent, run_agent_install, run_agent_login,
 };
 use gpui::{
     Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
@@ -440,7 +439,13 @@ impl AioApp {
         cx: &mut Context<Self>,
     ) {
         let is_windows_local = matches!(env, ExecutionEnv::Local) && cfg!(windows);
-        let cmd = format_login_command(kind, resolved_binary.as_deref(), is_windows_local);
+        let proxy = self.service.agent_resolved_proxy(kind, &env);
+        let cmd = aio_workbench::format_login_command_with_proxy(
+            kind,
+            resolved_binary.as_deref(),
+            is_windows_local,
+            &proxy,
+        );
         self.select_domain(crate::app_view::DomainTab::Terminal, window, cx);
         self.terminal.update(cx, |view, cx| {
             view.open_env_and_run_command(&env, cmd, true, window, cx);

@@ -4,12 +4,53 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
 
 use aio_agent::AgentKind;
 use aio_platform::ExecutionEnv;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value as JsonValue};
+
+static EXTENSIONS_IO_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+const MAX_SKILL_WALK_DEPTH: usize = 16;
+
+fn ensure_supported_fs_access(env: &ExecutionEnv) -> Result<()> {
+    if env.is_wsl() && !cfg!(windows) {
+        bail!("当前宿主环境暂不支持直接读写其他 WSL 发行版的扩展配置");
+    }
+    Ok(())
+}
+
+fn write_file_atomic(host_path: &Path, content: &[u8]) -> Result<()> {
+    let parent = host_path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("无法确定目标父目录: {}", host_path.display()))?;
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("创建目录失败: {}", parent.display()))?;
+    let file_name = host_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config");
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.aio-tmp-{}-{seq}", std::process::id()));
+    std::fs::write(&tmp_path, content)
+        .with_context(|| format!("写入临时文件失败: {}", tmp_path.display()))?;
+    match std::fs::rename(&tmp_path, host_path) {
+        Ok(()) => Ok(()),
+        Err(first_err) => {
+            // On Windows / cross-FS mounts where rename over an existing file may fail,
+            // fall back to overwriting after verifying the temp file succeeded.
+            let fallback = std::fs::write(host_path, content);
+            let _ = std::fs::remove_file(&tmp_path);
+            fallback.with_context(|| {
+                format!("原子替换 {} 失败 ({first_err})", host_path.display())
+            })
+        }
+    }
+}
 
 /// Where MCP / Skill configurations are read from and written to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,14 +96,16 @@ impl McpTransport {
         }
     }
 
-    /// Safe one-line summary for list rows (never exposes env values or header secrets).
+    /// Safe one-line summary for list rows (never exposes env values, header secrets, or secret CLI args).
     pub fn safe_summary(&self) -> String {
         match self {
             Self::Stdio { command, args, env } => {
                 let mut base = command.clone();
                 if !args.is_empty() {
+                    let safe_args: Vec<String> =
+                        args.iter().map(|a| sanitize_arg_for_display(a)).collect();
                     base.push(' ');
-                    base.push_str(&args.join(" "));
+                    base.push_str(&safe_args.join(" "));
                 }
                 if !env.is_empty() {
                     base.push_str(&format!(" · {} 个环境变量", env.len()));
@@ -81,6 +124,25 @@ impl McpTransport {
     }
 }
 
+fn sanitize_arg_for_display(arg: &str) -> String {
+    if let Some((key, _val)) = arg.split_once('=') {
+        let lower = key.to_ascii_lowercase();
+        if lower.contains("token")
+            || lower.contains("secret")
+            || lower.contains("key")
+            || lower.contains("pass")
+            || lower.contains("auth")
+            || lower.contains("pwd")
+        {
+            return format!("{key}=***");
+        }
+    }
+    if arg.contains("://") && (arg.contains('@') || arg.contains('?')) {
+        return sanitize_url_for_display(arg);
+    }
+    arg.to_owned()
+}
+
 fn sanitize_url_for_display(url: &str) -> String {
     match url::Url::parse(url) {
         Ok(mut parsed) => {
@@ -93,7 +155,15 @@ fn sanitize_url_for_display(url: &str) -> String {
             }
             parsed.to_string()
         }
-        Err(_) => url.to_owned(),
+        Err(_) => {
+            let no_query = url.split('?').next().unwrap_or(url);
+            if let Some((scheme, rest)) = no_query.split_once("://")
+                && let Some((_, host_part)) = rest.rsplit_once('@')
+            {
+                return format!("{scheme}://{host_part}");
+            }
+            no_query.to_owned()
+        }
     }
 }
 
@@ -233,6 +303,9 @@ pub fn validate_skill_slug(raw: &str) -> Result<String> {
 
 pub fn validate_mcp_draft(draft: &McpServerDraft) -> Result<()> {
     validate_mcp_name(&draft.name)?;
+    if let Some(old) = draft.original_name.as_deref() {
+        validate_mcp_name(old)?;
+    }
     ensure!(!draft.targets.is_empty(), "请至少选择一个生效智能体");
     match &draft.transport {
         McpTransport::Stdio { command, .. } => {
@@ -251,6 +324,9 @@ pub fn validate_mcp_draft(draft: &McpServerDraft) -> Result<()> {
 
 pub fn validate_skill_draft(draft: &SkillDraft) -> Result<()> {
     validate_skill_slug(&draft.slug)?;
+    if let Some(old) = draft.original_slug.as_deref() {
+        validate_skill_slug(old)?;
+    }
     ensure!(!draft.name.trim().is_empty(), "Skill 名称不能为空");
     ensure!(!draft.description.trim().is_empty(), "触发描述不能为空");
     ensure!(!draft.targets.is_empty(), "请至少选择一个生效智能体");
@@ -317,13 +393,23 @@ pub fn format_header_lines(map: &BTreeMap<String, String>) -> String {
         .join("\n")
 }
 
-/// Splits CLI arguments respecting basic single/double quotes and newlines.
+/// Splits CLI arguments respecting single/double quotes, backslash escapes inside double quotes, and newlines.
 pub fn parse_args_text(raw: &str) -> Vec<String> {
     let mut args = Vec::new();
     let mut current = String::new();
     let mut quote: Option<char> = None;
-    for ch in raw.chars() {
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
         match (quote, ch) {
+            (Some('"'), '\\') => {
+                if let Some(&next) = chars.peek()
+                    && matches!(next, '"' | '\\')
+                {
+                    current.push(chars.next().unwrap());
+                } else {
+                    current.push('\\');
+                }
+            }
             (Some(q), c) if c == q => {
                 quote = None;
             }
@@ -352,8 +438,8 @@ pub fn parse_args_text(raw: &str) -> Vec<String> {
 pub fn format_args_text(args: &[String]) -> String {
     args.iter()
         .map(|arg| {
-            if arg.contains(char::is_whitespace) {
-                format!("\"{}\"", arg.replace('"', "\\\""))
+            if arg.contains(char::is_whitespace) || arg.contains('"') {
+                format!("\"{}\"", arg.replace('\\', "\\\\").replace('"', "\\\""))
             } else {
                 arg.clone()
             }
@@ -495,14 +581,16 @@ pub fn parse_skill_markdown(raw: &str, fallback_slug: &str) -> (String, String, 
 
 fn unquote_yaml_scalar(raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.len() >= 2
-        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
-            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
-    {
-        trimmed[1..trimmed.len() - 1].to_owned()
-    } else {
-        trimmed.to_owned()
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        if let Ok(decoded) = serde_json::from_str::<String>(trimmed) {
+            return decoded;
+        }
+        return trimmed[1..trimmed.len() - 1].to_owned();
     }
+    if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
+        return trimmed[1..trimmed.len() - 1].replace("''", "'");
+    }
+    trimmed.to_owned()
 }
 
 /// Formats `name`, `description`, and Markdown `body` into a standard `SKILL.md` document.
@@ -613,18 +701,28 @@ fn parse_agy_mcp_spec(obj: &JsonMap<String, JsonValue>) -> Option<(McpTransport,
     ))
 }
 
-fn build_agy_mcp_json_value(transport: &McpTransport, enabled: bool) -> JsonValue {
-    let mut obj = JsonMap::new();
+fn apply_agy_mcp_fields(
+    obj: &mut JsonMap<String, JsonValue>,
+    transport: &McpTransport,
+    enabled: bool,
+) {
     match transport {
         McpTransport::Stdio { command, args, env } => {
+            obj.remove("url");
+            obj.remove("serverUrl");
+            obj.remove("headers");
             obj.insert("command".into(), JsonValue::String(command.trim().to_owned()));
-            if !args.is_empty() {
+            if args.is_empty() {
+                obj.remove("args");
+            } else {
                 obj.insert(
                     "args".into(),
                     JsonValue::Array(args.iter().cloned().map(JsonValue::String).collect()),
                 );
             }
-            if !env.is_empty() {
+            if env.is_empty() {
+                obj.remove("env");
+            } else {
                 let mut env_obj = JsonMap::new();
                 for (k, v) in env {
                     env_obj.insert(k.clone(), JsonValue::String(v.clone()));
@@ -633,8 +731,18 @@ fn build_agy_mcp_json_value(transport: &McpTransport, enabled: bool) -> JsonValu
             }
         }
         McpTransport::Http { url, headers } => {
-            obj.insert("url".into(), JsonValue::String(url.trim().to_owned()));
-            if !headers.is_empty() {
+            obj.remove("command");
+            obj.remove("args");
+            obj.remove("env");
+            let url_key = if obj.contains_key("serverUrl") && !obj.contains_key("url") {
+                "serverUrl"
+            } else {
+                "url"
+            };
+            obj.insert(url_key.into(), JsonValue::String(url.trim().to_owned()));
+            if headers.is_empty() {
+                obj.remove("headers");
+            } else {
                 let mut hdr_obj = JsonMap::new();
                 for (k, v) in headers {
                     hdr_obj.insert(k.clone(), JsonValue::String(v.clone()));
@@ -643,10 +751,11 @@ fn build_agy_mcp_json_value(transport: &McpTransport, enabled: bool) -> JsonValu
             }
         }
     }
-    if !enabled {
+    if enabled {
+        obj.remove("disabled");
+    } else {
         obj.insert("disabled".into(), JsonValue::Bool(true));
     }
-    JsonValue::Object(obj)
 }
 
 fn read_agy_mcp_file(host_path: &Path) -> Result<Vec<(String, McpTransport, bool)>> {
@@ -704,17 +813,28 @@ fn upsert_agy_mcp_file(
         .get_mut("mcpServers")
         .and_then(JsonValue::as_object_mut)
         .unwrap();
-    if let Some(old) = original_name
+    // Preserve unmodeled native keys (e.g. `type`, `timeout`, `oauth`, `autoApprove`) in place.
+    let mut existing_obj = if let Some(old) = original_name
         && old != name
     {
-        servers.remove(old);
-    }
-    servers.insert(name.to_owned(), build_agy_mcp_json_value(transport, enabled));
-    if let Some(parent) = host_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+        servers
+            .remove(old)
+            .and_then(|v| match v {
+                JsonValue::Object(m) => Some(m),
+                _ => None,
+            })
+            .unwrap_or_default()
+    } else {
+        servers
+            .get(name)
+            .and_then(JsonValue::as_object)
+            .cloned()
+            .unwrap_or_default()
+    };
+    apply_agy_mcp_fields(&mut existing_obj, transport, enabled);
+    servers.insert(name.to_owned(), JsonValue::Object(existing_obj));
     let pretty = serde_json::to_string_pretty(&root)?;
-    std::fs::write(host_path, format!("{pretty}\n"))
+    write_file_atomic(host_path, format!("{pretty}\n").as_bytes())
         .with_context(|| format!("写入 {} 失败", host_path.display()))
 }
 
@@ -735,7 +855,7 @@ fn remove_agy_mcp_file(host_path: &Path, name: &str) -> Result<()> {
     };
     if servers.remove(name).is_some() {
         let pretty = serde_json::to_string_pretty(&root)?;
-        std::fs::write(host_path, format!("{pretty}\n"))?;
+        write_file_atomic(host_path, format!("{pretty}\n").as_bytes())?;
     }
     Ok(())
 }
@@ -844,24 +964,38 @@ fn upsert_codex_mcp_file(
     }
 
     let servers = doc["mcp_servers"].as_table_mut().unwrap();
-    if let Some(old) = original_name
+    // Preserve unmodeled native Codex keys (bearer_token_env_var, startup_timeout_sec, enabled_tools, etc.) in place.
+    let mut entry = if let Some(old) = original_name
         && old != name
     {
-        servers.remove(old);
-    }
-
-    let mut entry = toml_edit::Table::new();
+        servers
+            .remove(old)
+            .and_then(|item| item.into_table().ok())
+            .unwrap_or_default()
+    } else {
+        servers
+            .remove(name)
+            .and_then(|item| item.into_table().ok())
+            .unwrap_or_default()
+    };
     match transport {
         McpTransport::Stdio { command, args, env } => {
+            entry.remove("url");
+            entry.remove("http_headers");
+            entry.remove("headers");
             entry["command"] = toml_edit::value(command.trim());
-            if !args.is_empty() {
+            if args.is_empty() {
+                entry.remove("args");
+            } else {
                 let mut arr = toml_edit::Array::new();
                 for arg in args {
                     arr.push(arg.as_str());
                 }
                 entry["args"] = toml_edit::value(arr);
             }
-            if !env.is_empty() {
+            if env.is_empty() {
+                entry.remove("env");
+            } else {
                 let mut env_tbl = toml_edit::Table::new();
                 for (k, v) in env {
                     env_tbl[k.as_str()] = toml_edit::value(v.as_str());
@@ -870,8 +1004,15 @@ fn upsert_codex_mcp_file(
             }
         }
         McpTransport::Http { url, headers } => {
+            entry.remove("command");
+            entry.remove("args");
+            entry.remove("env");
             entry["url"] = toml_edit::value(url.trim());
-            if !headers.is_empty() {
+            if headers.is_empty() {
+                entry.remove("http_headers");
+                entry.remove("headers");
+            } else {
+                entry.remove("headers");
                 let mut hdr_tbl = toml_edit::Table::new();
                 for (k, v) in headers {
                     hdr_tbl[k.as_str()] = toml_edit::value(v.as_str());
@@ -880,15 +1021,14 @@ fn upsert_codex_mcp_file(
             }
         }
     }
-    if !enabled {
+    if enabled {
+        entry.remove("enabled");
+    } else {
         entry["enabled"] = toml_edit::value(false);
     }
     servers.insert(name, toml_edit::Item::Table(entry));
 
-    if let Some(parent) = host_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(host_path, doc.to_string())
+    write_file_atomic(host_path, doc.to_string().as_bytes())
         .with_context(|| format!("写入 {} 失败", host_path.display()))
 }
 
@@ -904,7 +1044,7 @@ fn remove_codex_mcp_file(host_path: &Path, name: &str) -> Result<()> {
     if let Some(servers) = doc.get_mut("mcp_servers").and_then(toml_edit::Item::as_table_mut)
         && servers.remove(name).is_some()
     {
-        std::fs::write(host_path, doc.to_string())?;
+        write_file_atomic(host_path, doc.to_string().as_bytes())?;
     }
     Ok(())
 }
@@ -914,61 +1054,83 @@ fn remove_codex_mcp_file(host_path: &Path, name: &str) -> Result<()> {
 // ---------------------------------------------------------------------------
 
 fn count_extra_files(dir: &Path) -> usize {
+    count_files_inner(dir, true, 0)
+}
+
+fn count_files_inner(dir: &Path, skip_root_skill_md: bool, depth: usize) -> usize {
+    if depth >= MAX_SKILL_WALK_DEPTH {
+        return 0;
+    }
     let mut count = 0;
     let Ok(read_dir) = std::fs::read_dir(dir) else {
         return 0;
     };
     for entry in read_dir.flatten() {
-        let path = entry.path();
-        if path.file_name().and_then(|n| n.to_str()) == Some("SKILL.md") {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
             continue;
         }
-        if path.is_dir() {
-            count += count_all_files(&path);
-        } else if path.is_file() {
-            count += 1;
-        }
-    }
-    count
-}
-
-fn count_all_files(dir: &Path) -> usize {
-    let mut count = 0;
-    let Ok(read_dir) = std::fs::read_dir(dir) else {
-        return 0;
-    };
-    for entry in read_dir.flatten() {
         let path = entry.path();
-        if path.is_dir() {
-            count += count_all_files(&path);
-        } else if path.is_file() {
+        if skip_root_skill_md && path.file_name().and_then(|n| n.to_str()) == Some("SKILL.md") {
+            continue;
+        }
+        if ft.is_dir() {
+            count += count_files_inner(&path, false, depth + 1);
+        } else if ft.is_file() {
             count += 1;
         }
     }
     count
 }
 
-fn copy_helper_files_if_missing(src_dir: &Path, dst_dir: &Path) {
+fn copy_helper_files_if_missing(src_dir: &Path, dst_dir: &Path) -> Result<()> {
+    copy_helper_files_inner(src_dir, dst_dir, true, 0)
+}
+
+fn copy_helper_files_inner(
+    src_dir: &Path,
+    dst_dir: &Path,
+    skip_root_skill_md: bool,
+    depth: usize,
+) -> Result<()> {
+    if depth >= MAX_SKILL_WALK_DEPTH {
+        return Ok(());
+    }
     let Ok(read_dir) = std::fs::read_dir(src_dir) else {
-        return;
+        return Ok(());
     };
     for entry in read_dir.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let src_path = entry.path();
         let Some(file_name) = src_path.file_name() else {
             continue;
         };
-        if file_name == "SKILL.md" {
+        if skip_root_skill_md && file_name == "SKILL.md" {
             continue;
         }
         let dst_path = dst_dir.join(file_name);
-        if src_path.is_dir() {
-            if std::fs::create_dir_all(&dst_path).is_ok() {
-                copy_helper_files_if_missing(&src_path, &dst_path);
-            }
-        } else if src_path.is_file() && !dst_path.exists() {
-            let _ = std::fs::copy(&src_path, &dst_path);
+        if ft.is_dir() {
+            std::fs::create_dir_all(&dst_path)
+                .with_context(|| format!("创建附属目录失败: {}", dst_path.display()))?;
+            copy_helper_files_inner(&src_path, &dst_path, false, depth + 1)?;
+        } else if ft.is_file() && !dst_path.exists() {
+            std::fs::copy(&src_path, &dst_path).with_context(|| {
+                format!(
+                    "复制 Skill 附属文件失败: {} -> {}",
+                    src_path.display(),
+                    dst_path.display()
+                )
+            })?;
         }
     }
+    Ok(())
 }
 
 fn scan_skills_dir(
@@ -1029,6 +1191,8 @@ fn load_extensions_snapshot_sync(
     home: &str,
     scope: &ExtensionScope,
 ) -> Result<ExtensionsSnapshot> {
+    ensure_supported_fs_access(env)?;
+    let _guard = EXTENSIONS_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut warnings = Vec::new();
     let mut mcp_map: HashMap<String, McpServerEntry> = HashMap::new();
 
@@ -1141,20 +1305,38 @@ fn save_mcp_server_sync(
     scope: &ExtensionScope,
     draft: McpServerDraft,
 ) -> Result<()> {
+    ensure_supported_fs_access(env)?;
+    let _guard = EXTENSIONS_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let clean_name = validate_mcp_name(&draft.name)?;
-    let agy_path = env.to_host_path(&agy_mcp_write_path(home, scope));
+    let clean_original = draft
+        .original_name
+        .as_deref()
+        .map(validate_mcp_name)
+        .transpose()?;
+    let agy_write_env_path = agy_mcp_write_path(home, scope);
+    let agy_path = env.to_host_path(&agy_write_env_path);
     let codex_path = env.to_host_path(&codex_config_path(home, scope));
-    let remove_key = draft.original_name.as_deref().unwrap_or(&clean_name);
+    let remove_key = clean_original.as_deref().unwrap_or(&clean_name);
 
     if draft.targets.contains(&AgentKind::Agy) {
         upsert_agy_mcp_file(
             &agy_path,
-            draft.original_name.as_deref(),
+            clean_original.as_deref(),
             &clean_name,
             &draft.transport,
             draft.enabled,
         )?;
-    } else if draft.original_name.is_some() {
+        // Clean up legacy secondary project `.mcp.json` duplicates/ghosts after canonical write succeeds.
+        for secondary in agy_mcp_read_paths(home, scope) {
+            if secondary != agy_write_env_path {
+                let sec_host = env.to_host_path(&secondary);
+                let _ = remove_agy_mcp_file(&sec_host, remove_key);
+                if remove_key != clean_name {
+                    let _ = remove_agy_mcp_file(&sec_host, &clean_name);
+                }
+            }
+        }
+    } else if clean_original.is_some() {
         for p in agy_mcp_read_paths(home, scope) {
             let _ = remove_agy_mcp_file(&env.to_host_path(&p), remove_key);
         }
@@ -1163,12 +1345,12 @@ fn save_mcp_server_sync(
     if draft.targets.contains(&AgentKind::Codex) {
         upsert_codex_mcp_file(
             &codex_path,
-            draft.original_name.as_deref(),
+            clean_original.as_deref(),
             &clean_name,
             &draft.transport,
             draft.enabled,
         )?;
-    } else if draft.original_name.is_some() {
+    } else if clean_original.is_some() {
         let _ = remove_codex_mcp_file(&codex_path, remove_key);
     }
 
@@ -1181,11 +1363,13 @@ pub async fn delete_mcp_server(
     scope: &ExtensionScope,
     name: String,
 ) -> Result<()> {
+    ensure_supported_fs_access(env)?;
     let clean_name = validate_mcp_name(&name)?;
     let home = env.home_directory().await?;
     let env_cloned = env.clone();
     let scope_cloned = scope.clone();
     tokio::task::spawn_blocking(move || {
+        let _guard = EXTENSIONS_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for p in agy_mcp_read_paths(&home, &scope_cloned) {
             remove_agy_mcp_file(&env_cloned.to_host_path(&p), &clean_name)?;
         }
@@ -1203,6 +1387,7 @@ pub async fn save_skill(
     scope: &ExtensionScope,
     draft: SkillDraft,
 ) -> Result<()> {
+    ensure_supported_fs_access(env)?;
     validate_skill_draft(&draft)?;
     let home = env.home_directory().await?;
     let env_cloned = env.clone();
@@ -1218,45 +1403,58 @@ fn save_skill_sync(
     scope: &ExtensionScope,
     draft: SkillDraft,
 ) -> Result<()> {
+    ensure_supported_fs_access(env)?;
+    let _guard = EXTENSIONS_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let clean_slug = validate_skill_slug(&draft.slug)?;
+    let clean_old_slug = draft
+        .original_slug
+        .as_deref()
+        .map(validate_skill_slug)
+        .transpose()?;
     let rendered = format_skill_markdown(&draft.name, &draft.description, &draft.body);
 
-    // Find an existing skill folder (if editing/syncing) so helper scripts/references travel along.
-    let existing_source_dir: Option<PathBuf> = draft.original_slug.as_deref().and_then(|old_slug| {
-        AgentKind::ALL.into_iter().find_map(|k| {
-            let root = skill_root_for(k, home, scope);
-            let dir = env.to_host_path(&join_env_path(&root, old_slug));
-            dir.is_dir().then_some(dir)
+    // Snapshot existing source folders BEFORE mutating or deleting anything so cross-agent
+    // moves and rename+sync never destroy helper scripts/references.
+    let existing_source_dirs: Vec<PathBuf> = clean_old_slug
+        .as_deref()
+        .map(|old_slug| {
+            AgentKind::ALL
+                .into_iter()
+                .filter_map(|k| {
+                    let root = skill_root_for(k, home, scope);
+                    let dir = env.to_host_path(&join_env_path(&root, old_slug));
+                    dir.is_dir().then_some(dir)
+                })
+                .collect()
         })
-    });
+        .unwrap_or_default();
 
+    // Phase 1: Create/copy/write all target directories first (fail fast before any deletion).
     for kind in AgentKind::ALL {
+        if !draft.targets.contains(&kind) {
+            continue;
+        }
         let root = skill_root_for(kind, home, scope);
         let target_dir = env.to_host_path(&join_env_path(&root, &clean_slug));
-        if draft.targets.contains(&kind) {
-            if let Some(old_slug) = draft.original_slug.as_deref()
-                && old_slug != clean_slug
-            {
-                let old_dir = env.to_host_path(&join_env_path(&root, old_slug));
-                if old_dir.is_dir() && !target_dir.exists() {
-                    if let Some(parent) = target_dir.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    let _ = std::fs::rename(&old_dir, &target_dir);
-                }
+        std::fs::create_dir_all(&target_dir)
+            .with_context(|| format!("创建 Skill 目录失败: {}", target_dir.display()))?;
+        for src in &existing_source_dirs {
+            if src != &target_dir {
+                copy_helper_files_if_missing(src, &target_dir)?;
             }
-            std::fs::create_dir_all(&target_dir)
-                .with_context(|| format!("创建 Skill 目录失败: {}", target_dir.display()))?;
-            if let Some(src) = &existing_source_dir
-                && src != &target_dir
-            {
-                copy_helper_files_if_missing(src, &target_dir);
-            }
-            std::fs::write(target_dir.join("SKILL.md"), &rendered)
-                .with_context(|| format!("写入 SKILL.md 失败: {}", target_dir.display()))?;
-        } else if let Some(old_slug) = draft.original_slug.as_deref() {
+        }
+        write_file_atomic(&target_dir.join("SKILL.md"), rendered.as_bytes())
+            .with_context(|| format!("写入 SKILL.md 失败: {}", target_dir.display()))?;
+    }
+
+    // Phase 2: Only after all targets succeeded, remove unchecked or renamed-away old directories.
+    if let Some(old_slug) = clean_old_slug.as_deref() {
+        for kind in AgentKind::ALL {
+            let root = skill_root_for(kind, home, scope);
             let old_dir = env.to_host_path(&join_env_path(&root, old_slug));
-            if old_dir.is_dir() {
+            let should_remove =
+                !draft.targets.contains(&kind) || old_slug != clean_slug;
+            if should_remove && old_dir.is_dir() {
                 let _ = std::fs::remove_dir_all(&old_dir);
             }
         }
@@ -1271,11 +1469,13 @@ pub async fn delete_skill(
     scope: &ExtensionScope,
     slug: String,
 ) -> Result<()> {
+    ensure_supported_fs_access(env)?;
     let clean_slug = validate_skill_slug(&slug)?;
     let home = env.home_directory().await?;
     let env_cloned = env.clone();
     let scope_cloned = scope.clone();
     tokio::task::spawn_blocking(move || {
+        let _guard = EXTENSIONS_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for kind in AgentKind::ALL {
             let root = skill_root_for(kind, &home, &scope_cloned);
             let dir = env_cloned.to_host_path(&join_env_path(&root, &clean_slug));
@@ -1386,5 +1586,193 @@ mod tests {
         assert_eq!(n, "multi");
         assert_eq!(d, "First line second line");
         assert_eq!(b, "Body\n");
+    }
+
+    #[test]
+    fn skill_move_and_rename_sync_preserve_helper_files_without_orphans() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_string_lossy().into_owned();
+        let agy_skill = dir.path().join(".gemini/config/skills/helper-skill");
+        std::fs::create_dir_all(agy_skill.join("scripts")).unwrap();
+        std::fs::write(
+            agy_skill.join("SKILL.md"),
+            "---\nname: helper-skill\ndescription: old\n---\n\nold\n",
+        )
+        .unwrap();
+        std::fs::write(agy_skill.join("scripts/run.sh"), "#!/bin/sh\necho hi\n").unwrap();
+
+        // 1. Move Agy -> Codex: helper script must survive even though Agy copy is deleted.
+        save_skill_sync(
+            &ExecutionEnv::Local,
+            &home,
+            &ExtensionScope::Global,
+            SkillDraft {
+                original_slug: Some("helper-skill".into()),
+                slug: "helper-skill".into(),
+                name: "helper-skill".into(),
+                description: "moved".into(),
+                body: "body".into(),
+                targets: vec![AgentKind::Codex],
+            },
+        )
+        .unwrap();
+        assert!(!agy_skill.exists());
+        let codex_skill = dir.path().join(".codex/skills/helper-skill");
+        assert!(codex_skill.join("scripts/run.sh").is_file());
+
+        // 2. Rename + dual-sync Codex -> Agy + Codex: both targets receive helper script and old dir is removed.
+        save_skill_sync(
+            &ExecutionEnv::Local,
+            &home,
+            &ExtensionScope::Global,
+            SkillDraft {
+                original_slug: Some("helper-skill".into()),
+                slug: "renamed-skill".into(),
+                name: "renamed-skill".into(),
+                description: "renamed".into(),
+                body: "body2".into(),
+                targets: vec![AgentKind::Agy, AgentKind::Codex],
+            },
+        )
+        .unwrap();
+        assert!(!codex_skill.exists());
+        assert!(
+            dir.path()
+                .join(".gemini/config/skills/renamed-skill/scripts/run.sh")
+                .is_file()
+        );
+        assert!(
+            dir.path()
+                .join(".codex/skills/renamed-skill/scripts/run.sh")
+                .is_file()
+        );
+    }
+
+    #[test]
+    fn mcp_upsert_preserves_unmodeled_codex_and_agy_fields_and_cleans_legacy_dot_mcp() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_string_lossy().into_owned();
+        let codex_file = dir.path().join(".codex/config.toml");
+        std::fs::create_dir_all(codex_file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &codex_file,
+            r#"[mcp_servers.api]
+url = "https://api.example.com/mcp"
+bearer_token_env_var = "API_SECRET"
+startup_timeout_sec = 30
+enabled_tools = ["search"]
+"#,
+        )
+        .unwrap();
+
+        let agy_file = dir.path().join(".gemini/config/mcp_config.json");
+        std::fs::create_dir_all(agy_file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &agy_file,
+            r#"{
+  "mcpServers": {
+    "api": {
+      "url": "https://api.example.com/mcp",
+      "timeout": 45000,
+      "autoApprove": ["search"]
+    }
+  }
+}
+"#,
+        )
+        .unwrap();
+
+        // Toggle disabled without touching unmodeled keys.
+        save_mcp_server_sync(
+            &ExecutionEnv::Local,
+            &home,
+            &ExtensionScope::Global,
+            McpServerDraft {
+                original_name: Some("api".into()),
+                name: "api".into(),
+                transport: McpTransport::Http {
+                    url: "https://api.example.com/mcp".into(),
+                    headers: BTreeMap::new(),
+                },
+                enabled: false,
+                targets: vec![AgentKind::Agy, AgentKind::Codex],
+            },
+        )
+        .unwrap();
+
+        let codex_after = std::fs::read_to_string(&codex_file).unwrap();
+        assert!(codex_after.contains("bearer_token_env_var = \"API_SECRET\""));
+        assert!(codex_after.contains("startup_timeout_sec = 30"));
+        assert!(codex_after.contains("enabled_tools = [\"search\"]"));
+        assert!(codex_after.contains("enabled = false"));
+
+        let agy_after = std::fs::read_to_string(&agy_file).unwrap();
+        assert!(agy_after.contains("\"timeout\": 45000"));
+        assert!(agy_after.contains("\"autoApprove\""));
+        assert!(agy_after.contains("\"disabled\": true"));
+
+        // Project-scope `.mcp.json` ghost cleanup on rename.
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(
+            proj.join(".mcp.json"),
+            r#"{"mcpServers":{"legacy":{"command":"npx","args":["-y","srv"]}}}"#,
+        )
+        .unwrap();
+        let scope = ExtensionScope::Project {
+            project_id: "p1".into(),
+            project_name: "proj".into(),
+            root_path: proj.to_string_lossy().into_owned(),
+        };
+        save_mcp_server_sync(
+            &ExecutionEnv::Local,
+            &home,
+            &scope,
+            McpServerDraft {
+                original_name: Some("legacy".into()),
+                name: "modern".into(),
+                transport: McpTransport::Stdio {
+                    command: "npx".into(),
+                    args: vec!["-y".into(), "srv".into()],
+                    env: BTreeMap::new(),
+                },
+                enabled: true,
+                targets: vec![AgentKind::Agy],
+            },
+        )
+        .unwrap();
+        let snap = load_extensions_snapshot_sync(&ExecutionEnv::Local, &home, &scope).unwrap();
+        assert_eq!(snap.mcp_servers.len(), 1);
+        assert_eq!(snap.mcp_servers[0].name, "modern");
+    }
+
+    #[test]
+    fn rejects_path_traversal_original_slug_and_roundtrips_yaml_quotes_and_args() {
+        let bad = SkillDraft {
+            original_slug: Some("../escape".into()),
+            slug: "ok".into(),
+            name: "ok".into(),
+            description: "desc".into(),
+            body: "body".into(),
+            targets: vec![AgentKind::Agy],
+        };
+        assert!(validate_skill_draft(&bad).is_err());
+
+        let md = format_skill_markdown("demo", "Use \"quoted\": value", "body");
+        let (_, desc, _) = parse_skill_markdown(&md, "demo");
+        assert_eq!(desc, "Use \"quoted\": value");
+
+        let args = vec!["--flag".into(), "hello \"world\"".into(), "--token=secret".into()];
+        let formatted = format_args_text(&args);
+        assert_eq!(parse_args_text(&formatted), args);
+
+        let transport = McpTransport::Stdio {
+            command: "npx".into(),
+            args,
+            env: BTreeMap::new(),
+        };
+        let summary = transport.safe_summary();
+        assert!(!summary.contains("secret"));
+        assert!(summary.contains("--token=***"));
     }
 }
