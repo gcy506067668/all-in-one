@@ -253,12 +253,16 @@ impl AioApp {
             .child(self.render_modal_header("删除会话", None, "modal-close-del-sess", cx))
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .p_5()
                     .flex()
                     .flex_col()
                     .gap_3()
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .text_size(crate::theme::text_caption())
                             .line_height(crate::theme::lh_caption())
                             .text_color(c(TEXT_PRIMARY))
@@ -345,6 +349,9 @@ fn delete_option_checkbox_card(
 ) -> impl IntoElement {
     div()
         .id(id)
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
         .p_3()
         .rounded_lg()
         .bg(c(BG_CHROME))
@@ -362,6 +369,7 @@ fn delete_option_checkbox_card(
         .child(
             div()
                 .mt_0p5()
+                .flex_shrink_0()
                 .w(px(15.0))
                 .h(px(15.0))
                 .rounded_sm()
@@ -382,11 +390,14 @@ fn delete_option_checkbox_card(
         .child(
             div()
                 .flex_1()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap_0p5()
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .text_size(crate::theme::text_caption())
                         .line_height(crate::theme::lh_caption())
                         .font_weight(gpui::FontWeight::MEDIUM)
@@ -395,7 +406,10 @@ fn delete_option_checkbox_card(
                 )
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .text_size(crate::theme::text_caption())
+                        .line_height(crate::theme::lh_caption())
                         .text_color(c(TEXT_MUTED))
                         .child(subtitle),
                 ),
