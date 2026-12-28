@@ -845,9 +845,9 @@ impl AioApp {
         let weak = cx.entity().downgrade();
 
         Button::new("extensions-scope-picker")
-            .small()
+            .xsmall()
             .ghost()
-            .h(px(30.0))
+            .h(px(28.0))
             .px_2p5()
             .rounded(px(RADIUS_MD))
             .bg(c(BG_INPUT))
@@ -1979,12 +1979,17 @@ impl AioApp {
                             .gap_2()
                             .child(self.render_scope_dropdown(cx))
                             .child(
-                                icon_action_trigger("ext-refresh", false)
-                                    .tooltip(tip("重新扫描"))
+                                compact_button("ext-refresh")
+                                    .px_2p5()
+                                    .label(if self.extensions.loading {
+                                        "刷新中…"
+                                    } else {
+                                        "刷新"
+                                    })
+                                    .loading(self.extensions.loading)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.refresh_extensions_snapshot(cx);
-                                    }))
-                                    .child(icon(IconName::RefreshCw, 13.0)),
+                                    })),
                             )
                             .when(tab == ExtensionsSubTab::Mcp, |bar| {
                                 bar.child(
