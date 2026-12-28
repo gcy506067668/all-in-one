@@ -133,7 +133,7 @@ fn bot_tool_definitions() -> Vec<Value> {
     let Value::Array(items) = json!([
         {
             "name": "aio_list_workspaces",
-            "description": "查看 AIO 中所有开发项目、活跃会话、运行状态与待审批列表（L0 全局总览）。",
+            "description": "查看 AIO 中所有开发项目、活跃会话、运行状态与待审批列表（L0 全局总览）。向代码项目派发任务或新建会话前，务必先调用本工具确认目标项目是否已有可复用的现存会话。",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         },
         {
@@ -154,11 +154,11 @@ fn bot_tool_definitions() -> Vec<Value> {
         },
         {
             "name": "aio_dispatch_task",
-            "description": "向已有开发项目会话派发或追问任务，并自动监听其回报与审批。",
+            "description": "【默认首选】向目标项目已有的现存活跃会话派发或追问任务，并自动监听其回报与审批。只要目标项目下已有相关主题或活跃会话，应优先复用本工具而非新建会话，以保留既有上下文。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "session_id": { "type": "string", "description": "目标会话完整 ID" },
+                    "session_id": { "type": "string", "description": "目标现存会话完整 ID（先通过 aio_list_workspaces 获取）" },
                     "prompt": { "type": "string", "description": "发送给该会话执行的清晰指令" }
                 },
                 "required": ["session_id", "prompt"]
@@ -166,7 +166,7 @@ fn bot_tool_definitions() -> Vec<Value> {
         },
         {
             "name": "aio_create_session",
-            "description": "在指定开发项目中新建一个 AI 会话，可选指定 CLI（agy/codex）、标题及首条任务指令。",
+            "description": "在指定开发项目中新建一个独立 AI 会话（可选指定 CLI、标题及首条任务）。注意：默认应先用 aio_list_workspaces 检查并优先通过 aio_dispatch_task 复用现存会话；仅当目标项目尚无活跃会话、用户明确要求新建会话、或新任务与现有会话主题完全无关需要隔离上下文时才调用本工具。",
             "inputSchema": {
                 "type": "object",
                 "properties": {

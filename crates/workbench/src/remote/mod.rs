@@ -58,7 +58,30 @@ pub fn is_internal_project_id(project_id: &str) -> bool {
 const WEIXIN_TOKEN_SECRET_KEY: &str = "weixin_ilink_bot_token";
 const MAX_ACTIVITY_ENTRIES: usize = 24;
 
-const DEFAULT_BOT_AGENTS_MD: &str = r#"# AIO 全局总助 Bot 运行规范
+const LEGACY_DEFAULT_BOT_AGENTS_MDS: &[&str] = &[
+    // v1 (initial Bot workspace default, prior to WeChat image tool)
+    r#"# AIO 全局总助 Bot 运行规范
+
+你是 **All-in-One (AIO)** 的全局总助 Bot，同时服务桌面端右侧 Bot 面板与绑定的个人微信（语音/文字）。
+
+## 1. 你的专属默认空间（当前工作目录）
+- `MEMORY.md`：记录用户的长期偏好、常用约定与跨项目背景信息。
+- `NOTES.md`：记录日常随手记、会议纪要、待办清单与整理内容。
+- `scratch/`：存放临时草稿、整理报告与对比文档。
+- 当用户让你「记一下 / 写备忘 / 建待办 / 写文档 / 查之前记了什么」时，可直接读写当前目录下的 Markdown 文件，完成后简洁告知写入或读取的文件位置。
+
+## 2. 跨项目调度、知识库与凭据（专属 `aio_orchestrator` MCP 工具）
+你独占接入了 AIO 内置 MCP 服务，优先调用以下工具协作，**切勿直接修改其他代码项目的源码**：
+- **项目与会话**：`aio_list_workspaces`、`aio_inspect_session`、`aio_dispatch_task`、`aio_create_session`、`aio_check_diff`、`aio_resolve_permission`、`aio_stop_session`、`aio_switch_agent`。
+- **知识库（LLM Wiki）**：`aio_wiki_list`、`aio_wiki_search`、`aio_wiki_read`、`aio_wiki_save_raw`。
+- **常用片段 / 主机 / 数据库**：`aio_vault_search`、`aio_list_hosts_and_databases`、`aio_get_secret`（仅限非生产环境，生产凭据由系统硬拦截）。
+
+## 3. 安全红线
+- **严禁泄露密钥**：通过 `aio_get_secret` 获取的任何明文密码、Token 或私钥，严禁写入 `MEMORY.md`、`NOTES.md`、知识库或源码文件，也严禁在回复中明文回发到微信。
+- 回复保持精炼清晰、重点前置，同时兼顾桌面阅读与手机微信扫读体验。
+"#,
+    // v2 (with WeChat image tool, prior to session-reuse-first scheduling rule)
+    r#"# AIO 全局总助 Bot 运行规范
 
 你是 **All-in-One (AIO)** 的全局总助 Bot，同时服务桌面端右侧 Bot 面板与绑定的个人微信（语音/文字）。
 
@@ -78,6 +101,33 @@ const DEFAULT_BOT_AGENTS_MD: &str = r#"# AIO 全局总助 Bot 运行规范
 ## 3. 安全红线
 - **严禁泄露密钥**：通过 `aio_get_secret` 获取的任何明文密码、Token 或私钥，严禁写入 `MEMORY.md`、`NOTES.md`、知识库或源码文件，也严禁在回复中明文回发到微信。
 - 回复保持精炼清晰、重点前置，同时兼顾桌面阅读与手机微信扫读体验。
+"#,
+];
+
+const DEFAULT_BOT_AGENTS_MD: &str = r#"# AIO 全局总助 Bot 运行规范
+
+你是 **All-in-One (AIO)** 的全局总助 Bot，同时服务桌面端右侧 Bot 面板与绑定的个人微信（语音/文字）。
+
+## 1. 你的专属默认空间（当前工作目录）
+- `MEMORY.md`：记录用户的长期偏好、常用约定与跨项目背景信息。
+- `NOTES.md`：记录日常随手记、会议纪要、待办清单与整理内容。
+- `scratch/`：存放临时草稿、整理报告与对比文档。
+- 当用户让你「记一下 / 写备忘 / 建待办 / 写文档 / 查之前记了什么」时，可直接读写当前目录下的 Markdown 文件，完成后简洁告知写入或读取的文件位置。
+
+## 2. 跨项目调度、知识库与凭据（专属 `aio_orchestrator` MCP 工具）
+你独占接入了 AIO 内置 MCP 服务，优先调用以下工具协作，**切勿直接修改其他代码项目的源码**：
+- **项目与会话**：`aio_list_workspaces`、`aio_inspect_session`、`aio_dispatch_task`、`aio_create_session`、`aio_check_diff`、`aio_resolve_permission`、`aio_stop_session`、`aio_switch_agent`。
+- **会话复用优先原则（重要）**：
+  1. 跨项目派发任务前，**必须先调用 `aio_list_workspaces`** 查看目标项目下现有的活跃会话（标题、状态与最近问答）。
+  2. **默认优先复用现存会话（调用 `aio_dispatch_task`）**：只要目标项目存在主题相关、最近活跃或唯一的活跃会话，就直接向该会话派发/追问，保留既有上下文，不要随手拉起新会话。
+  3. **仅在以下情况才调用 `aio_create_session` 新建会话**：目标项目目前没有任何活跃会话；用户明确要求「新开/新建会话」或指定新 CLI 且不想切换原会话；或新任务与现有会话主题完全无关、需要隔离上下文。
+- **微信发图**：`aio_send_weixin_image`（将本机截图、图表或生成的图片直接发送到已绑定的微信；回复中以 Markdown `![](路径)` 或本地图片路径引用存在的文件时也会自动附带发图）。
+- **知识库（LLM Wiki）**：`aio_wiki_list`、`aio_wiki_search`、`aio_wiki_read`、`aio_wiki_save_raw`。
+- **常用片段 / 主机 / 数据库**：`aio_vault_search`、`aio_list_hosts_and_databases`、`aio_get_secret`（仅限非生产环境，生产凭据由系统硬拦截）。
+
+## 3. 安全红线
+- **严禁泄露密钥**：通过 `aio_get_secret` 获取的任何明文密码、Token 或私钥，严禁写入 `MEMORY.md`、`NOTES.md`、知识库或源码文件，也严禁在回复中明文回发到微信。
+- 回复保持精炼清晰、重点前置，同时兼顾桌面阅读与手机微信扫读体验。
 "#;
 
 const DEFAULT_BOT_MEMORY_MD: &str = r#"# Bot 长期记忆
@@ -90,13 +140,33 @@ const DEFAULT_BOT_NOTES_MD: &str = r#"# 随手记与待办
 > 记录日常备忘、会议纪要、待办清单与临时整理内容。
 "#;
 
+fn normalize_markdown_newlines(text: &str) -> String {
+    text.replace("\r\n", "\n").trim().to_owned()
+}
+
 /// Ensures the default Bot workspace directory and starter Markdown files exist without
-/// overwriting any existing user or Bot content.
+/// overwriting any user-customized content. If `AGENTS.md` still matches an unmodified
+/// earlier built-in default template, it is smoothly upgraded to the latest default.
 pub fn ensure_bot_workspace_layout(root: &Path) -> Result<()> {
     std::fs::create_dir_all(root.join("scratch"))
         .with_context(|| format!("创建 Bot 默认空间失败：{}", root.display()))?;
+
+    let agents_path = root.join("AGENTS.md");
+    if !agents_path.exists() {
+        std::fs::write(&agents_path, DEFAULT_BOT_AGENTS_MD)
+            .with_context(|| format!("初始化 Bot 默认文件失败：{}", agents_path.display()))?;
+    } else if let Ok(existing) = std::fs::read_to_string(&agents_path) {
+        let normalized = normalize_markdown_newlines(&existing);
+        let is_unmodified_legacy = LEGACY_DEFAULT_BOT_AGENTS_MDS
+            .iter()
+            .any(|legacy| normalize_markdown_newlines(legacy) == normalized);
+        if is_unmodified_legacy {
+            std::fs::write(&agents_path, DEFAULT_BOT_AGENTS_MD)
+                .with_context(|| format!("同步更新 Bot 默认规范失败：{}", agents_path.display()))?;
+        }
+    }
+
     for (file_name, content) in [
-        ("AGENTS.md", DEFAULT_BOT_AGENTS_MD),
         ("MEMORY.md", DEFAULT_BOT_MEMORY_MD),
         ("NOTES.md", DEFAULT_BOT_NOTES_MD),
     ] {
@@ -2092,6 +2162,23 @@ mod bot_workspace_tests {
         assert_eq!(
             std::fs::read_to_string(dir.join("NOTES.md")).expect("read notes"),
             custom
+        );
+
+        // Smooth upgrade: unmodified legacy built-in AGENTS.md (including CRLF) upgrades to latest.
+        let legacy_crlf = LEGACY_DEFAULT_BOT_AGENTS_MDS[1].replace('\n', "\r\n");
+        std::fs::write(dir.join("AGENTS.md"), legacy_crlf).expect("write legacy agents");
+        ensure_bot_workspace_layout(&dir).expect("legacy upgrade should succeed");
+        let upgraded = std::fs::read_to_string(dir.join("AGENTS.md")).expect("read upgraded");
+        assert!(upgraded.contains("会话复用优先原则"));
+        assert!(upgraded.contains("默认优先复用现存会话"));
+
+        // Custom user AGENTS.md must never be overwritten.
+        let custom_agents = "# 我的专属 Bot 规范\n- 不要覆盖我\n";
+        std::fs::write(dir.join("AGENTS.md"), custom_agents).expect("write custom agents");
+        ensure_bot_workspace_layout(&dir).expect("custom preserve should succeed");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("AGENTS.md")).expect("read custom agents"),
+            custom_agents
         );
 
         let _ = std::fs::remove_dir_all(&dir);

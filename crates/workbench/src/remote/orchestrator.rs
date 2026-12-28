@@ -122,9 +122,10 @@ pub fn build_l0_workspace_index<S: std::borrow::Borrow<SessionViewSnapshot>>(
                 .unwrap_or_else(|| "无".to_owned());
 
             out.push_str(&format!(
-                "- id={} | project={} | title={} | agent={} | status={:?}{focus}\n  last_user: {}\n  last_reply: {}\n",
+                "- id={} | project={} (project_id={}) | title={} | agent={} | status={:?}{focus}\n  last_user: {}\n  last_reply: {}\n",
                 snap.record.id,
                 proj,
+                snap.record.project_id,
                 snap.record.title,
                 snap.record.agent_kind.id(),
                 snap.record.status,
