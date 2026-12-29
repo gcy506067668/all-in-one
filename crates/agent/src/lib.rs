@@ -17,15 +17,19 @@ use tokio::sync::mpsc;
 pub enum AgentKind {
     Agy,
     Codex,
+    Claude,
+    Kimi,
 }
 
 impl AgentKind {
-    pub const ALL: [Self; 2] = [Self::Agy, Self::Codex];
+    pub const ALL: [Self; 4] = [Self::Agy, Self::Codex, Self::Claude, Self::Kimi];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::Agy => "Agy",
             Self::Codex => "Codex",
+            Self::Claude => "Claude Code",
+            Self::Kimi => "Kimi",
         }
     }
 
@@ -33,6 +37,8 @@ impl AgentKind {
         match self {
             Self::Agy => "agy",
             Self::Codex => "codex",
+            Self::Claude => "claude",
+            Self::Kimi => "kimi",
         }
     }
 
@@ -40,6 +46,8 @@ impl AgentKind {
         match id {
             "agy" => Some(Self::Agy),
             "codex" => Some(Self::Codex),
+            "claude" => Some(Self::Claude),
+            "kimi" => Some(Self::Kimi),
             _ => None,
         }
     }

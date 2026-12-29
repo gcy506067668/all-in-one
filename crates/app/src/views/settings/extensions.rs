@@ -1,8 +1,9 @@
 //! Settings → MCP 与 Skills management page.
 //!
-//! Reads and writes native Agy (`mcp_config.json`, `skills/<slug>/SKILL.md`) and Codex
-//! (`config.toml`, `skills/<slug>/SKILL.md`) configurations across Local & WSL environments
-//! and Global / Project scopes, with one-click dual-Agent synchronization.
+//! Reads and writes each agent's native MCP and `skills/<slug>/SKILL.md` configurations
+//! (Agy `mcp_config.json`, Codex `config.toml`, Claude Code `~/.claude.json` / `.mcp.json`,
+//! Kimi Code `mcp.json`) across Local & WSL environments and Global / Project scopes, with
+//! one-click multi-Agent synchronization.
 
 use aio_agent::AgentKind;
 use aio_platform::ExecutionEnv;
@@ -35,7 +36,8 @@ use crate::theme::{
     primary_button, text_caption, text_micro, text_title, text_ui, tip,
 };
 use crate::ui::{
-    BadgeTone, badge, control_inset_shadow, icon_action_trigger, segmented_item, segmented_track,
+    BadgeTone, agent_badge_tone, badge, control_inset_shadow, icon_action_trigger, segmented_item,
+    segmented_track,
     subtle_chip, surface_card,
 };
 use crate::views::markdown::{MarkdownTextViewCache, render_markdown_with_mermaid};
@@ -1788,14 +1790,7 @@ impl AioApp {
                                             )
                                             .child(badge(transport_badge, BadgeTone::Neutral))
                                             .children(entry.agents.iter().map(|&k| {
-                                                badge(
-                                                    k.name(),
-                                                    if k == AgentKind::Agy {
-                                                        BadgeTone::Blue
-                                                    } else {
-                                                        BadgeTone::Green
-                                                    },
-                                                )
+                                                badge(k.name(), agent_badge_tone(k))
                                             })),
                                     )
                                     .child(
@@ -2014,14 +2009,7 @@ impl AioApp {
                                                 )
                                             })
                                             .children(entry.agents.iter().map(|&k| {
-                                                badge(
-                                                    k.name(),
-                                                    if k == AgentKind::Agy {
-                                                        BadgeTone::Blue
-                                                    } else {
-                                                        BadgeTone::Green
-                                                    },
-                                                )
+                                                badge(k.name(), agent_badge_tone(k))
                                             }))
                                             .when(entry.extra_files > 0, |row| {
                                                 row.child(badge(
